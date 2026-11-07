@@ -1,0 +1,25 @@
+[provider]
+endpoint = "https://logfare.ai/v1"
+model = "glm-5.3"
+api_key_env = "LOGFARE_API_KEY"
+reasoning_effort = "max"
+stream = true
+timeout_seconds = 300
+max_retries = 3
+
+[agent]
+auto_commit = true
+
+[permissions]
+approval = "full-auto"
+
+[code_mode]
+enabled = true
+
+[context]
+falloff_chars = 240000
+falloff_keep_tail = 16
+
+[mcp_servers.fff]
+command = "fff-mcp"
+args = []

@@ -304,6 +304,15 @@ pub enum CssValue {
     /// those properties' validators, but the parser only produces
     /// this variant, from `s`/`ms` dimensions.
     Time(f32),
+    /// An `<angle>` value (CSS Values 4 §6.1), in degrees, normalized
+    /// at parse time (`100grad` → `90`, `1turn` → `360`). The bare
+    /// unitless-zero rule (CSS Values 4 §6.2) admits `Number(0.0)`
+    /// where an `<angle>` is expected; the property validators accept
+    /// that in addition to this variant, and `rotate` units it back
+    /// up. Produced by the top-level value parser for `deg`/`grad`/
+    /// `rad`/`turn` dimensions — `rotate` (CSS Transforms 2 §5) is
+    /// the first property whose grammar is a bare `<angle>`.
+    Angle(f32),
     /// A functional `<easing-function>` (see [`TimingFunction`]).
     TimingFunction(TimingFunction),
 }
@@ -399,6 +408,7 @@ impl PartialEq for CssValue {
             (Attr(a), Attr(b)) => a == b,
             (Counter(a), Counter(b)) => a == b,
             (Time(a), Time(b)) => a == b,
+            (Angle(a), Angle(b)) => a == b,
             (TimingFunction(a), TimingFunction(b)) => a == b,
             _ => false,
         }
@@ -1496,6 +1506,229 @@ pub fn evaluate_transform(
         }
         _ => None,
     }
+}
+
+/// Evaluate the computed `translate` property (CSS Transforms 2 §5) to a
+/// translation matrix: one or two `<length-percentage>` components — a
+/// lone value sets x (y stays 0), a pair sets x then y. Percentages
+/// resolve against the reference box exactly like `translate()`: x
+/// against the width, y against the height. `none` (and anything the
+/// cascade did not keep) is the identity.
+fn translate_prop_matrix(
+    value: Option<&CssValue>,
+    ctx: &TransformContext,
+) -> Option<TransformMatrix> {
+    match value {
+        None | Some(CssValue::Keyword(_)) => Some(TransformMatrix::identity()),
+        Some(CssValue::List(items)) => match items.as_slice() {
+            [x, y] => Some(TransformMatrix::translate(
+                (ctx.resolve_length)(x, ctx.reference_width)?,
+                (ctx.resolve_length)(y, ctx.reference_height)?,
+            )),
+            // One component: x only, y stays 0 (CSS Transforms 2 §5).
+            [x] => Some(TransformMatrix::translate(
+                (ctx.resolve_length)(x, ctx.reference_width)?,
+                0.0,
+            )),
+            _ => None,
+        },
+        Some(single) => Some(TransformMatrix::translate(
+            (ctx.resolve_length)(single, ctx.reference_width)?,
+            0.0,
+        )),
+    }
+}
+
+/// Evaluate the computed `rotate` property (CSS Transforms 2 §5): the
+/// 2D form is a lone `<angle>`; the 3D forms — `x|y|z <angle>` or
+/// `<number>{3} <angle>`, in either component order — flatten through
+/// the same orthographic projection `rotate3d()` uses, so a `z`-axis
+/// rotate matches `rotate()` and an `x`/`y` axis flattens to the
+/// 2×2 projection of its Rodrigues matrix. `none` is the identity.
+fn rotate_prop_matrix(value: Option<&CssValue>) -> Option<TransformMatrix> {
+    match value {
+        None | Some(CssValue::Keyword(_)) => Some(TransformMatrix::identity()),
+        // The 2D form: a lone `<angle>` (`Angle`, or unitless zero).
+        Some(CssValue::Angle(deg)) => Some(rotate_z_deg(*deg)),
+        Some(CssValue::Number(n)) if *n == 0.0 => Some(TransformMatrix::identity()),
+        // `x|y|z <angle>` — in either order.
+        Some(CssValue::List(items)) => match items.as_slice() {
+            [a, b] => {
+                let axis = |v: &CssValue| match v {
+                    CssValue::Keyword(k) => match k.as_str() {
+                        "x" => Some((1.0, 0.0, 0.0)),
+                        "y" => Some((0.0, 1.0, 0.0)),
+                        "z" => Some((0.0, 0.0, 1.0)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let angle = |v: &CssValue| match v {
+                    CssValue::Angle(deg) => Some(*deg),
+                    CssValue::Number(n) if *n == 0.0 => Some(0.0),
+                    _ => None,
+                };
+                match (axis(a).zip(angle(b)), axis(b).zip(angle(a))) {
+                    (Some(((x, y, z), deg)), _) | (_, Some(((x, y, z), deg))) => {
+                        Some(rotate_3d_matrix(x, y, z, deg.to_radians()))
+                    }
+                    _ => None,
+                }
+            }
+            // `<number>{3} && <angle>` — in either order.
+            [a, b, c, d] => {
+                let num = |v: &CssValue| match v {
+                    CssValue::Number(n) if n.is_finite() => Some(*n),
+                    _ => None,
+                };
+                let angle = |v: &CssValue| match v {
+                    CssValue::Angle(deg) => Some(*deg),
+                    CssValue::Number(n) if *n == 0.0 => Some(0.0),
+                    _ => None,
+                };
+                match (num(a), num(b), num(c), angle(d)) {
+                    (Some(x), Some(y), Some(z), Some(deg)) if x != 0.0 || y != 0.0 || z != 0.0 => {
+                        Some(rotate_3d_matrix(x, y, z, deg.to_radians()))
+                    }
+                    // A zero axis is the identity per spec (the 2×2 of
+                    // a zero-axis Rodrigues matrix is the identity).
+                    (Some(_), Some(_), Some(_), Some(_)) => Some(TransformMatrix::identity()),
+                    _ => match (angle(a), num(b), num(c), num(d)) {
+                        (Some(deg), Some(y), Some(z), Some(x)) => {
+                            Some(rotate_3d_matrix(x, y, z, deg.to_radians()))
+                        }
+                        _ => None,
+                    },
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Evaluate the computed `scale` property (CSS Transforms 2 §5): one,
+/// two, or three components — a lone value sets both axes, a pair sets
+/// x then y, a triple adds z (which flattens away). Percentages map to
+/// their number (`50%` = `0.5`). `none` is the identity.
+fn scale_prop_matrix(value: Option<&CssValue>) -> Option<TransformMatrix> {
+    match value {
+        None | Some(CssValue::Keyword(_)) => Some(TransformMatrix::identity()),
+        Some(CssValue::Number(sx)) if sx.is_finite() => {
+            Some(TransformMatrix::new(*sx, 0.0, 0.0, *sx, 0.0, 0.0))
+        }
+        Some(CssValue::Percentage(p)) if p.is_finite() => {
+            let s = p / 100.0;
+            Some(TransformMatrix::new(s, 0.0, 0.0, s, 0.0, 0.0))
+        }
+        Some(CssValue::List(items)) => match items.as_slice() {
+            [x] => {
+                let s = scale_component(x)?;
+                Some(TransformMatrix::new(s, 0.0, 0.0, s, 0.0, 0.0))
+            }
+            [x, y] => {
+                let (sx, sy) = (scale_component(x)?, scale_component(y)?);
+                Some(TransformMatrix::new(sx, 0.0, 0.0, sy, 0.0, 0.0))
+            }
+            // `scale: 1 2 3`: z flattens away under orthographic
+            // projection; only validity matters.
+            [x, y, z] => {
+                let (sx, sy) = (scale_component(x)?, scale_component(y)?);
+                scale_component(z)?;
+                Some(TransformMatrix::new(sx, 0.0, 0.0, sy, 0.0, 0.0))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// One `scale`-property component: a finite number or a percentage
+/// (`50%` = `0.5`).
+fn scale_component(v: &CssValue) -> Option<f32> {
+    match v {
+        CssValue::Number(n) if n.is_finite() => Some(*n),
+        CssValue::Percentage(p) if p.is_finite() => Some(p / 100.0),
+        _ => None,
+    }
+}
+
+/// A pure z-axis rotation of `deg` degrees (the 2D `rotate()`
+/// matrix): factored out so the `rotate` property and the
+/// `rotate()` transform function agree by construction.
+fn rotate_z_deg(deg: f32) -> TransformMatrix {
+    let (s, c) = deg.to_radians().sin_cos();
+    TransformMatrix::new(c, s, -s, c, 0.0, 0.0)
+}
+
+/// Evaluate the box's complete transformation: the three individual
+/// transform properties composed with the `transform` chain in the
+/// fixed order CSS Transforms 2 §2.1 mandates —
+/// `translate`, then `rotate`, then `scale`, then `transform` — each
+/// pivoted around the same `transform-origin`, then the whole
+/// composition pivoted around it once. Returns `None` when any
+/// non-`none` part cannot be evaluated (fail closed, like
+/// [`evaluate_transform`]); when every part is `none`/absent the
+/// result is the identity.
+pub fn evaluate_transforms(
+    translate: Option<&CssValue>,
+    rotate: Option<&CssValue>,
+    scale: Option<&CssValue>,
+    transform: Option<&CssValue>,
+    origin: &TransformOrigin,
+    ctx: &TransformContext,
+) -> Option<TransformMatrix> {
+    let m = TransformMatrix::identity()
+        .mul(&translate_prop_matrix(translate, ctx)?)
+        .mul(&rotate_prop_matrix(rotate)?)
+        .mul(&scale_prop_matrix(scale)?)
+        .mul(&evaluate_transform_or_identity(transform, ctx)?);
+    origin.apply(&m, ctx)
+}
+
+/// The `transform` property's contribution in [`evaluate_transforms`]:
+/// `none`/absent is the identity; anything else evaluates through
+/// [`evaluate_transform`] without its own origin pivot (the composite
+/// pivot applies to the whole chain at once, per §2.1).
+fn evaluate_transform_or_identity(
+    transform: Option<&CssValue>,
+    ctx: &TransformContext,
+) -> Option<TransformMatrix> {
+    match transform {
+        None => Some(TransformMatrix::identity()),
+        Some(CssValue::Keyword(k)) if k.eq_ignore_ascii_case("none") => {
+            Some(TransformMatrix::identity())
+        }
+        Some(v) => {
+            // Strip evaluate_transform's own pivot: reuse its list
+            // composition via the origin at (0,0).
+            let zero_origin = TransformOrigin {
+                x: CssValue::Number(0.0),
+                y: CssValue::Number(0.0),
+            };
+            evaluate_transform(v, &zero_origin, ctx)
+        }
+    }
+}
+
+/// Whether any of the four transform properties holds a non-`none`
+/// value — the spec-wide "has a transform" test that makes a box the
+/// containing block for `position: fixed` descendants and creates a
+/// stacking context (CSS Transforms 1 §3 / §6, CSS Transforms 2 §5).
+/// The cascade stores `none` as `Keyword("none")`; every grammar-valid
+/// non-`none` value is one of the structural shapes below.
+pub fn any_transform_specified(
+    translate: Option<&CssValue>,
+    rotate: Option<&CssValue>,
+    scale: Option<&CssValue>,
+    transform: Option<&CssValue>,
+) -> bool {
+    let non_none = |v: Option<&CssValue>| match v {
+        None => false,
+        Some(CssValue::Keyword(_)) => false,
+        Some(_) => true,
+    };
+    non_none(translate) || non_none(rotate) || non_none(scale) || non_none(transform)
 }
 
 /// Evaluate one opaque [`TransformFunction::Other`] from its retained
@@ -3708,6 +3941,21 @@ fn parse_item(tokens: &[Token], depth: u32, preserve_case: bool) -> Result<CssVa
             // is NOT rejected here.
             "s" if n.is_finite() => Ok(CssValue::Time(*n)),
             "ms" if n.is_finite() => Ok(CssValue::Time(*n / 1000.0)),
+            // CSS Values 4 §6.1 `<angle>`: degrees, normalized here
+            // so every consumer sees one unit (`100grad` → `90`,
+            // `0.5turn` → `180`). Same finiteness rule as `<time>`.
+            "deg" | "grad" | "rad" | "turn" if n.is_finite() => {
+                let unit = unit.to_ascii_lowercase();
+                let deg = match unit.as_str() {
+                    "deg" => *n,
+                    "grad" => n * 360.0 / 400.0,
+                    "rad" => n * 180.0 / std::f32::consts::PI,
+                    // `turn` and the empty unit can't reach the other
+                    // arms (`"turn"` matched above, `""` fell through).
+                    _ => n * 360.0,
+                };
+                Ok(CssValue::Angle(deg))
+            }
             _ => Err(ValueError),
         },
         [Token::Percentage(p)] => Ok(CssValue::Percentage(*p)),

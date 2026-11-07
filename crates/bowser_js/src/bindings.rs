@@ -20432,6 +20432,12 @@ fn css_value_to_string(v: &CssValue) -> String {
         // prints `2` for 2.0 and `0.1` for the `100ms` normalization,
         // so computed `transition-duration: 100ms` reads `0.1s`.
         CssValue::Time(t) => format!("{t}s"),
+        // `<angle>` values (w87): serialized as degrees, the same
+        // unit normalization the parser applies (`100grad` → `90deg`,
+        // `0.5turn` → `180deg`, `1rad` → `57.29578deg`). `f32`
+        // Display prints integers without a trailing `.0`, matching
+        // the `Time` arm's style.
+        CssValue::Angle(deg) => format!("{deg}deg"),
         // `<timing-function>` functional forms (w80): named functions
         // stay `Keyword` and never reach this arm.
         CssValue::TimingFunction(tf) => match tf {

@@ -1,0 +1,74 @@
+{
+  ".folder/aa/config.toml": {
+    "score": 1.0,
+    "last": 1793992429
+  },
+  ".folder/aa/scratch/global.md": {
+    "score": 85.24356952273737,
+    "last": 1794031470
+  },
+  "PLAN.md": {
+    "score": 69.554513476445,
+    "last": 1794026908
+  },
+  "README.md": {
+    "score": 2.9990237838908387,
+    "last": 1793967601
+  },
+  "crates/bowser_app/src/script.rs": {
+    "score": 1.0,
+    "last": 1794030245
+  },
+  "crates/bowser_css/src/cascade.rs": {
+    "score": 61.57702724261426,
+    "last": 1794036156
+  },
+  "crates/bowser_css/src/cbprops.rs": {
+    "score": 10.805917367680161,
+    "last": 1794035592
+  },
+  "crates/bowser_css/src/parse.rs": {
+    "score": 1.9967424370799685,
+    "last": 1794031864
+  },
+  "crates/bowser_css/src/propatom.rs": {
+    "score": 5.8697311247448205,
+    "last": 1794032486
+  },
+  "crates/bowser_css/src/value.rs": {
+    "score": 68.69775307060112,
+    "last": 1794036603
+  },
+  "crates/bowser_dom/src/lib.rs": {
+    "score": 4.980921384901273,
+    "last": 1794034703
+  },
+  "crates/bowser_js/src/animation.rs": {
+    "score": 7.971330369838029,
+    "last": 1794035947
+  },
+  "crates/bowser_js/src/bindings.rs": {
+    "score": 21.718744928996486,
+    "last": 1794036658
+  },
+  "crates/bowser_js/src/transition.rs": {
+    "score": 1.0,
+    "last": 1794030591
+  },
+  "crates/bowser_layout/src/layout_position.rs": {
+    "score": 1.0,
+    "last": 1794030370
+  },
+  "crates/bowser_layout/src/lib.rs": {
+    "score": 17.586717995361884,
+    "last": 1794036658
+  },
+  "crates/bowser_paint/src/display_list.rs": {
+    "score": 25.497604210103855,
+    "last": 1794035610
+  },
+  "transforms.md": {
+    "score": 3.9852899909104496,
+    "last": 1793972609
+  }
+}

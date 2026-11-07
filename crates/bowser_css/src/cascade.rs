@@ -1492,6 +1492,16 @@ computed_props! {
     // containing block for `position: fixed` descendants); visual
     // rendering of the transform itself is future work.
     TRANSFORM = "transform",
+    // CSS Transforms 2 §5 (w87): the three individual transform
+    // properties, not inherited, each `none` (the initial) by
+    // default. They render in the fixed order `translate`, then
+    // `rotate`, then `scale`, before `transform` (see
+    // `individual_transform_matrix` in `value.rs`); any non-`none`
+    // value makes the box the containing block for fixed descendants
+    // and creates a stacking context, exactly like `transform`.
+    TRANSLATE = "translate",
+    ROTATE = "rotate",
+    SCALE = "scale",
     // CSS Will Change 1 §3: not inherited. `auto` (the initial) is a
     // bare keyword; a hint list is a `List` of keywords. Naming a
     // stacking-context trigger makes the box the containing block for
@@ -6515,6 +6525,9 @@ fn initial_value(property: &str) -> Option<CssValue> {
         "opacity" => CssValue::Number(1.0),
         "mix-blend-mode" => kw("normal"),
         "transform" => kw("none"),
+        // CSS Transforms 2 §5: the individual transform properties
+        // default to `none`.
+        "translate" | "rotate" | "scale" => kw("none"),
         // CSS Will Change 1: no hint by default.
         "will-change" => kw("auto"),
         // Filter Effects 1: no filter by default.
@@ -7137,6 +7150,75 @@ pub fn is_valid_for_property(property: &str, value: &CssValue) -> bool {
             is_kw(value, &["none"])
                 || matches!(value, CssValue::Transform(_))
                 || matches!(value, CssValue::List(items) if !items.is_empty() && items.iter().all(|i| matches!(i, CssValue::Transform(_))))
+        }
+        // CSS Transforms 2 §5 (w87): the individual transform
+        // properties. `none` (the initial) parses to a keyword; the
+        // grammar shapes the generic value parser produces:
+        // * `translate: none | <length-percentage> {1,2}` — one or
+        //   two components, each a length, a percentage, math, or
+        //   unitless zero (a lone value sets x only; the second sets
+        //   y). The generic parser space-splits, so the pair arrives
+        //   as a `List`.
+        // * `rotate: none | [x | y | z | <number>{3}]? && <angle>` —
+        //   an optional axis (one of `x`/`y`/`z` or three numbers)
+        //   and one angle (`Angle`, or unitless zero). The 2D-only
+        //   form is the lone angle; the axis forms carry their 3D
+        //   semantics through the opaque rotation evaluation.
+        // * `scale: none | [<number> | <percentage>]{1,3}` — one,
+        //   two, or three components; a lone value sets both axes.
+        "translate" => {
+            is_kw(value, &["none"])
+                || matches!(value,
+                    CssValue::List(items) if (1..=2).contains(&items.len())
+                        && items.iter().all(|i| is_length_or_pct(i)))
+                || is_length_or_pct(value)
+        }
+        "rotate" => {
+            is_kw(value, &["none"])
+                || matches!(value, CssValue::Angle(_) | CssValue::Number(0.0))
+                || match value {
+                    // `x|y|z <angle>` (or reversed).
+                    CssValue::List(items) if items.len() == 2 => {
+                        let is_axis = |v: &CssValue| {
+                            matches!(v, CssValue::Keyword(k)
+                                if matches!(k.as_str(), "x" | "y" | "z"))
+                        };
+                        let is_angle = |v: &CssValue| {
+                            matches!(v, CssValue::Angle(_))
+                                || matches!(v, CssValue::Number(n) if *n == 0.0)
+                        };
+                        (is_axis(&items[0]) && is_angle(&items[1]))
+                            || (is_angle(&items[0]) && is_axis(&items[1]))
+                    }
+                    // `<number>{3} && <angle>` (either order).
+                    CssValue::List(items) if items.len() == 4 => {
+                        let is_num = |v: &CssValue| {
+                            matches!(v, CssValue::Number(n) if n.is_finite())
+                        };
+                        let is_angle = |v: &CssValue| {
+                            matches!(v, CssValue::Angle(_))
+                                || matches!(v, CssValue::Number(n) if *n == 0.0)
+                        };
+                        (is_num(&items[0]) && is_num(&items[1]) && is_num(&items[2])
+                            && is_angle(&items[3]))
+                            || (is_angle(&items[0])
+                                && is_num(&items[1])
+                                && is_num(&items[2])
+                                && is_num(&items[3]))
+                    }
+                    _ => false,
+                }
+        }
+        "scale" => {
+            is_kw(value, &["none"])
+                || matches!(value,
+                    CssValue::Number(n) if n.is_finite())
+                || matches!(value, CssValue::Percentage(_))
+                || matches!(value,
+                    CssValue::List(items) if (1..=3).contains(&items.len())
+                        && items.iter().all(|i| matches!(i,
+                            CssValue::Number(n) if n.is_finite())
+                            || matches!(i, CssValue::Percentage(_))))
         }
         // CSS Will Change 1 §3: `auto | <custom-ident>#`. `auto` stands
         // alone; anything else is a non-empty comma-separated ident
