@@ -6324,7 +6324,14 @@ mod tests {
     #[test]
     fn unknown_unit_fails() {
         assert!(v("5xyz").is_err());
-        assert!(v("10deg").is_err());
+        // `<angle>` units are valid values since the CSS Transforms 2
+        // `rotate` property parses through the generic value parser:
+        // `10deg` is `CssValue::Angle`, normalized to degrees (CSS
+        // Values 4 §6.1: `400grad = 2πrad = 1turn = 360deg`).
+        assert!(v("10xyzdeg").is_err());
+        assert_eq!(ok("10deg"), CssValue::Angle(10.0));
+        assert_eq!(ok("100grad"), CssValue::Angle(90.0));
+        assert_eq!(ok("0.25turn"), CssValue::Angle(90.0));
     }
 
     #[test]
@@ -9131,6 +9138,223 @@ mod tests {
             y: CssValue::Percentage(50.0),
         };
         assert!(bad_origin.apply(&m, &ctx).is_none());
+    }
+
+    /// Evaluate the four-property chain the way the engine does, over
+    /// pre-parsed values (the cascade stores exactly these shapes).
+    fn eval_props(
+        translate: &str,
+        rotate: &str,
+        scale: &str,
+        transform: &str,
+        origin: &TransformOrigin,
+        w: f32,
+        h: f32,
+    ) -> Option<TransformMatrix> {
+        let ctx = tctx(w, h);
+        evaluate_transforms(
+            Some(&ok(translate)),
+            Some(&ok(rotate)),
+            Some(&ok(scale)),
+            Some(&ok(transform)),
+            origin,
+            &ctx,
+        )
+    }
+
+    #[test]
+    fn evaluate_transforms_all_none_is_identity() {
+        // Every property absent — the common case — is the identity.
+        let ctx = tctx(100.0, 100.0);
+        let center = TransformOrigin::initial();
+        let m = evaluate_transforms(None, None, None, None, &center, &ctx).unwrap();
+        assert!(m.is_identity());
+        // Every property explicitly `none` is also the identity.
+        let m = eval_props("none", "none", "none", "none", &center, 100.0, 100.0).unwrap();
+        assert!(m.is_identity());
+        // The `none` of one property does not mask its siblings: a
+        // lone `rotate` still turns the top-left corner of a 100×100
+        // box about its center to the top-right.
+        let m = eval_props("none", "90deg", "none", "none", &center, 100.0, 100.0).unwrap();
+        let (x, y) = m.apply(0.0, 0.0);
+        assert!(
+            (x - 100.0).abs() < 1e-4 && (y - 0.0).abs() < 1e-4,
+            "got ({x}, {y})"
+        );
+    }
+
+    #[test]
+    fn evaluate_transforms_composes_in_spec_order() {
+        // CSS Transforms 2 §2.1: the four properties multiply as
+        // translate·rotate·scale·transform, the `transform` chain
+        // rightmost — the same product an equivalent transform list
+        // composes to, so the two paths must agree exactly.
+        let zero = TransformOrigin {
+            x: CssValue::Percentage(0.0),
+            y: CssValue::Percentage(0.0),
+        };
+        let ctx = tctx(100.0, 100.0);
+        // `translate: 10px 20px; rotate: 90deg` equals
+        // `transform: translate(10px, 20px) rotate(90deg)`.
+        let via_props =
+            eval_props("10px 20px", "90deg", "none", "none", &zero, 100.0, 100.0).unwrap();
+        let via_list =
+            evaluate_transform(&ok("translate(10px, 20px) rotate(90deg)"), &zero, &ctx).unwrap();
+        assert_matrix_approx(&via_props, [0.0, 1.0, -1.0, 0.0, 10.0, 20.0]);
+        assert_matrix_exact(
+            &via_list,
+            [
+                via_props.a,
+                via_props.b,
+                via_props.c,
+                via_props.d,
+                via_props.e,
+                via_props.f,
+            ],
+        );
+        // The reversed list is a different matrix (the composition is
+        // not commutative), which pins the order: rotate·translate
+        // turns the translation vector; translate·rotate does not.
+        let reversed =
+            evaluate_transform(&ok("rotate(90deg) translate(10px, 20px)"), &zero, &ctx).unwrap();
+        assert_matrix_approx(&reversed, [0.0, 1.0, -1.0, 0.0, -20.0, 10.0]);
+        // The full chain translate(10,0)·rotate(90°)·scale(2)·
+        // translate(5,0): the origin moves to (5,0) by the transform
+        // chain, doubles to (10,0) by scale, swings to (0,10) by
+        // rotate, and lands at (10,10) by the translate property.
+        let full = eval_props("10px", "90deg", "2", "translate(5px)", &zero, 100.0, 100.0).unwrap();
+        assert_matrix_approx(&full, [0.0, 2.0, -2.0, 0.0, 10.0, 10.0]);
+        let (x, y) = full.apply(0.0, 0.0);
+        assert!(
+            (x - 10.0).abs() < 1e-4 && (y - 10.0).abs() < 1e-4,
+            "got ({x}, {y})"
+        );
+        // Percentage components resolve per-axis against the
+        // reference box, like the translate() functions.
+        let m = eval_props("50% 25%", "none", "none", "none", &zero, 200.0, 100.0).unwrap();
+        assert_matrix_exact(&m, [1.0, 0.0, 0.0, 1.0, 100.0, 25.0]);
+        // `scale: 2` alone doubles both axes.
+        let m = eval_props("none", "none", "2", "none", &zero, 100.0, 100.0).unwrap();
+        assert_matrix_exact(&m, [2.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+        // A 3D rotate form flattens through the same orthographic
+        // projection rotate3d() uses: rotatex(90°) foreshortens y.
+        let m = eval_props("none", "x 90deg", "none", "none", &zero, 100.0, 100.0).unwrap();
+        assert_matrix_approx(&m, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn evaluate_transforms_pivots_and_fails_closed() {
+        // The composite pivots around `transform-origin` once:
+        // rotate: 90deg about the center of a 100×100 box swings the
+        // top-left corner to the top-right, matching the
+        // transform-function path; about 0 0 the corner stays put.
+        let center = TransformOrigin::initial();
+        let zero = TransformOrigin {
+            x: CssValue::Percentage(0.0),
+            y: CssValue::Percentage(0.0),
+        };
+        let ctx = tctx(100.0, 100.0);
+        let via_props = eval_props("none", "90deg", "none", "none", &center, 100.0, 100.0).unwrap();
+        let via_fn = evaluate_transform(&ok("rotate(90deg)"), &center, &ctx).unwrap();
+        let (x, y) = via_props.apply(0.0, 0.0);
+        assert!((x - 100.0).abs() < 1e-4 && y.abs() < 1e-4, "got ({x}, {y})");
+        assert_matrix_exact(
+            &via_props,
+            [via_fn.a, via_fn.b, via_fn.c, via_fn.d, via_fn.e, via_fn.f],
+        );
+        let via_props = eval_props("none", "90deg", "none", "none", &zero, 100.0, 100.0).unwrap();
+        assert_eq!(via_props.apply(0.0, 0.0), (0.0, 0.0));
+        // Fail closed: a part that cannot be resolved (an `em`
+        // translate under absolute-length resolution) fails the whole
+        // chain, exactly like a failing function fails a transform
+        // list — the box then renders untransformed.
+        assert!(eval_props("1em", "none", "none", "none", &center, 100.0, 100.0).is_none());
+        assert!(
+            eval_props(
+                "none",
+                "90deg",
+                "none",
+                "translate(1em)",
+                &center,
+                100.0,
+                100.0
+            )
+            .is_none()
+        );
+        // The `rotate: 0` unitless-zero form is the identity, and a
+        // `<number>{3} <angle>` z-axis form matches rotate(90deg).
+        let m = eval_props("none", "0", "none", "none", &center, 100.0, 100.0).unwrap();
+        assert!(m.is_identity());
+        let m = eval_props("none", "0 0 1 90deg", "none", "none", &zero, 100.0, 100.0).unwrap();
+        assert_matrix_approx(&m, [0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn any_transform_specified_covers_all_four_properties() {
+        let none = ok("none");
+        // Nothing specified — absent or `none` — is untransformed.
+        assert!(!any_transform_specified(None, None, None, None));
+        assert!(!any_transform_specified(
+            Some(&none),
+            Some(&none),
+            Some(&none),
+            Some(&none)
+        ));
+        // Any single non-`none` property is enough, in any position.
+        assert!(any_transform_specified(
+            Some(&ok("10px")),
+            Some(&none),
+            Some(&none),
+            Some(&none)
+        ));
+        assert!(any_transform_specified(
+            Some(&none),
+            Some(&ok("90deg")),
+            Some(&none),
+            Some(&none)
+        ));
+        assert!(any_transform_specified(
+            Some(&none),
+            Some(&none),
+            Some(&ok("2")),
+            Some(&none)
+        ));
+        assert!(any_transform_specified(
+            Some(&none),
+            Some(&none),
+            Some(&none),
+            Some(&ok("translate(1px)"))
+        ));
+        // The multi-component shapes the cascade keeps: a translate
+        // pair, a rotate axis form, and a scale pair all arrive as
+        // space-split lists.
+        assert!(any_transform_specified(
+            Some(&ok("10px 20px")),
+            Some(&none),
+            Some(&none),
+            Some(&none)
+        ));
+        assert!(any_transform_specified(
+            Some(&none),
+            Some(&ok("z 90deg")),
+            Some(&none),
+            Some(&none)
+        ));
+        assert!(any_transform_specified(
+            Some(&none),
+            Some(&none),
+            Some(&ok("1.5 2")),
+            Some(&none)
+        ));
+        // An empty `transform` list is a grammar-valid non-`none`
+        // specified value (the cascade only stores `none` as a bare
+        // keyword), so it counts.
+        assert!(any_transform_specified(
+            None,
+            None,
+            None,
+            Some(&CssValue::Transform(vec![]))
+        ));
     }
 
     #[test]

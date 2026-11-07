@@ -11985,10 +11985,7 @@ fn n_event_cancel_bubble_get(
         .borrow()
         .event_states
         .get(&handle)
-        .map(|s| {
-            s.stop_propagation
-                && (s.phase != PHASE_CAPTURING || s.stop_propagation_live)
-        })
+        .map(|s| s.stop_propagation && (s.phase != PHASE_CAPTURING || s.stop_propagation_live))
         .unwrap_or(false);
     Ok(Value::Bool(cancel))
 }
@@ -15179,7 +15176,8 @@ fn dispatch_event_inner(
             }
             (event_val, event_handle)
         };
-        let prevented = run_event_dispatch(heap, &rc, target, event_val, event_handle, false, false)?;
+        let prevented =
+            run_event_dispatch(heap, &rc, target, event_val, event_handle, false, false)?;
         Ok(Value::Bool(!prevented))
     })
 }
@@ -15701,7 +15699,9 @@ fn n_host_event_inline(
     // reentrancy discipline in `run_event_dispatch`): the handler
     // may synchronously dispatch other events, which re-borrow.
     let invoker = rc.borrow().invoker.clone();
-    let result = invoker.borrow().call(heap, func, Value::Undefined, &[event_val]);
+    let result = invoker
+        .borrow()
+        .call(heap, func, Value::Undefined, &[event_val]);
     let inline_false = matches!(result, Ok(Value::Bool(false)));
     // Record the outcome back into the frame that is still on top
     // (a nested host dispatch pushed and popped its own frame
@@ -15770,11 +15770,7 @@ fn n_host_event_inline(
 /// set, and pops the frame on entry, so a second call — including
 /// one from inside a listener — finds nothing armed and runs
 /// nothing.
-fn n_host_event_core(
-    heap: &mut Heap,
-    this: Value,
-    _args: &[Value],
-) -> Result<Value, NativeError> {
+fn n_host_event_core(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
     let rc = apis_rc(heap, this)?;
     let armed = {
         let mut g = rc.borrow_mut();
@@ -15796,7 +15792,15 @@ fn n_host_event_core(
     // the way the old stashed natives did, so a collection during
     // the plan build cannot sweep it).
     let base = heap.protect(frame.event_val);
-    let r = run_event_dispatch(heap, &rc, frame.target, frame.event_val, frame.event_handle, frame.stop_propagation, frame.stop_immediate);
+    let r = run_event_dispatch(
+        heap,
+        &rc,
+        frame.target,
+        frame.event_val,
+        frame.event_handle,
+        frame.stop_propagation,
+        frame.stop_immediate,
+    );
     heap.release_temp(base);
     Ok(Value::Bool(r?))
 }
@@ -32007,21 +32011,22 @@ impl ParseLayoutHook {
     }
 }
 
-/// The box's own `transform` evaluated to a 2D matrix in the box's
-/// local frame (origin at its border-box top-left), pivoted around
+/// The box's own transformation — `translate`, `rotate`, `scale`,
+/// and `transform` composed in that fixed order (CSS Transforms 2
+/// §2.1) — evaluated to a 2D matrix in the box's local frame
+/// (origin at its border-box top-left), pivoted around
 /// `transform-origin` — the same evaluation the layout crate's
-/// `scrollable_extent` fold and paint's transform group use, with the
-/// border box as the reference box. `None` when the property is
-/// absent/`none`, or when it cannot be evaluated with absolute-length
-/// resolution (an `em`-based `translate()`, say): such a box counts as
-/// untransformed in the scroll-extent union, just like it renders
-/// untransformed.
+/// `scrollable_extent` fold and paint's transform group use, with
+/// the border box as the reference box. `None` when every property
+/// is absent/`none`, or when the chain cannot be evaluated with
+/// absolute-length resolution (an `em`-based `translate()`, say):
+/// such a box counts as untransformed in the scroll-extent union,
+/// just like it renders untransformed.
 fn subtree_box_local_transform(bx: &LayoutBox) -> Option<bowser_css::TransformMatrix> {
     let style = bx.style.as_ref()?;
     if !has_non_none_transform(style) {
         return None;
     }
-    let transform = style.get_by_index(bowser_css::props::TRANSFORM)?;
     let origin = style
         .get_by_index(bowser_css::props::TRANSFORM_ORIGIN)
         .and_then(bowser_css::TransformOrigin::parse)
@@ -32031,7 +32036,14 @@ fn subtree_box_local_transform(bx: &LayoutBox) -> Option<bowser_css::TransformMa
         reference_height: bx.rect.h.max(0.0),
         resolve_length: &bowser_css::resolve_absolute_length,
     };
-    let m = bowser_css::evaluate_transform(transform, &origin, &ctx)?;
+    let m = bowser_css::evaluate_transforms(
+        style.get_by_index(bowser_css::props::TRANSLATE),
+        style.get_by_index(bowser_css::props::ROTATE),
+        style.get_by_index(bowser_css::props::SCALE),
+        style.get_by_index(bowser_css::props::TRANSFORM),
+        &origin,
+        &ctx,
+    )?;
     [m.a, m.b, m.c, m.d, m.e, m.f]
         .iter()
         .all(|v| v.is_finite())
@@ -34239,9 +34251,7 @@ fn parse_popover_apply(
             .map(|(other, other_el)| {
                 (
                     other,
-                    other_el.and_then(|other_el| {
-                        shim_exit_transition_duration(id, host, other_el)
-                    }),
+                    other_el.and_then(|other_el| shim_exit_transition_duration(id, host, other_el)),
                 )
             })
             .collect()
@@ -34283,13 +34293,9 @@ fn parse_popover_apply(
                     })
                     .map(|(other, _)| *other)
                     .collect();
-                for (other, _) in shim_auto_victims(
-                    host_ref,
-                    &roots,
-                    arena,
-                    &ancestors,
-                    retained_candidates,
-                ) {
+                for (other, _) in
+                    shim_auto_victims(host_ref, &roots, arena, &ancestors, retained_candidates)
+                {
                     roots.exit_retained.remove(&other);
                 }
             }
@@ -47347,10 +47353,7 @@ mod tests {
                 .chain(std::iter::once(detached.arena_index()))
                 .collect();
             let states = shim_popover_states_for_arenas(host, &arenas);
-            for (id, arena) in ["a", "m", "n"]
-                .iter()
-                .zip(arenas.iter().take(3))
-            {
+            for (id, arena) in ["a", "m", "n"].iter().zip(arenas.iter().take(3)) {
                 let state = states.get(arena).copied().unwrap_or("");
                 self.results.borrow_mut().push(format!("{id}:{state}"));
             }
@@ -47359,10 +47362,7 @@ mod tests {
             // the walk missing it — not the attribute being
             // absent, which the old probe could not
             // distinguish.
-            let state = states
-                .get(&detached.arena_index())
-                .copied()
-                .unwrap_or("");
+            let state = states.get(&detached.arena_index()).copied().unwrap_or("");
             self.results.borrow_mut().push(format!("detached:{state}"));
         }
     }
@@ -47396,9 +47396,8 @@ mod tests {
             let pop = host.get_element_by_id("p").expect("p");
             let manual = host.get_element_by_id("m").expect("m");
             let dlg = host.get_element_by_id("d").expect("d");
-            let listeners = PARSE_HOSTS.with(|hosts| {
-                hosts.borrow().get(&id).map(|e| e.listeners.clone())
-            });
+            let listeners =
+                PARSE_HOSTS.with(|hosts| hosts.borrow().get(&id).map(|e| e.listeners.clone()));
             let listeners = listeners.expect("shim slot");
             {
                 let mut roots = listeners.borrow_mut();
@@ -49320,10 +49319,7 @@ mod tests {
             "listener preventDefault must still count after forged calls"
         );
         assert!(outcome.dispatch_error.is_none());
-        assert_eq!(
-            eval_log(&mut vm, "seen.join(';');"),
-            "inline;listener"
-        );
+        assert_eq!(eval_log(&mut vm, "seen.join(';');"), "inline;listener");
         assert_eq!(vm.eval("forged.length;").unwrap(), Value::Int(0));
         // A second, ordinary dispatch still works: no stale frame
         // or armed flag leaked from the forged calls.
@@ -49390,10 +49386,7 @@ mod tests {
             vm.dispatch_wheel(inner, 1.0, 2.0, 0),
             "wheel prevention must still count after CTX_KEY tampering"
         );
-        assert_eq!(
-            eval_log(&mut vm, "seen.join(';');"),
-            "cancel;wheel"
-        );
+        assert_eq!(eval_log(&mut vm, "seen.join(';');"), "cancel;wheel");
         remove_context(ctx);
     }
 
@@ -49483,10 +49476,7 @@ mod tests {
              innerEl.addEventListener('cancel', function() { seen.push('target'); });",
         )
         .unwrap();
-        let halted = vm.dispatch_cancel_event(
-            inner,
-            Some("event.stopImmediatePropagation();"),
-        );
+        let halted = vm.dispatch_cancel_event(inner, Some("event.stopImmediatePropagation();"));
         assert!(!halted.prevented, "stopImmediate alone does not prevent");
         assert_eq!(
             eval_log(&mut vm, "seen.join(';');"),
@@ -49508,10 +49498,7 @@ mod tests {
             "inline prevention counts and capture still runs"
         );
         vm.eval("seen = [];").unwrap();
-        let propagated = vm.dispatch_cancel_event(
-            inner,
-            Some("event.stopPropagation();"),
-        );
+        let propagated = vm.dispatch_cancel_event(inner, Some("event.stopPropagation();"));
         assert!(!propagated.prevented);
         assert_eq!(
             eval_log(&mut vm, "seen.join(';');"),
@@ -49540,10 +49527,7 @@ mod tests {
              outerEl.addEventListener('submit', function() { seen.push('bubble'); });",
         )
         .unwrap();
-        let outcome = vm.dispatch_submit_event(
-            inner,
-            Some("event.stopPropagation();"),
-        );
+        let outcome = vm.dispatch_submit_event(inner, Some("event.stopPropagation();"));
         assert!(!outcome.prevented);
         assert_eq!(
             eval_log(&mut vm, "seen.join(';');"),
@@ -49729,9 +49713,15 @@ mod tests {
         )
         .unwrap();
         let close = vm.dispatch_close_event(inner, Some("return false;"));
-        assert!(!close.prevented, "return false must not prevent non-cancelable close");
+        assert!(
+            !close.prevented,
+            "return false must not prevent non-cancelable close"
+        );
         let toggle = vm.dispatch_toggle_event(inner, "closed", "open", Some("return false;"));
-        assert!(!toggle.prevented, "return false must not prevent non-cancelable toggle");
+        assert!(
+            !toggle.prevented,
+            "return false must not prevent non-cancelable toggle"
+        );
         let cancel = vm.dispatch_cancel_event(inner, Some("return false;"));
         assert!(cancel.prevented, "return false prevents cancelable cancel");
         assert_eq!(
@@ -49795,7 +49785,10 @@ mod tests {
         )
         .unwrap();
         let first = vm.dispatch_cancel_event(inner, None);
-        assert!(!first.prevented, "passive preventDefault must not prevent cancel");
+        assert!(
+            !first.prevented,
+            "passive preventDefault must not prevent cancel"
+        );
         let second = vm.dispatch_cancel_event(inner, None);
         assert!(!second.prevented);
         assert_eq!(
@@ -49973,10 +49966,8 @@ mod tests {
         )
         .unwrap();
         drop(doc);
-        let silent = vm.dispatch_cancel_event(
-            inner,
-            Some("seen.push('inline'); event.preventDefault();"),
-        );
+        let silent =
+            vm.dispatch_cancel_event(inner, Some("seen.push('inline'); event.preventDefault();"));
         assert!(!silent.prevented);
         assert!(silent.inline_error.is_none());
         assert!(
@@ -50008,7 +49999,10 @@ mod tests {
             g.host_event_core_armed = true;
         }
         let r = n_host_event_core(vm.heap_mut(), global, &[]);
-        assert!(r.is_err(), "core failure must propagate, not read as not-prevented");
+        assert!(
+            r.is_err(),
+            "core failure must propagate, not read as not-prevented"
+        );
         assert!(
             rc.borrow().host_event_frames.is_empty(),
             "the failed core consumed its frame"
@@ -52343,10 +52337,7 @@ mod tests {
               </script></body></html>",
         );
         assert_eq!(node_list_str(&mut probe.vm, "globalThis.__pOpen;"), "false");
-        assert_eq!(
-            node_list_str(&mut probe.vm, "globalThis.__dModal;"),
-            "true"
-        );
+        assert_eq!(node_list_str(&mut probe.vm, "globalThis.__dModal;"), "true");
         let p_node = doc.borrow().get_element_by_id("p").expect("div#p");
         let d_node = doc.borrow().get_element_by_id("d").expect("dialog#d");
         assert!(!doc.borrow().is_popover_open(p_node));
@@ -52501,10 +52492,7 @@ mod tests {
               </script></body></html>",
         );
         assert_eq!(node_list_str(&mut probe.vm, "globalThis.__xClosed;"), "");
-        assert_eq!(
-            node_list_str(&mut probe.vm, "globalThis.__dClosed;"),
-            "any"
-        );
+        assert_eq!(node_list_str(&mut probe.vm, "globalThis.__dClosed;"), "any");
         assert_eq!(
             node_list_str(&mut probe.vm, "globalThis.__plainClosed;"),
             ""
@@ -52544,18 +52532,14 @@ mod tests {
             "detached SVG dialog must not leak its closedby attribute"
         );
         assert!(
-            node_list_str(&mut probe.vm, "globalThis.__svgSet;")
-                .contains("NotSupportedError"),
+            node_list_str(&mut probe.vm, "globalThis.__svgSet;").contains("NotSupportedError"),
             "setter on a detached SVG dialog must throw NotSupportedError"
         );
         assert_eq!(
             node_list_str(&mut probe.vm, "globalThis.__htmlClosed;"),
             "any"
         );
-        assert_eq!(
-            node_list_str(&mut probe.vm, "globalThis.__divClosed;"),
-            ""
-        );
+        assert_eq!(node_list_str(&mut probe.vm, "globalThis.__divClosed;"), "");
         remove_context(ContextId(ctx));
     }
 
@@ -52602,10 +52586,7 @@ mod tests {
             "the victim must actually have been open before the dialog show, or the no-toggle pin is vacuous"
         );
         assert_eq!(node_list_str(&mut probe.vm, "globalThis.__pOpen;"), "false");
-        assert_eq!(
-            node_list_str(&mut probe.vm, "globalThis.__dModal;"),
-            "true"
-        );
+        assert_eq!(node_list_str(&mut probe.vm, "globalThis.__dModal;"), "true");
         let p_node = doc.borrow().get_element_by_id("p").expect("div#p");
         let d_node = doc.borrow().get_element_by_id("d").expect("dialog#d");
         assert!(!doc.borrow().is_popover_open(p_node));
@@ -52746,10 +52727,7 @@ mod tests {
             node_list_str(&mut probe.vm, "globalThis.__modalAfterBare;"),
             "true"
         );
-        assert_eq!(
-            node_list_str(&mut probe.vm, "globalThis.__forced;"),
-            "true"
-        );
+        assert_eq!(node_list_str(&mut probe.vm, "globalThis.__forced;"), "true");
         assert_eq!(
             node_list_str(&mut probe.vm, "globalThis.__modalAfterForced;"),
             "true"
@@ -53101,8 +53079,7 @@ mod tests {
         // shim bug where it silently inserted the dialog
         // into the popover set and returned true.
         assert!(
-            node_list_str(&mut probe.vm, "globalThis.__togErr;")
-                .contains("InvalidStateError"),
+            node_list_str(&mut probe.vm, "globalThis.__togErr;").contains("InvalidStateError"),
             "bare toggle on a modal dual must throw InvalidStateError, got: {}",
             node_list_str(&mut probe.vm, "globalThis.__togErr;")
         );
@@ -54455,9 +54432,8 @@ mod tests {
         // `closedBy` reflects the attribute verbatim; the
         // computed query (DOM level) normalizes. A non-dialog
         // getter reads `""`, a non-dialog setter throws.
-        let mut fx = setup(
-            "<html><body><dialog id=\"d\">hi</dialog><div id=\"x\">hi</div></body></html>",
-        );
+        let mut fx =
+            setup("<html><body><dialog id=\"d\">hi</dialog><div id=\"x\">hi</div></body></html>");
         let d = call_get_element_by_id(&mut fx, "d");
         let x = call_get_element_by_id(&mut fx, "x");
         let get = |fx: &mut Fixture, el: Value| {
@@ -54563,12 +54539,7 @@ mod tests {
         let svg_ns = str_val(&mut fx, "http://www.w3.org/2000/svg");
         let dialog_tag = str_val(&mut fx, "dialog");
         let div_tag = str_val(&mut fx, "div");
-        let svg_dlg = call_method(
-            &mut fx,
-            doc_val,
-            n_create_element_ns,
-            &[svg_ns, dialog_tag],
-        );
+        let svg_dlg = call_method(&mut fx, doc_val, n_create_element_ns, &[svg_ns, dialog_tag]);
         let html_dlg = call_method(
             &mut fx,
             doc_val,
@@ -54600,9 +54571,7 @@ mod tests {
                     "setter on a detached SVG dialog must throw NotSupportedError, got {m}"
                 );
             }
-            other => panic!(
-                "closedBy setter on a detached SVG dialog must throw, got {other:?}"
-            ),
+            other => panic!("closedBy setter on a detached SVG dialog must throw, got {other:?}"),
         }
         remove_context(fx.ctx);
     }
@@ -55522,7 +55491,10 @@ mod tests {
             "undefined"
         );
         assert_eq!(
-            snap_str(&mut vm, "document.getElementById('dis').getAttribute('disabled');"),
+            snap_str(
+                &mut vm,
+                "document.getElementById('dis').getAttribute('disabled');"
+            ),
             ""
         );
         // Hidden element: still `undefined`, still hidden.

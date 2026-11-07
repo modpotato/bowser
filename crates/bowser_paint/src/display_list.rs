@@ -48,7 +48,7 @@ use std::sync::Arc;
 
 use bowser_css::{
     ComputedStyle, CssValue, Filter, Stylesheet, TransformContext, TransformOrigin,
-    evaluate_transform, length_to_px, props, resolve_absolute_length,
+    any_transform_specified, evaluate_transforms, length_to_px, props, resolve_absolute_length,
 };
 use bowser_dom::{Document, NodeId, NodeKind};
 use bowser_layout::{
@@ -2050,36 +2050,34 @@ fn css_blend_mode(style: &ComputedStyle) -> BlendMode {
         .unwrap_or(BlendMode::Normal)
 }
 
-/// Whether the box's `transform` is active (any value other than
-/// `none`): per CSS Transforms 1 §6 such boxes create a stacking
-/// context, even when the value evaluates to the identity matrix
-/// (e.g. `translate(0)`).
+/// Whether any of the four transform properties (`transform` plus
+/// the CSS Transforms 2 §5 individuals `translate`/`rotate`/`scale`)
+/// holds a non-`none` value: per CSS Transforms 1 §6 and
+/// Transforms 2 §5 such boxes create a stacking context, even when
+/// the value evaluates to the identity matrix (e.g.
+/// `translate: 0`; `scale: 1`).
 fn css_transform_active(style: &ComputedStyle) -> bool {
-    match style.get_by_index(props::TRANSFORM) {
-        None => false,
-        Some(CssValue::Keyword(k)) => !k.eq_ignore_ascii_case("none"),
-        // `CssValue::Transform` (possibly an empty list) or anything
-        // else the cascade kept: active unless it evaluates to `none`.
-        // An empty transform list is the identity but still counts
-        // (the specified value is not `none`).
-        Some(_) => true,
-    }
+    let get = |idx| style.get_by_index(idx);
+    any_transform_specified(
+        get(props::TRANSLATE),
+        get(props::ROTATE),
+        get(props::SCALE),
+        get(props::TRANSFORM),
+    )
 }
 
-/// Evaluate the box's `transform` to a 2D matrix in page px, pivoted
+/// Evaluate the box's complete transformation — `translate`, then
+/// `rotate`, then `scale`, then `transform`, the fixed order CSS
+/// Transforms 2 §2.1 mandates — to a 2D matrix in page px, pivoted
 /// around `transform-origin` (see
-/// [`bowser_css::evaluate_transform`]). The reference box is the
+/// [`bowser_css::evaluate_transforms`]). The reference box is the
 /// border box (`transform-box` defaults to `view-box`, which is the
-/// border box for HTML elements). Returns `None` when the property is
-/// absent/`none`/unevaluable — the caller then emits no transform
-/// group. Identity matrices are returned (not filtered): the caller
-/// skips the push/pop pair for those, but they still count for
-/// [`creates_stacking_context`].
+/// border box for HTML elements). Returns `None` when every part
+/// is absent/`none`, or when the chain cannot be evaluated — the
+/// caller then emits no transform group. Identity matrices are
+/// returned (not filtered): the caller skips the push/pop pair for
+/// those, but they still count for [`creates_stacking_context`].
 fn css_transform_matrix(style: &ComputedStyle, border_box: Rect) -> Option<[f32; 6]> {
-    let transform = style.get_by_index(props::TRANSFORM)?;
-    if matches!(transform, CssValue::Keyword(k) if k.eq_ignore_ascii_case("none")) {
-        return None;
-    }
     let origin = style
         .get_by_index(props::TRANSFORM_ORIGIN)
         .and_then(TransformOrigin::parse)
@@ -2089,7 +2087,14 @@ fn css_transform_matrix(style: &ComputedStyle, border_box: Rect) -> Option<[f32;
         reference_height: border_box.h.max(0.0),
         resolve_length: &resolve_absolute_length,
     };
-    let m = evaluate_transform(transform, &origin, &ctx)?;
+    let m = evaluate_transforms(
+        style.get_by_index(props::TRANSLATE),
+        style.get_by_index(props::ROTATE),
+        style.get_by_index(props::SCALE),
+        style.get_by_index(props::TRANSFORM),
+        &origin,
+        &ctx,
+    )?;
     if !m.a.is_finite()
         || !m.b.is_finite()
         || !m.c.is_finite()

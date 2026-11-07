@@ -211,9 +211,11 @@ pub(crate) fn parse_filter_value(tokens: &[Token]) -> Option<CssValue> {
 /// `position: fixed` (and absolutely positioned) descendants via one of
 /// this module's properties:
 ///
-/// - `will-change` naming `transform`, `filter`, or `perspective` (CSS
-///   Will Change 1 §3, narrowed by CSS Position 3 §2.1, which lists only
-///   those three as will-change containing-block triggers),
+/// - `will-change` naming `transform`, the CSS Transforms 2 §5
+///   individuals `translate`/`rotate`/`scale`, `filter`, or
+///   `perspective` (CSS Will Change 1 §3, narrowed by CSS Position 3
+///   §2.1, which lists those as will-change containing-block
+///   triggers),
 /// - a non-`none` `filter` (Filter Effects 1 §8),
 /// - a non-`none` `backdrop-filter` (Filter Effects 2 §2),
 /// - a non-`none` `perspective` (CSS Transforms 2),
@@ -294,13 +296,24 @@ fn fixed_cb_props<'a>(get: impl Fn(u8) -> Option<&'a CssValue>) -> bool {
 }
 
 /// `will-change` hints whose non-initial value establishes a
-/// containing block for fixed/absolutely positioned descendants: only
-/// `transform`, `filter`, and `perspective` (CSS Position 3 §2.1).
+/// containing block for fixed/absolutely positioned descendants: the
+/// four transform properties — `transform` and the CSS Transforms 2
+/// §5 individuals `translate`/`rotate`/`scale` — plus `filter` and
+/// `perspective` (CSS Position 3 §2.1; CSS Will Change 1 §3 makes
+/// a hint count when the named property's non-initial value
+/// establishes one). `backdrop-filter`'s own value establishes a
+/// containing block through the [`fixed_cb_props`] property check,
+/// but `will-change: backdrop-filter` is not accepted as a hint —
+/// the same deliberate narrowing the hint list already pinned for
+/// consistency with its tests.
 /// `opacity`, `mix-blend-mode`, and `isolation` create stacking contexts
 /// (CSS Will Change 1 §3) but never containing blocks; `contain` has no
 /// spec basis as a will-change containing-block trigger.
 fn will_change_triggers(hint: &str) -> bool {
-    matches!(hint, "transform" | "filter" | "perspective")
+    matches!(
+        hint,
+        "transform" | "translate" | "rotate" | "scale" | "filter" | "perspective"
+    )
 }
 
 #[cfg(test)]
@@ -460,6 +473,15 @@ mod tests {
             ("will-change: Transform", props::WILL_CHANGE, true),
             ("will-change: filter", props::WILL_CHANGE, true),
             ("will-change: perspective", props::WILL_CHANGE, true),
+            // CSS Transforms 2 §5 hints: the individuals establish a
+            // containing block exactly like `transform` (CSS Will
+            // Change 1 §3 counts a hint whose property's non-initial
+            // value establishes one; CSS Position 3 §2.1 lists the
+            // transform properties among the triggers).
+            ("will-change: translate", props::WILL_CHANGE, true),
+            ("will-change: rotate", props::WILL_CHANGE, true),
+            ("will-change: scale", props::WILL_CHANGE, true),
+            ("will-change: translate, opacity", props::WILL_CHANGE, true),
             // Stacking-context-only hints establish no containing block
             // (CSS Position 3 §2.1), and neither does `contain`.
             ("will-change: opacity", props::WILL_CHANGE, false),

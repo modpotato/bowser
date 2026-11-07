@@ -980,7 +980,7 @@ impl Document {
         // to 0 (`fetch_add` would wrap before the panic fires, letting a
         // catcher see colliding tags).
         let tag = NEXT_DOC_TAG
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
                 if t == u32::MAX { None } else { Some(t + 1) }
             })
             .unwrap_or(u32::MAX);

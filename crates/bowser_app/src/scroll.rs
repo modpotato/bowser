@@ -5552,22 +5552,26 @@ pub(crate) struct TranslateCtx {
     pub viewport_h: f32,
 }
 
-/// The used `translate()` offset of a box's computed `transform`, in
-/// px: how far the box paints from its laid-out position.
+/// The used translation offset of a box's transformation, in px: how
+/// far the box paints from its laid-out position. Covers the
+/// `translate()`/`translatex()`/`translatey()` functions of the
+/// `transform` chain (the parser folds the single-axis forms into
+/// [`bowser_css::TransformFunction::Translate`], and a
+/// space-separated list into a `List` of them) plus the individual
+/// `translate` property (CSS Transforms 2 §5: one or two
+/// length-percentage components; a lone value sets x only).
+/// Percentages resolve against the box's own border-box size in both
+/// paths (CSS Transforms 1 §13.1, Transforms 2 §5).
 ///
-/// Sums every `translate()`/`translatex()`/`translatey()` in the list
-/// (the parser folds the single-axis forms into
-/// [`bowser_css::TransformFunction::Translate`], and a space-separated
-/// list into a `List` of them). Percentages resolve against the box's
-/// own border-box size (CSS Transforms 1 §13.1).
-///
-/// Only translations are resolved. `scale()`/`rotate()` would need a
-/// transform origin and matrix inversion in every hit-test path, and
-/// the opaque `Other` functions (`matrix()`, `skew()`, 3D forms,
-/// `calc()` arguments) cannot be evaluated at all — and none of them
-/// are rendered by paint yet either, so resolving them as identity
-/// keeps hit-testing exactly where rendering is instead of inventing
-/// a second, disagreeing geometry.
+/// Only translations are resolved. `scale()`/`rotate()` — and the
+/// individual `rotate`/`scale` properties — would need a transform
+/// origin and matrix inversion in every hit-test path, and the
+/// opaque `Other` functions (`matrix()`, `skew()`, 3D forms,
+/// `calc()` arguments) cannot be evaluated at all — so resolving
+/// them as identity keeps hit-testing's translation-only model
+/// uniform across the `transform` chain and the individual
+/// properties, instead of inventing a second, disagreeing geometry
+/// for the latter.
 pub(crate) fn box_translate(
     style: Option<&bowser_css::ComputedStyle>,
     box_w: f32,
@@ -5594,6 +5598,28 @@ pub(crate) fn box_translate(
             }
         }
         _ => {}
+    }
+    // The individual `translate` property (CSS Transforms 2 §5):
+    // `none` (the initial) is a bare keyword and contributes nothing;
+    // otherwise one or two components, x against the width and y
+    // against the height — the same resolution the `translate()`
+    // functions above use. A component that cannot be resolved
+    // contributes zero, same as an unresolvable function argument.
+    match style.get("translate") {
+        Some(CssValue::List(items)) => match items.as_slice() {
+            [x, y] => {
+                tx += translate_len_px(x, box_w, style, ctx);
+                ty += translate_len_px(y, box_h, style, ctx);
+            }
+            [x] => {
+                tx += translate_len_px(x, box_w, style, ctx);
+            }
+            _ => {}
+        },
+        Some(single) => {
+            tx += translate_len_px(single, box_w, style, ctx);
+        }
+        None => {}
     }
     (tx, ty)
 }
@@ -9039,6 +9065,30 @@ mod tests {
         assert_eq!(tree.innermost_at(vx, vy), isc);
         // ...not its pre-transform one, which now belongs to the page
         // behind the translated scroller.
+        assert_eq!(tree.innermost_at(port.x + 10.0, port.y + 10.0), 0);
+    }
+
+    /// The CSS Transforms 2 §5 individual `translate` property drives
+    /// the same offset the `translate()` function does: a scroller
+    /// wrapped in `translate: 100px 50px` hits at its visual
+    /// location, not its pre-transform one.
+    const INDIVIDUAL_TRANSLATE_HTML: &[u8] = TRANSLATE_HTML;
+    const INDIVIDUAL_TRANSLATE_CSS: &str = "#wrap { translate: 100px 50px; } \
+        #sc { overflow-y: auto; height: 100px; width: 200px; } \
+        #tall { height: 500px; }";
+
+    #[test]
+    fn innermost_at_hits_individual_translate_scroller_at_visual_location() {
+        let (doc, root) = layout_html(INDIVIDUAL_TRANSLATE_HTML, INDIVIDUAL_TRANSLATE_CSS);
+        let (_doc_state, _elements, tree) = build_tree(&doc, &root);
+        let sc = doc.get_element_by_id("sc").expect("sc");
+        let isc = tree.index_of(sc).expect("sc container");
+        let port = tree.container(isc).scrollport;
+        // Same offset as the function form above...
+        assert_eq!(tree.container(isc).transform_offset, (100.0, 50.0));
+        // ...so the same points hit and miss.
+        let (vx, vy) = (port.x + 100.0 + 10.0, port.y + 50.0 + 10.0);
+        assert_eq!(tree.innermost_at(vx, vy), isc);
         assert_eq!(tree.innermost_at(port.x + 10.0, port.y + 10.0), 0);
     }
 

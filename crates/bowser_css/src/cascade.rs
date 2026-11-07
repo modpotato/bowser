@@ -1487,16 +1487,16 @@ computed_props! {
     OVERFLOW_INLINE = "overflow-inline",
     OPACITY = "opacity",
     MIX_BLEND_MODE = "mix-blend-mode",
-    // CSS Transforms 1: not inherited. Only the containing-block
-    // effect is implemented (a non-`none` transform makes the box the
-    // containing block for `position: fixed` descendants); visual
-    // rendering of the transform itself is future work.
+    // CSS Transforms 1: not inherited. Visual rendering wraps the
+    // box's painting in a transform group (paint's
+    // `css_transform_matrix`), and a non-`none` value makes the box
+    // the containing block for `position: fixed` descendants.
     TRANSFORM = "transform",
     // CSS Transforms 2 §5 (w87): the three individual transform
     // properties, not inherited, each `none` (the initial) by
     // default. They render in the fixed order `translate`, then
     // `rotate`, then `scale`, before `transform` (see
-    // `individual_transform_matrix` in `value.rs`); any non-`none`
+    // `evaluate_transforms` in `value.rs`); any non-`none`
     // value makes the box the containing block for fixed descendants
     // and creates a stacking context, exactly like `transform`.
     TRANSLATE = "translate",
@@ -7170,7 +7170,7 @@ pub fn is_valid_for_property(property: &str, value: &CssValue) -> bool {
             is_kw(value, &["none"])
                 || matches!(value,
                     CssValue::List(items) if (1..=2).contains(&items.len())
-                        && items.iter().all(|i| is_length_or_pct(i)))
+                        && items.iter().all(&is_length_or_pct))
                 || is_length_or_pct(value)
         }
         "rotate" => {
@@ -14557,12 +14557,15 @@ mod tests {
         // (190 slots total) plus one overlay slot (191 total). w80
         // adds five transition slots (196 total), crossing the 192
         // boundary: the memo bitset grows from 3 to 4 words, so the
-        // bound moves from 48 to 56.
+        // bound moves from 48 to 56. w87 adds the three CSS
+        // Transforms 2 §5 individual properties (199 total); 199
+        // slots is still under 256, so the bitset bound is unchanged
+        // and the dense array is 199 * 8 bytes.
         assert_eq!(std::mem::size_of::<ComputedStyle>(), 24);
         assert!(std::mem::size_of::<MemoSet>() <= 56);
         assert_eq!(
             PROP_COUNT * std::mem::size_of::<Option<Arc<CssValue>>>(),
-            1568
+            1592
         );
     }
 

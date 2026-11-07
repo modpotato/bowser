@@ -1090,17 +1090,20 @@ pub fn overflow_axes(style: &bowser_css::ComputedStyle) -> ((bool, bool), (bool,
     ((container(ox), container(oy)), (user(ox), user(oy)))
 }
 
-/// Whether the computed `transform` is non-`none`: such a box
-/// establishes a containing block for `position: fixed` descendants
-/// (CSS Transforms 1 §3). `none` computes to `Keyword("none")`; any
-/// function list computes to [`CssValue::Transform`] (one entry per
-/// function, or a `List` of them for a space-separated list).
+/// Whether any of the four transform properties holds a non-`none`
+/// value: such a box establishes a containing block for
+/// `position: fixed` descendants (CSS Transforms 1 §3, for
+/// `transform`; CSS Transforms 2 §5, for the individuals). `none`
+/// computes to `Keyword("none")`; any function list computes to
+/// [`CssValue::Transform`] (one entry per function, or a `List` of
+/// them for a space-separated list).
 pub fn has_non_none_transform(style: &bowser_css::ComputedStyle) -> bool {
-    match style.get_by_index(props::TRANSFORM) {
-        Some(CssValue::Transform(_)) => true,
-        Some(CssValue::List(items)) => items.iter().any(|i| matches!(i, CssValue::Transform(_))),
-        _ => false,
-    }
+    bowser_css::any_transform_specified(
+        style.get_by_index(props::TRANSLATE),
+        style.get_by_index(props::ROTATE),
+        style.get_by_index(props::SCALE),
+        style.get_by_index(props::TRANSFORM),
+    )
 }
 
 /// Whether the computed style establishes a containing block for
@@ -1196,21 +1199,23 @@ fn position_of_box(box_: &LayoutBox) -> style::Position {
 /// (The scroller's own padding box is the scrollport frame, not scrolled
 /// content, so a fixed-CB trigger on the scroller is NOT a fixed
 /// containing block inside itself.)
-/// The box's own `transform` evaluated to a 2D matrix in the box's
-/// local frame (origin at its border-box top-left), pivoted around
-/// `transform-origin` — the same evaluation paint performs for the
-/// box's transform group, with the border box as the reference box
-/// (`transform-box` defaults to `view-box`, the border box for HTML
-/// elements). `None` when the property is absent/`none`, or when it
-/// cannot be evaluated with absolute-length resolution (an `em`-based
-/// `translate()`, say): paint likewise renders such a box
-/// untransformed, so the extent walk treats it as untransformed too.
+/// The box's own transformation — `translate`, `rotate`, `scale`, and
+/// `transform` composed in that fixed order (CSS Transforms 2 §2.1) —
+/// evaluated to a 2D matrix in the box's local frame (origin at its
+/// border-box top-left), pivoted around `transform-origin` — the
+/// same evaluation paint performs for the box's transform group,
+/// with the border box as the reference box (`transform-box`
+/// defaults to `view-box`, the border box for HTML elements).
+/// `None` when every property is absent/`none`, or when the chain
+/// cannot be evaluated with absolute-length resolution (an
+/// `em`-based `translate()`, say): paint likewise renders such a
+/// box untransformed, so the extent walk treats it as untransformed
+/// too.
 fn box_local_transform(b: &LayoutBox) -> Option<bowser_css::TransformMatrix> {
     let style = b.style.as_ref()?;
     if !has_non_none_transform(style) {
         return None;
     }
-    let transform = style.get_by_index(props::TRANSFORM)?;
     let origin = style
         .get_by_index(props::TRANSFORM_ORIGIN)
         .and_then(bowser_css::TransformOrigin::parse)
@@ -1220,7 +1225,14 @@ fn box_local_transform(b: &LayoutBox) -> Option<bowser_css::TransformMatrix> {
         reference_height: b.rect.h.max(0.0),
         resolve_length: &bowser_css::resolve_absolute_length,
     };
-    let m = bowser_css::evaluate_transform(transform, &origin, &ctx)?;
+    let m = bowser_css::evaluate_transforms(
+        style.get_by_index(props::TRANSLATE),
+        style.get_by_index(props::ROTATE),
+        style.get_by_index(props::SCALE),
+        style.get_by_index(props::TRANSFORM),
+        &origin,
+        &ctx,
+    )?;
     [m.a, m.b, m.c, m.d, m.e, m.f]
         .iter()
         .all(|v| v.is_finite())
@@ -2375,6 +2387,66 @@ mod transform_extent_tests {
         );
         assert_eq!(c.max, (50.0, 30.0));
         assert_eq!(c.scroll_origin, (0.0, 0.0));
+    }
+
+    #[test]
+    fn extent_individual_translate_extends_max() {
+        // CSS Transforms 2 §5: `translate: 50px 0` extends the region
+        // exactly like `transform: translate(50px, 0)` above.
+        let c = container(
+            &format!("{BASE} #c {{ width: 100px; height: 100px; translate: 50px 0; }}"),
+            DOC,
+        );
+        assert_eq!(c.max, (50.0, 0.0));
+        assert_eq!(c.scroll_origin, (0.0, 0.0));
+    }
+
+    #[test]
+    fn extent_individual_scale_about_center_origin() {
+        // `scale: 2` grows the 100x100 child to (-50,-50)..(150,150),
+        // same as `transform: scale(2)` (its test above).
+        let c = container(
+            &format!("{BASE} #c {{ width: 100px; height: 100px; scale: 2; }}"),
+            DOC,
+        );
+        assert_eq!(c.max, (50.0, 50.0));
+        assert_eq!(c.scroll_origin, (-50.0, -50.0));
+    }
+
+    #[test]
+    fn extent_individual_rotate_swaps_axes() {
+        // `rotate: 90deg` swaps the 100x50 child's axes like
+        // `transform: rotate(90deg)` — same bounds as its test above.
+        let c = container(
+            &format!("{BASE} #c {{ width: 100px; height: 50px; rotate: 90deg; }}"),
+            DOC,
+        );
+        assert_eq!(c.max, (0.0, 0.0));
+        assert!(
+            (c.scroll_origin.0 - 0.0).abs() < 0.001 && (c.scroll_origin.1 + 25.0).abs() < 0.001,
+            "scroll_origin {:?}",
+            c.scroll_origin
+        );
+    }
+
+    #[test]
+    fn extent_individual_and_transform_chain_compose() {
+        // Same shape as `extent_nested_transforms_compose` above, but
+        // the inner box moves via the individual `translate` property
+        // instead of `transform: translate()`: the region must come
+        // out identical (CSS Transforms 2 §2.1 has the individuals
+        // render before `transform`, and a chain of one translation
+        // composes the same either way).
+        let c = container(
+            &format!(
+                "{BASE} \
+                 #a {{ width: 100px; height: 100px; transform: translate(60px, 0); }} \
+                 #b {{ position: absolute; left: 50px; top: 50px; \
+                       width: 60px; height: 60px; translate: 0 30px; }}"
+            ),
+            "<html><body><div id=\"s\"><div id=\"a\"><div id=\"b\">x</div></div></div></body></html>",
+        );
+        assert_eq!(c.max, (70.0, 40.0));
     }
 }
 
