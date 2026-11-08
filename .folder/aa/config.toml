@@ -2,23 +2,32 @@
 endpoint = "https://logfare.ai/v1"
 model = "glm-5.3"
 api_key_env = "LOGFARE_API_KEY"
-reasoning_effort = "max"
+reasoning_effort = "high"
 stream = true
-timeout_seconds = 300
+timeout_seconds = 600
 max_retries = 3
 
 [agent]
 auto_commit = true
+# 0 = uncapped steps so iterations never abort on max_steps
+max_steps = 0
+max_task_depth = 0
+task_max_steps = 64
 
 [permissions]
 approval = "full-auto"
 
 [code_mode]
 enabled = true
+max_tool_calls = 512
+timeout_seconds = 600
 
 [context]
-falloff_chars = 240000
-falloff_keep_tail = 16
+falloff_chars = 3200000
+max_file_read_chars = 800000
+falloff_keep_tail = 64
+include_repo_map = true
+repo_map_max_chars = 64000
 
 [mcp_servers.fff]
 command = "fff-mcp"

@@ -360,6 +360,134 @@ pub struct FontCache {
     /// is cleared — in production faces are never removed, so this
     /// retains nothing the faces do not already retain.
     counted_owned: HashMap<usize, Arc<Vec<u8>>>,
+    /// Minted [`FontKey`] of the embedded fallback face: every
+    /// fallback chain (see [`FontCache::chain_for`]) ends here, so
+    /// per-character fallback always terminates in a face that
+    /// exists. Minted once at construction and inserted into
+    /// `by_key`, so all chains share one fallback allocation
+    /// instead of re-copying the embedded bytes per chain.
+    fallback_key: FontKey,
+    /// Which discovered face (index into `faces`) minted each
+    /// [`FontKey`], for family-exclusion in
+    /// [`FontCache::chain_for`]: a chain must diversify coverage,
+    /// not echo the primary's own weight/style siblings.
+    /// `usize::MAX` marks the embedded fallback face (which has no
+    /// `faces` entry).
+    key_face: RefCell<FnvHashMap<FontKey, usize>>,
+    /// Per-key fallback chains (see [`FontCache::chain_for`]),
+    /// built lazily on the first
+    /// [`font_data`](FontCache::font_data) / snapshot for a key and
+    /// shared by every later clone (`Arc` bump). A chain is a pure
+    /// function of the face list, which only grows, so an entry can
+    /// only miss faces installed *after* it was built; installs
+    /// clear the map (see the generation bumps in
+    /// [`FontCache::install_font`] / `install_font_owned_inner`) so
+    /// later builds pick new faces up. Clones already handed to
+    /// backends keep their old chain until the resolver hook is
+    /// rebuilt — hook identity is what flushes the backends'
+    /// thread-local font-data caches.
+    chains: RefCell<FnvHashMap<FontKey, Arc<FallbackChain>>>,
+}
+
+/// One step of a per-character fallback chain (CSS Fonts 4 §5.2:
+/// font matching is per character run, not per whole run).
+///
+/// The chain lives on [`FontData`] (see
+/// [`FontData::fallback_chain`]): backends resolve a
+/// [`FontKey`](crate::display_list::FontKey) to its primary
+/// [`FontData`] through the existing hook, and the chain arrives
+/// with it — no new hook seam. `key` names the face for the glyph
+/// caches (both atlases key by `(FontKey, glyph id, size)`), `data`
+/// carries the bytes for shaping/rasterizing, and `covers` is the
+/// lazily-built coverage probe (see [`FontCache::chain_for`]).
+#[derive(Debug)]
+pub struct ChainFace {
+    /// The face's [`FontKey`] (its own key, not the primary's).
+    pub key: FontKey,
+    /// The face's decoded bytes (shared [`Arc`], not a copy).
+    pub data: FontData,
+    /// Cached charmap proxy: materializes the coverage probe
+    /// against this face without re-walking the `cmap` tables.
+    charmap: swash::proxy::CharmapProxy,
+}
+
+impl ChainFace {
+    /// Coverage probe: does this face carry a non-`.notdef` glyph
+    /// for `ch`? Materializes the cached [`swash::CharmapProxy`]
+    /// against this face's own bytes — one slice borrow, no table
+    /// walk. `false` when the face's bytes do not parse (chain
+    /// faces parse at build time, so this is belt-and-braces).
+    pub fn covers(&self, ch: char) -> bool {
+        self.data
+            .font_ref()
+            .is_some_and(|font| self.charmap.materialize(&font).map(ch) != 0)
+    }
+}
+
+/// A face plus its per-character fallback chain, [`FontCache`]-local.
+///
+/// `faces[0]` is the primary (the face the run was resolved to);
+/// the last entry is always the embedded fallback, so the chain is
+/// never empty when built through [`FontCache::chain_for`]. Shaping
+/// consults it per script/coverage run (see
+/// [`shape_text`](crate::text::shape_text)); the paint backends
+/// consult it per glyph (`face_at` — the atlas needs each glyph's
+/// own face's [`FontKey`] to key the cache, and its bytes to
+/// rasterize).
+///
+/// The [`Arc`] wrapper is what threads the chain from the cache to
+/// the backends without a new hook: it rides [`FontData`] (see
+/// [`FontData::fallback_chain`]).
+#[derive(Debug)]
+pub struct FallbackChain {
+    faces: Box<[ChainFace]>,
+}
+
+impl FallbackChain {
+    /// The primary face (index 0, never absent on a cache-built chain).
+    pub fn primary(&self) -> &ChainFace {
+        &self.faces[0]
+    }
+
+    /// The face a shaped glyph came from: the shaper records the
+    /// chain index each glyph was shaped with. Index 0 names the
+    /// primary; out-of-range indices (a stale run from a pre-chain
+    /// clone) fall back to the primary rather than panicking the
+    /// painter.
+    pub fn face_at(&self, index: u16) -> &ChainFace {
+        self.faces
+            .get(usize::from(index))
+            .unwrap_or_else(|| self.primary())
+    }
+
+    /// Length of the chain (primary + secondaries + fallback); used
+    /// by the shaper to attribute glyphs to the right face index.
+    pub fn len(&self) -> usize {
+        self.faces.len()
+    }
+
+    /// Whether the chain has no faces (only possible for a
+    /// hand-built chain; [`FontCache::chain_for`] always emits at
+    /// least the primary and the fallback).
+    pub fn is_empty(&self) -> bool {
+        self.faces.is_empty()
+    }
+
+    /// Iterate all faces (primary through fallback), for coverage
+    /// probing during shaping.
+    pub fn iter(&self) -> impl Iterator<Item = &ChainFace> {
+        self.faces.iter()
+    }
+
+    /// Index of `key` in the chain, if present: shaping uses this to
+    /// attribute run steps to existing entries (and to dedupe a
+    /// candidate that IS the primary).
+    pub fn index_of(&self, key: FontKey) -> Option<u16> {
+        self.faces
+            .iter()
+            .position(|face| face.key == key)
+            .map(|i| i as u16)
+    }
 }
 
 // Public API: the render and backend workers resolve fonts through
@@ -375,6 +503,10 @@ impl FontCache {
     /// The embedded fallback face guarantees a default even on fontless
     /// systems.
     pub fn new() -> Self {
+        // Embedded fallback face first, so every cache-local key space
+        // starts with it and every chain can name it: minted before
+        // discovery so `fallback_key` is set even on fontless systems.
+        let fallback_data = face_data(&fallback_face().source).expect("embedded face loads");
         let mut cache = Self {
             faces: discover_system_faces(),
             fallback: fallback_face(),
@@ -389,7 +521,11 @@ impl FontCache {
             generation: 0,
             owned_bytes: 0,
             counted_owned: HashMap::new(),
+            fallback_key: FontKey(0),
+            key_face: RefCell::new(FnvHashMap::default()),
+            chains: RefCell::new(FnvHashMap::default()),
         };
+        cache.fallback_key = cache.insert_data_inner(fallback_data, usize::MAX);
         cache.default_key = cache.resolve("serif", 400, FontStyle::Normal);
         cache
     }
@@ -476,8 +612,17 @@ impl FontCache {
     /// Access the decoded bytes for `key`. The glyph/shaping worker uses
     /// this to get [`FontData::font_ref`]. Cloned (the bytes are
     /// `Arc`-shared, so this is a refcount bump, not a copy).
+    ///
+    /// The clone carries its fallback chain (attached here, built
+    /// lazily per key): the shaper consults it per coverage run and
+    /// the backends per glyph, so per-character fallback (CSS Fonts
+    /// 4 §5.2) reaches both with no new hook seam.
     pub fn font_data(&self, key: FontKey) -> Option<FontData> {
-        self.by_key.borrow().get(&key).cloned()
+        let mut data = self.by_key.borrow().get(&key).cloned()?;
+        if data.chain.is_none() {
+            data.chain = Some(self.chain_for(key));
+        }
+        Some(data)
     }
 
     /// A `Send + Sync + 'static` font-data hook over the faces resolved so
@@ -520,8 +665,22 @@ impl FontCache {
     }
 
     /// Copy of the resolved faces, for building backend hooks.
+    ///
+    /// Each clone carries its fallback chain ([`FontData::chain`]):
+    /// backends resolve a [`FontKey`] through the hook and get the
+    /// chain with the bytes, so per-character fallback reaches the
+    /// shaper and the per-glyph `face_at` reaches the atlases with
+    /// no new hook seam.
     pub(crate) fn snapshot(&self) -> FnvHashMap<FontKey, FontData> {
-        self.by_key.borrow().clone()
+        let raw = self.by_key.borrow().clone();
+        let mut out = FnvHashMap::with_capacity_and_hasher(raw.len(), FnvBuildHasher);
+        for (key, mut data) in raw {
+            if data.chain.is_none() {
+                data.chain = Some(self.chain_for(key));
+            }
+            out.insert(key, data);
+        }
+        out
     }
 
     /// Install an in-memory font face: indexes its family/weight/style
@@ -557,6 +716,10 @@ impl FontCache {
         }
         if installed {
             self.generation += 1;
+            // A new face changes what the per-key fallback chains
+            // should contain (see `chains`): drop them so the next
+            // `font_data` rebuilds with the new face included.
+            self.chains.borrow_mut().clear();
             self.invalidate_families(&families);
         }
         installed
@@ -714,6 +877,9 @@ impl FontCache {
                 self.owned_bytes += new_bytes;
             }
             self.generation += 1;
+            // Same as the static install above: rebuilt chains must
+            // see the new face.
+            self.chains.borrow_mut().clear();
             self.invalidate_families(&families);
         }
         installed
@@ -874,18 +1040,219 @@ impl FontCache {
     /// when the file is unreadable (it changed since discovery).
     fn load_face(&self, index: usize) -> Option<FontKey> {
         let data = face_data(&self.faces[index].source)?;
-        Some(self.insert_data(data))
+        Some(self.insert_data_inner(data, index))
     }
 
     /// Mint a [`FontKey`] for decoded face bytes.
     fn insert_data(&self, data: FontData) -> FontKey {
+        self.insert_data_inner(data, usize::MAX)
+    }
+
+    /// [`FontCache::insert_data`] with the discovered-face index
+    /// that produced the bytes, for family exclusion in
+    /// [`FontCache::chain_for`] (see `key_face`). `usize::MAX`
+    /// marks bytes that did not come from the discovered face list
+    /// (the embedded fallback, or a load failure).
+    fn insert_data_inner(&self, data: FontData, face: usize) -> FontKey {
         let key = FontKey(self.next_key.get());
         self.next_key.set(key.0 + 1);
         self.by_key.borrow_mut().insert(key, data);
+        self.key_face.borrow_mut().insert(key, face);
         // A new face widens the key space: drop the cached resolver so
         // the next `resolver()` rebuilds over every resolved face.
         self.cached_resolver.borrow_mut().take();
         key
+    }
+
+    /// Bound on fallback-chain length: the primary plus a handful of
+    /// coverage-diverse faces plus the terminal fallback. Few real pages
+    /// need more; the cap keeps a pathological face list from building a
+    /// chain whose per-char probe cost grows with discovery size.
+    const MAX_CHAIN_LEN: usize = 12;
+
+    /// Bound on candidate *bytes* loaded per fallback chain: a chain
+    /// probe loads real font files, and letting a handful of 20MB CJK
+    /// collections fill a chain would both pin that memory and slow
+    /// every per-char coverage probe. 2MB covers the DejaVu/URW-scale
+    /// faces that actually diversify Latin systems; monsters are
+    /// skipped and the terminal fallback still guarantees coverage
+    /// termination.
+    const MAX_CHAIN_CANDIDATE_BYTES: usize = 2 * 1024 * 1024;
+
+    /// The per-character fallback chain for the face `primary`: the
+    /// primary itself, then coverage-diverse candidate faces from other
+    /// families, then the embedded fallback (see [`ChainFace`]). CSS
+    /// Fonts 4 §5.2 — font matching is per character, not per run: a page
+    /// styled `serif` whose serif face lacks Arabic coverage must render
+    /// Arabic through a face that has it, which is exactly what the
+    /// shaper does with this chain (see
+    /// [`shape_text`](crate::text::shape_text)).
+    ///
+    /// Candidates are *discovered* faces whose every family differs
+    /// from the primary's own (`key_face` maps the key back to its face;
+    /// a key with no entry — the embedded fallback or an installed
+    /// webfont — has no families to exclude, but also is never a useful
+    /// secondary candidate in practice, so it enters only via the
+    /// terminal fallback). Discovery order wins: system faces were
+    /// indexed in directory order, and the first diverse face has
+    /// historically had the broadest coverage here.
+    ///
+    /// Built lazily per key and cached in `chains` (`Arc`-shared by
+    /// every later [`font_data`](Self::font_data) clone), so the
+    /// candidate scan runs once per resolved key, not per shaping
+    /// call. Installs clear the cache (see the generation bumps), so a
+    /// later build picks up faces installed since; clones already in a
+    /// backend keep the old chain until the next resolver rebuild —
+    /// acceptable, matching the shape-cache invalidation story (see
+    /// the [`ShapeCache`](crate::text::ShapeCache) docs).
+    ///
+    /// Terminal fallback: the chain always ends at [`fallback_key`],
+    /// whose face exists by construction, so per-character probing
+    /// (first chain step whose `covers(ch)` holds) always terminates
+    /// with *some* glyph — worst case `.notdef` from the fallback
+    /// face, the same situation as today's whole-run behavior.
+    fn chain_for(&self, primary: FontKey) -> Arc<FallbackChain> {
+        if let Some(chain) = self.chains.borrow().get(&primary) {
+            return Arc::clone(chain);
+        }
+        // The primary's own face (for family exclusion below);
+        // `usize::MAX` marks the embedded fallback (never a primary
+        // in practice — `resolve` lands on discovered faces first —
+        // but handle it: no families to exclude then).
+        let primary_face = self
+            .key_face
+            .borrow()
+            .get(&primary)
+            .copied()
+            .unwrap_or(usize::MAX);
+        let primary_families: Vec<String> = match primary_face {
+            usize::MAX => Vec::new(),
+            i if i < self.faces.len() => self.faces[i].families.clone(),
+            _ => Vec::new(),
+        };
+        // Candidate face indices, in the order they should be
+        // probed. Mirrors what real font fallback does: walk the
+        // *generic* candidate lists (sans-serif first — in practice
+        // the broadest-coverage face family on Latin systems, e.g.
+        // DejaVu Sans covering what DejaVu Serif lacks), then the
+        // remaining discovery list for whatever the well-known names
+        // do not cover. Deduped, family-excluded against the
+        // primary, and one-face-per-file (a `.ttc` collection's
+        // dozens of faces cover the same scripts; letting them fill
+        // every slot just pins memory).
+        let mut candidates: Vec<usize> = Vec::new();
+        let mut seen_files: HashSet<PathBuf> = HashSet::new();
+        if let Some(path) = self.face_path(primary_face) {
+            seen_files.insert(path);
+        }
+        let mut push_candidate = |index: usize, cache: &FontCache| {
+            if index == primary_face || candidates.contains(&index) {
+                return;
+            }
+            let Some(face) = cache.faces.get(index) else { return };
+            if face
+                .families
+                .iter()
+                .any(|name| primary_families.contains(name))
+            {
+                return;
+            }
+            if let Some(path) = cache.face_path(index) {
+                if !seen_files.insert(path) {
+                    return;
+                }
+            }
+            candidates.push(index);
+        };
+        for generic in [
+            GenericFamily::SansSerif,
+            GenericFamily::Monospace,
+            GenericFamily::Serif,
+            GenericFamily::Cursive,
+            GenericFamily::Fantasy,
+        ] {
+            for name in generic_candidates(generic) {
+                if let Some(index) = self.best_face(name, 400, FontStyle::Normal) {
+                    push_candidate(index, self);
+                }
+            }
+        }
+        for (index, _) in self.faces.iter().enumerate() {
+            push_candidate(index, self);
+        }
+        // Assemble: primary, then the candidates above (byte-budgeted
+        // per chain), then the fallback.
+        let mut faces: Vec<ChainFace> = Vec::with_capacity(Self::MAX_CHAIN_LEN);
+        if let Some(entry) = self.chain_entry(primary) {
+            faces.push(entry);
+        }
+        let mut candidate_bytes = 0usize;
+        for index in candidates {
+            if faces.len() + 1 >= Self::MAX_CHAIN_LEN {
+                break;
+            }
+            let Some(key) = self.load_face(index) else {
+                continue; // unreadable since discovery: skip it
+            };
+            if faces.iter().any(|entry| entry.key == key) {
+                continue;
+            }
+            // Budget: skip candidates whose bytes would blow the
+            // retained set past the budget. A monster font (CJK
+            // collections are ~20MB) is exactly the case: probing it
+            // per run is also the slowest cmap walk there is.
+            let bytes = self
+                .by_key
+                .borrow()
+                .get(&key)
+                .map(|data| data.bytes().len())
+                .unwrap_or(0);
+            if bytes > 0 && candidate_bytes + bytes > Self::MAX_CHAIN_CANDIDATE_BYTES {
+                continue;
+            }
+            candidate_bytes += bytes;
+            if let Some(entry) = self.chain_entry(key) {
+                faces.push(entry);
+            }
+        }
+        // Terminal fallback: always present, so per-character
+        // probing terminates on a face that exists.
+        if let Some(entry) = self.chain_entry(self.fallback_key) {
+            faces.push(entry);
+        }
+        let chain = Arc::new(FallbackChain { faces: faces.into() });
+        self.chains.borrow_mut().insert(primary, Arc::clone(&chain));
+        chain
+    }
+
+    /// Source file of discovered face `index`, if it has one (embedded
+    /// and installed faces have none). Used for the one-face-per-file
+    /// rule in [`FontCache::chain_for`].
+    fn face_path(&self, index: usize) -> Option<PathBuf> {
+        match self.faces.get(index)?.source {
+            FaceSource::File { ref path, .. } => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    /// One [`ChainFace`] for `key`: its [`FontData`] plus a cached
+    /// charmap proxy for the coverage probe. `None` when the face's
+    /// bytes do not resolve (they were readable when the key was
+    /// minted; a file removed underneath the process cannot be
+    /// re-read, and a chain entry that cannot shape is useless).
+    fn chain_entry(&self, key: FontKey) -> Option<ChainFace> {
+        // Raw `by_key` read, NOT `font_data`: that attaches the very
+        // chain being built here (a `chain_for` inside `chain_for` —
+        // the `chains` map has no entry yet, so it would recurse).
+        let data = self.by_key.borrow().get(&key).cloned()?;
+        // Build the proxy while `font` borrows `data`, then drop the
+        // borrow before moving `data` into the entry (the proxy is a
+        // plain `Copy` integer pair — it borrows nothing).
+        let charmap = {
+            let font = data.font_ref()?;
+            swash::proxy::CharmapProxy::from_font(&font)
+        };
+        Some(ChainFace { key, data, charmap })
     }
 
     /// Cached [`MeasureSetup`] for `(key, font_size)`, building the
@@ -1070,14 +1437,19 @@ fn face_data(source: &FaceSource) -> Option<FontData> {
             // and thread-local cache entry that names this face.
             bytes: Arc::new(bytes),
             face_index: *index as usize,
+            // Chains attach at `font_data` time, keyed by the
+            // minted `FontKey`; raw `face_data` has no key yet.
+            chain: None,
         }),
         FaceSource::Embedded { bytes, index } => Some(FontData {
             bytes: Arc::new(bytes.to_vec()),
             face_index: *index as usize,
+            chain: None,
         }),
         FaceSource::Owned { bytes, index } => Some(FontData {
             bytes: Arc::clone(bytes),
             face_index: *index as usize,
+            chain: None,
         }),
     }
 }
@@ -2683,6 +3055,14 @@ fn decode_woff2(bytes: &[u8]) -> Option<Vec<u8>> {
 pub struct FontData {
     bytes: Arc<Vec<u8>>,
     face_index: usize,
+    /// Per-character fallback chain for this face (CSS Fonts 4 §5.2),
+    /// built lazily by [`FontCache::chain_for`] and attached by
+    /// [`FontCache::font_data`] (and the resolver snapshots the same
+    /// [`FontData`] clones, so backends receive the chain with the
+    /// bytes through the *existing* hook — no new seam). `None` only
+    /// for [`FontData`] constructed outside the cache (tests that
+    /// hand-build bytes; the backends never see those).
+    chain: Option<Arc<FallbackChain>>,
 }
 
 impl FontData {
@@ -2709,6 +3089,13 @@ impl FontData {
     /// not parse (should not happen for faces that came out of discovery).
     pub fn font_ref(&self) -> Option<swash::FontRef<'_>> {
         swash::FontRef::from_index(&self.bytes, self.face_index)
+    }
+
+    /// The per-character fallback chain for this face, if one was
+    /// built (cache-resolved faces always carry one; hand-built
+    /// [`FontData`] — test bytes constructed directly — does not).
+    pub fn fallback_chain(&self) -> Option<&FallbackChain> {
+        self.chain.as_deref()
     }
 }
 

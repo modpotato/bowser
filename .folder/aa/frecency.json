@@ -19,13 +19,21 @@
     "score": 1.0,
     "last": 1794030245
   },
+  "crates/bowser_app/src/scroll.rs": {
+    "score": 3.996083081112919,
+    "last": 1794046572
+  },
   "crates/bowser_css/src/cascade.rs": {
-    "score": 61.57702724261426,
-    "last": 1794036156
+    "score": 66.75625247896838,
+    "last": 1794047758
   },
   "crates/bowser_css/src/cbprops.rs": {
-    "score": 10.805917367680161,
-    "last": 1794035592
+    "score": 19.65806455677262,
+    "last": 1794046654
+  },
+  "crates/bowser_css/src/lib.rs": {
+    "score": 1.9999828089974552,
+    "last": 1794044642
   },
   "crates/bowser_css/src/parse.rs": {
     "score": 1.9967424370799685,
@@ -36,36 +44,68 @@
     "last": 1794032486
   },
   "crates/bowser_css/src/value.rs": {
-    "score": 68.69775307060112,
-    "last": 1794036603
+    "score": 85.76217282547745,
+    "last": 1794048115
   },
   "crates/bowser_dom/src/lib.rs": {
-    "score": 4.980921384901273,
-    "last": 1794034703
+    "score": 6.917548654806298,
+    "last": 1794045872
   },
   "crates/bowser_js/src/animation.rs": {
     "score": 7.971330369838029,
     "last": 1794035947
   },
   "crates/bowser_js/src/bindings.rs": {
-    "score": 21.718744928996486,
-    "last": 1794036658
+    "score": 30.925822535804667,
+    "last": 1794148818
+  },
+  "crates/bowser_js/src/lib.rs": {
+    "score": 1.0,
+    "last": 1794148938
   },
   "crates/bowser_js/src/transition.rs": {
-    "score": 1.0,
-    "last": 1794030591
+    "score": 1.9823318678072472,
+    "last": 1794046145
   },
   "crates/bowser_layout/src/layout_position.rs": {
     "score": 1.0,
     "last": 1794030370
   },
   "crates/bowser_layout/src/lib.rs": {
-    "score": 17.586717995361884,
-    "last": 1794036658
+    "score": 26.371892848341194,
+    "last": 1794046734
+  },
+  "crates/bowser_paint/src/cpu.rs": {
+    "score": 12.156546273039018,
+    "last": 1794138792
   },
   "crates/bowser_paint/src/display_list.rs": {
-    "score": 25.497604210103855,
-    "last": 1794035610
+    "score": 35.68616138931668,
+    "last": 1794058781
+  },
+  "crates/bowser_paint/src/fonts.rs": {
+    "score": 84.68211652430591,
+    "last": 1794148594
+  },
+  "crates/bowser_paint/src/lib.rs": {
+    "score": 1.9901887497212671,
+    "last": 1794058452
+  },
+  "crates/bowser_paint/src/render.rs": {
+    "score": 2.987030853933679,
+    "last": 1794058781
+  },
+  "crates/bowser_paint/src/text.rs": {
+    "score": 47.685427946615576,
+    "last": 1794143099
+  },
+  "crates/bowser_paint/src/wgpu_be.rs": {
+    "score": 8.387295913554128,
+    "last": 1794133473
+  },
+  "tools/wave-gate.sh": {
+    "score": 1.0,
+    "last": 1794149441
   },
   "transforms.md": {
     "score": 3.9852899909104496,

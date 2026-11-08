@@ -3882,11 +3882,24 @@ impl<'a> Painter<'a> {
         let mut pen_x = self.dev_x(rect.x);
         let pen_y = self.dev_y(baseline);
         for shaped in &run.glyphs {
+            // Per-character font fallback (CSS Fonts 4 §5.2): the glyph
+            // may have been shaped by a fallback face of the run's
+            // chain, not the primary. The atlas must key by that
+            // face's own `FontKey` and rasterize with its bytes, or
+            // fallback glyphs would look up the primary's cells.
+            let (glyph_key, glyph_data) = match font_data.fallback_chain() {
+                Some(chain) => {
+                    let face = chain.face_at(shaped.face);
+                    (face.key, &face.data)
+                }
+                // No chain (hand-built bytes): primary, as before.
+                None => (font_key, &*font_data),
+            };
             // Populate the atlas on miss (counted for eviction); glyphs
             // with no coverage (e.g. space) report a miss and paint
             // nothing, but the pen still advances below.
             let cached = self
-                .cached_glyph(font_key, &font_data, shaped.glyph_id, raster_size)
+                .cached_glyph(glyph_key, glyph_data, shaped.glyph_id, raster_size)
                 .is_some();
             // Disjoint field borrows: `glyphs` immutably for the cache
             // lookup, `px` mutably for stamping (avoids cloning the
@@ -3895,7 +3908,7 @@ impl<'a> Painter<'a> {
             if cached {
                 let glyph = self
                     .glyphs
-                    .get(font_key, shaped.glyph_id, raster_size)
+                    .get(glyph_key, shaped.glyph_id, raster_size)
                     .expect("populated by cached_glyph above");
                 // Real bearings: the ink stamps at the shaped offset
                 // plus the glyph's own (left, top).

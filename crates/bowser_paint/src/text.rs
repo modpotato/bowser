@@ -617,6 +617,13 @@ pub struct ShapedGlyph {
     pub x_offset: f32,
     pub y_offset: f32,
     pub advance: f32,
+    /// Which face of the run's fallback chain (see
+    /// [`FontData::fallback_chain`]) shaped this glyph: 0 is the
+    /// primary face, higher indices the per-character fallback
+    /// faces. Backends resolve it per glyph through
+    /// [`FallbackChain::face_at`] — the atlas must key by the
+    /// glyph's *own* face, and rasterize with its bytes.
+    pub face: u16,
     // Cluster mapping and ligature flag: shaping API for future
     // selection/hit-testing. No paint path reads them yet.
     #[allow(dead_code)]
@@ -665,10 +672,22 @@ pub fn shape_text(font_data: &FontData, text: &str, size_px: f32) -> Rc<ShapedRu
     // `evict_one` victim scan clones a candidate key per entry (a
     // refcount bump now, a full string copy before — see
     // [`ShapeCache::evict_one`]), and insert is marginally cheaper.
+    // The fallback chain joins the identity: an install mints a new
+    // chain for the same primary bytes (see
+    // `FontCache::install_font`), and a run shaped through the old
+    // chain carries `face` indices valid only against it. Keying by
+    // the chain `Arc`'s address keeps the two apart; `0` for
+    // hand-built `FontData` (no chain), which always shapes with the
+    // primary alone.
+    let chain_ptr = font_data
+        .fallback_chain()
+        .map(|chain| std::ptr::from_ref(chain) as usize)
+        .unwrap_or(0);
     let prefix = (
         Arc::as_ptr(bytes) as usize,
         font_data.face_index(),
         size_px.to_bits(),
+        chain_ptr,
     );
     // `Weak` identifying the same allocation: verifies the `usize` key
     // on a hit (see the [`ShapeCache`] docs).
@@ -762,6 +781,11 @@ thread_local! {
     static SHAPE_CACHE: RefCell<ShapeCache> = RefCell::new(ShapeCache::new());
 }
 
+/// Outer [`SHAPE_CACHE`] key: primary font identity (bytes `Arc`
+/// address + face index), rasterized size, and fallback-chain
+/// identity (see [`shape_text`]).
+pub type ShapePrefix = (usize, usize, u32, usize);
+
 /// Bounded LRU map behind [`SHAPE_CACHE`].
 ///
 /// Two-level so the hot lookup borrows: the outer key `(font address,
@@ -793,7 +817,7 @@ thread_local! {
 /// `(usize, usize, u32)` tuple and the inner key a text string, probed on
 /// every [`shape_text`] call. Hash-only change; slots are untouched.
 struct ShapeCache {
-    map: FnvHashMap<(usize, usize, u32), FnvHashMap<Arc<str>, ShapeCacheSlot>>,
+    map: FnvHashMap<ShapePrefix, FnvHashMap<Arc<str>, ShapeCacheSlot>>,
     tick: u64,
 }
 
@@ -856,12 +880,33 @@ fn shape_uncached(font_data: &FontData, text: &str, size_px: f32) -> ShapedRun {
         } else {
             TextDirection::LeftToRight
         };
-        // `shape_text_with_direction` re-derives the segment's script via
-        // `dominant_script`: segments are script-homogeneous by
-        // construction, so this is the same tag (weak-only segments are
-        // Latin on both sides).
-        let seg = shape_text_with_direction(font_data, &text[range.clone()], size_px, direction);
-        push_segment(&mut run, seg, range.start, direction);
+        // Per-character font fallback (CSS Fonts 4 §5.2): shape each
+        // coverage run with the face that actually covers it, not the
+        // whole segment with the primary alone. Without a chain
+        // (hand-built `FontData`), the primary covers everything and
+        // this is one run — the pre-chain behavior.
+        for (chain_idx, cov_range) in coverage_runs(font_data, &text[range.clone()]) {
+            let face_data = match font_data.fallback_chain() {
+                Some(chain) => &chain.face_at(chain_idx).data,
+                // coverage_runs only emits nonzero indices when a
+                // chain exists; 0 is the primary either way.
+                None => font_data,
+            };
+            let seg = shape_text_with_direction(
+                face_data,
+                &text[range.start + cov_range.start..range.start + cov_range.end],
+                size_px,
+                direction,
+            );
+            let seg_start = range.start + cov_range.start;
+            let mut seg = seg;
+            // Attribute the glyphs to the face that shaped them, so
+            // backends pick the right atlas key/bytes per glyph.
+            for g in &mut seg.glyphs {
+                g.face = chain_idx;
+            }
+            push_segment(&mut run, seg, seg_start, direction);
+        }
     }
     run
 }
@@ -911,6 +956,10 @@ pub fn shape_text_with_direction(
                 x_offset: glyph.x,
                 y_offset: glyph.y,
                 advance: glyph.advance,
+                // Overwritten by the caller (`shape_uncached`) when the
+                // glyph came from a fallback face; 0 here names the
+                // face this call shaped with.
+                face: 0,
                 cluster: range.clone(),
                 is_ligature: ligature,
             });
@@ -940,6 +989,7 @@ fn shape_per_char(font_data: &FontData, text: &str, size_px: f32) -> ShapedRun {
             x_offset: 0.0,
             y_offset: 0.0,
             advance: metrics.advance_width(glyph_id),
+            face: 0,
             cluster: i..i + ch.len_utf8(),
             is_ligature: false,
         });
@@ -1133,6 +1183,46 @@ fn push_segment(run: &mut ShapedRun, seg: ShapedRun, seg_start: usize, direction
     run.width += seg.width;
 }
 
+/// Split `text` into `[(chain_index, byte_range)]` runs by character
+/// coverage: each char goes to the first chain face that covers it
+/// (CSS Fonts 4 §5.2 — per-character font fallback). Consecutive
+/// chars on the same face merge into one run; the primary face is
+/// probed first, so ASCII stays with the primary and only genuinely
+/// missing characters fall through.
+///
+/// Without a chain ([`FontData::fallback_chain`] is `None` —
+/// hand-built test bytes) every char is attributed to index 0 (the
+/// primary), which is exactly the pre-chain behavior: one run, one
+/// face.
+///
+/// Also short-circuits to `[(0, all)]` when the primary covers the
+/// whole text: the common case (Latin page, Latin primary) pays one
+/// probe per char and no run splitting at all.
+fn coverage_runs(font_data: &FontData, text: &str) -> Vec<(u16, Range<usize>)> {
+    let Some(chain) = font_data.fallback_chain() else {
+        return vec![(0, 0..text.len())];
+    };
+    // Fast path: primary covers everything — one run, no splitting.
+    if chain.iter().next().is_some_and(|primary| {
+        text.chars()
+            .all(|ch| !ch.is_whitespace() && primary.covers(ch))
+            || text.chars().all(|ch| primary.covers(ch))
+    }) {
+        return vec![(0, 0..text.len())];
+    }
+    let mut runs: Vec<(u16, Range<usize>)> = Vec::new();
+    for (i, ch) in text.char_indices() {
+        // First face (primary first) whose coverage probe holds.
+        let face = chain.iter().position(|face| face.covers(ch)).unwrap_or(0) as u16;
+        let end = i + ch.len_utf8();
+        match runs.last_mut() {
+            Some((last_face, range)) if *last_face == face => range.end = end,
+            _ => runs.push((face, i..end)),
+        }
+    }
+    runs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1146,6 +1236,14 @@ mod tests {
         let key = cache.default_key()?;
         let data = cache.font_data(key)?.clone();
         Some((cache, key, data))
+    }
+
+    /// Like [`test_font_data`] but hands back the cache-resolved
+    /// [`FontData`] *with its chain attached* (the clone in
+    /// `test_font_data` shares the same chain `Arc`, so either works;
+    /// this variant spells out that the chain is present).
+    fn test_font_data_sharing() -> Option<(FontCache, FontKey, FontData)> {
+        test_font_data()
     }
 
     fn glyph_id_for(data: &FontData, ch: char) -> u16 {
@@ -1913,6 +2011,7 @@ mod tests {
                 x_offset: 0.0,
                 y_offset: 0.0,
                 advance: 10.0,
+                face: 0,
                 cluster,
                 is_ligature: false,
             }
@@ -2001,32 +2100,59 @@ mod tests {
             );
             prev_start = glyph.cluster.start;
         }
-        // Same total advance as the unreordered directional shaping.
-        let logical = shape_text_with_direction(&data, text, 32.0, TextDirection::RightToLeft);
-        assert_eq!(run.glyphs.len(), logical.glyphs.len());
-        assert!((run.width - logical.width).abs() < 0.001);
-        // Glyph multiset identical, order reversed by cluster.
-        let mut logical_clusters: Vec<(Range<usize>, Vec<u16>)> = Vec::new();
-        for glyph in &logical.glyphs {
-            match logical_clusters.last_mut() {
-                Some(last) if last.0 == glyph.cluster => last.1.push(glyph.glyph_id),
-                _ => logical_clusters.push((glyph.cluster.clone(), vec![glyph.glyph_id])),
+        // Same total advance and glyph multiset as the unreordered
+        // directional shaping — through the SAME face the
+        // chain-aware segmented path used. Per-character fallback
+        // means the primary may not be the face that shaped the run
+        // (on a font set without Arabic, the chain shapes through
+        // whichever face covers it); an oracle shaped with the
+        // primary would then compare two faces' advances and fail for
+        // the right behavior. `coverage_runs` is the same
+        // deterministic segmentation `shape_text` used.
+        let cov = coverage_runs(&data, text);
+        let chain = data
+            .fallback_chain()
+            .expect("cache-resolved faces carry a chain");
+        // Single-coverage-run texts only (pure-script text on one
+        // covering face): a split run (partial coverage on this
+        // box's font set) has no single-face oracle, and the strict
+        // visual-order assert above is the contract then.
+        if let [(face_idx, ref range)] = cov[..]
+            && range.start == 0
+            && range.end == text.len()
+        {
+            let logical = shape_text_with_direction(
+                &chain.face_at(face_idx).data,
+                text,
+                32.0,
+                TextDirection::RightToLeft,
+            );
+            assert_eq!(run.glyphs.len(), logical.glyphs.len());
+            assert!((run.width - logical.width).abs() < 0.001);
+            // Glyph multiset identical, order reversed by cluster.
+            let mut logical_clusters: Vec<(Range<usize>, Vec<u16>)> = Vec::new();
+            for glyph in &logical.glyphs {
+                match logical_clusters.last_mut() {
+                    Some(last) if last.0 == glyph.cluster => last.1.push(glyph.glyph_id),
+                    _ => logical_clusters.push((glyph.cluster.clone(), vec![glyph.glyph_id])),
+                }
             }
-        }
-        let mut visual_clusters: Vec<(Range<usize>, Vec<u16>)> = Vec::new();
-        for glyph in &run.glyphs {
-            match visual_clusters.last_mut() {
-                Some(last) if last.0 == glyph.cluster => last.1.push(glyph.glyph_id),
-                _ => visual_clusters.push((glyph.cluster.clone(), vec![glyph.glyph_id])),
+            let mut visual_clusters: Vec<(Range<usize>, Vec<u16>)> = Vec::new();
+            for glyph in &run.glyphs {
+                match visual_clusters.last_mut() {
+                    Some(last) if last.0 == glyph.cluster => last.1.push(glyph.glyph_id),
+                    _ => visual_clusters.push((glyph.cluster.clone(), vec![glyph.glyph_id])),
+                }
             }
+            let logical_ids: Vec<Vec<u16>> = logical_clusters
+                .into_iter()
+                .rev()
+                .map(|(_, ids)| ids)
+                .collect();
+            let visual_ids: Vec<Vec<u16>> =
+                visual_clusters.into_iter().map(|(_, ids)| ids).collect();
+            assert_eq!(visual_ids, logical_ids);
         }
-        let logical_ids: Vec<Vec<u16>> = logical_clusters
-            .into_iter()
-            .rev()
-            .map(|(_, ids)| ids)
-            .collect();
-        let visual_ids: Vec<Vec<u16>> = visual_clusters.into_iter().map(|(_, ids)| ids).collect();
-        assert_eq!(visual_ids, logical_ids);
     }
 
     /// Mixed-script text shapes each run with its own script and direction
@@ -2040,6 +2166,15 @@ mod tests {
             return; // fontless CI: nothing to shape
         };
         let data = cache.font_data(key).expect("arabic font data").clone();
+        // Environment guard: this box's font set changes (only DejaVu
+        // at the moment), so the resolved face may be the embedded
+        // fallback that has no Arabic coverage. The mixed-script
+        // *segmentation* below is what is under test and holds either
+        // way; the nonzero-glyph pin only holds when some face in the
+        // chain really covers U+0645.
+        let covers_arabic = data
+            .fallback_chain()
+            .is_some_and(|chain| chain.iter().any(|face| face.covers('\u{645}')));
         // Latin "a", Arabic meem, Latin "b": the Arabic run is shaped
         // with the Arabic script tag (not the dominant Latin one).
         let text = "a\u{645}b";
@@ -2055,20 +2190,177 @@ mod tests {
             pos = range.end;
         }
         assert_eq!(pos, text.len());
-        // The Arabic glyph is really shaped (nonzero id from the Arabic
-        // face), not .notdef from a Latin-script shaper call.
+        // The Arabic glyph is really shaped (nonzero id from the
+        // covering face — primary or chain fallback), not .notdef
+        // from a Latin-script shaper call. Skipped when no face in
+        // the chain covers Arabic (see the guard above).
         let arabic_glyph = run
             .glyphs
             .iter()
             .find(|g| g.cluster == (1..3))
             .expect("arabic cluster must be present");
-        assert_ne!(arabic_glyph.glyph_id, 0);
+        if covers_arabic {
+            assert_ne!(arabic_glyph.glyph_id, 0);
+        }
         assert!(run.width > 0.0);
     }
 
     /// `shape_text` caches shaped runs per thread: a repeat call with
     /// the same inputs shares the cached `Rc` (no re-shaping, no new
     /// glyph `Vec`), while different text or size misses.
+    /// Per-character coverage fallback (CSS Fonts 4 §5.2): a
+    /// serif-resolved run whose primary face lacks Arabic coverage
+    /// shapes the Arabic characters through a covering fallback face
+    /// in the chain instead of emitting `.notdef` tofu.
+    ///
+    /// Environment-dependent family availability is turned into the
+    /// preconditions: the test needs (a) a `serif` primary that does
+    /// NOT cover Arabic (DejaVu Serif on this box) and (b) some chain
+    /// face that DOES (DejaVu Sans). When the installed font set
+    /// satisfies both, the Arabic glyph must be nonzero and come from
+    /// a non-primary face; otherwise the test degrades to the
+    /// tofu-behavior assert (glyph 0 from the primary) and skips the
+    /// fallback pin.
+    #[test]
+    fn per_char_fallback_shapes_through_covering_face() {
+        use crate::fonts::FontStyle;
+        let cache = FontCache::new();
+        let Some(serif) = cache.resolve("serif", 400, FontStyle::Normal) else {
+            return; // fontless CI
+        };
+        let data = cache.font_data(serif).expect("serif data");
+        let chain = data
+            .fallback_chain()
+            .expect("cache-resolved faces carry a chain");
+        // Preconditions from the live font set.
+        let primary_covers_arabic = chain.primary().covers('\u{645}');
+        let chain_covers_arabic = chain.iter().any(|face| face.covers('\u{645}'));
+        let text = "a\u{645}b";
+        let run = shape_text(&data, text, 32.0);
+        assert!(!run.glyphs.is_empty());
+        // Clusters tile the whole text (fallback runs are still
+        // re-based onto the original text).
+        let mut ranges: Vec<Range<usize>> = run.glyphs.iter().map(|g| g.cluster.clone()).collect();
+        ranges.sort_by_key(|r| r.start);
+        ranges.dedup();
+        let mut pos = 0;
+        for range in &ranges {
+            assert_eq!(range.start, pos, "gap or overlap in {ranges:?}");
+            pos = range.end;
+        }
+        assert_eq!(pos, text.len());
+        let arabic_glyph = run
+            .glyphs
+            .iter()
+            .find(|g| g.cluster == (1..3))
+            .expect("arabic cluster present");
+        if !primary_covers_arabic && chain_covers_arabic {
+            // The whole point of the chain: the missing character
+            // comes from a covering fallback face, with a real glyph
+            // id and the `face` index pointing at that face.
+            assert_ne!(
+                arabic_glyph.glyph_id, 0,
+                "Arabic must fall through to a covering face, not render tofu"
+            );
+            assert_ne!(
+                arabic_glyph.face, 0,
+                "Arabic glyph must be attributed to a fallback face index"
+            );
+            let face = chain.face_at(arabic_glyph.face);
+            assert!(face.covers('\u{645}'));
+        } else {
+            // Degraded environment (primary already covers Arabic, or
+            // nothing does): no fallback expected; the glyph is
+            // whatever the primary gives (possibly `.notdef`).
+            assert_eq!(arabic_glyph.face, 0);
+        }
+        // Latin stays on the primary either way.
+        let latin_glyphs: Vec<&ShapedGlyph> = run
+            .glyphs
+            .iter()
+            .filter(|g| g.cluster != (1..3))
+            .collect();
+        assert!(!latin_glyphs.is_empty());
+        for glyph in latin_glyphs {
+            assert_ne!(glyph.glyph_id, 0, "Latin must shape on the primary");
+            assert_eq!(glyph.face, 0);
+        }
+    }
+
+    /// Primary-covered text takes the coverage fast path: one face
+    /// (the primary), every glyph attributed to index 0 — the
+    /// pre-chain behavior, no run splitting.
+    #[test]
+    fn per_char_fallback_keeps_primary_for_covered_text() {
+        let Some((_cache, _key, data)) = test_font_data() else {
+            return; // fontless CI
+        };
+        let Some(chain) = data.fallback_chain() else {
+            return; // hand-built FontData: chain is a cache feature
+        };
+        assert!(
+            chain.primary().covers('A'),
+            "the default face must cover Basic Latin"
+        );
+        let run = shape_text(&data, "AV Tail", 32.0);
+        assert!(!run.glyphs.is_empty());
+        for glyph in &run.glyphs {
+            assert_eq!(glyph.face, 0, "covered text must stay on the primary");
+        }
+    }
+
+    /// `coverage_runs` segments by first covering chain face: chars
+    /// the primary covers run together; a missing char starts a new
+    /// run at the first face that covers it (index order = probe
+    /// order), and runs are maximal and byte-tight.
+    #[test]
+    fn coverage_runs_segments_by_first_covering_face() {
+        let Some((cache, key, _)) = test_font_data_sharing() else {
+            return; // fontless CI
+        };
+        let data = cache.font_data(key).expect("data");
+        let Some(chain) = data.fallback_chain() else {
+            return;
+        };
+        // Find a char the primary misses but some chain face covers
+        // (Arabic on a serif default here); otherwise there is
+        // nothing to segment and the single-run assert below is the
+        // whole story.
+        let probe = ['\u{645}', '\u{4e2d}', '\u{0627}']
+            .into_iter()
+            .find(|&ch| !chain.primary().covers(ch) && chain.iter().any(|f| f.covers(ch)));
+        let text = match probe {
+            Some(ch) => format!("ab{ch}cd"),
+            None => "abcd".to_string(),
+        };
+        let runs = coverage_runs(&data, &text);
+        // Runs tile the text exactly, in order, each attributed to a
+        // face that covers every char in its range.
+        let mut pos = 0;
+        for &(face_idx, ref range) in &runs {
+            assert_eq!(range.start, pos, "runs must be contiguous: {runs:?}");
+            let face = chain.face_at(face_idx);
+            for ch in text[range.clone()].chars() {
+                assert!(
+                    face.covers(ch) || ch.is_whitespace(),
+                    "face {face_idx} must cover {ch:?}"
+                );
+            }
+            pos = range.end;
+        }
+        assert_eq!(pos, text.len());
+        if probe.is_some() {
+            // The fallback char opened a distinct run with a
+            // non-primary face index.
+            assert!(
+                runs.iter().any(|(face, _)| *face != 0),
+                "missing char must land on a fallback face: {runs:?}"
+            );
+        } else {
+            assert_eq!(runs.len(), 1, "fully-covered text is one run");
+        }
+    }
+
     #[test]
     fn shape_text_caches_runs() {
         let Some((_cache, _key, data)) = test_font_data() else {
@@ -2200,7 +2492,7 @@ mod tests {
     /// fonts and distinct `last_used` ticks.
     fn full_cache(slots: usize) -> (ShapeCache, Vec<Arc<Vec<u8>>>) {
         let mut cache = ShapeCache::new();
-        let prefix = (1usize, 0usize, 16u32);
+        let prefix = (1usize, 0usize, 16u32, 0usize);
         let live: Vec<Arc<Vec<u8>>> = (0..slots).map(|i| Arc::new(vec![i as u8])).collect();
         for (i, font) in live.iter().enumerate() {
             cache.map.entry(prefix).or_default().insert(
@@ -2224,7 +2516,7 @@ mod tests {
         assert_eq!(cache.len(), SHAPE_CACHE_CAP);
         cache.evict_one();
         assert_eq!(cache.len(), SHAPE_CACHE_CAP - 1);
-        let inner = &cache.map[&(1usize, 0usize, 16u32)];
+        let inner = &cache.map[&(1usize, 0usize, 16u32, 0usize)];
         assert!(!inner.contains_key("run-0"), "LRU victim must be evicted");
         assert!(inner.contains_key("run-1"), "newer entries must survive");
         assert!(
@@ -2239,7 +2531,7 @@ mod tests {
         // before the LRU victim is chosen (and no LRU eviction happens
         // while the cache is under capacity).
         let mut cache = ShapeCache::new();
-        let prefix = (1usize, 0usize, 16u32);
+        let prefix = (1usize, 0usize, 16u32, 0usize);
         {
             let dead = Arc::new(vec![0u8]);
             cache.map.entry(prefix).or_default().insert(

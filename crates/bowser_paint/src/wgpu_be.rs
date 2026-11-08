@@ -1741,8 +1741,19 @@ fn emit_shaped_text(
     let n = ATLAS_SIZE as f32;
     let mut pen_x = x0;
     for shaped in &run.glyphs {
+        // Per-character font fallback (CSS Fonts 4 §5.2): shape with
+        // the face that covers each char, then key the atlas by that
+        // face's own `FontKey` and rasterize with its bytes — mirroring
+        // the CPU backend so both stay pixel-identical.
+        let (glyph_key, glyph_data) = match font_data.fallback_chain() {
+            Some(chain) => {
+                let face = chain.face_at(shaped.face);
+                (face.key, &face.data)
+            }
+            None => (font_key, &*font_data),
+        };
         let Some(cell) =
-            atlas.get_or_rasterize(queue, font_key, &font_data, shaped.glyph_id, raster_size)
+            atlas.get_or_rasterize(queue, glyph_key, glyph_data, shaped.glyph_id, raster_size)
         else {
             // No coverage (space, missing glyph): the pen still moves,
             // otherwise words would collapse onto each other.
