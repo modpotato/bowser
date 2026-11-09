@@ -1,0 +1,18 @@
+{
+  "crates/bowser_js/src/bindings.rs": {
+    "score": 3.99973871196421,
+    "last": 1794209341
+  },
+  "crates/bowser_js/src/bindings_storage.rs": {
+    "score": 2.999750170919919,
+    "last": 1794209314
+  },
+  "crates/bowser_js/src/gc.rs": {
+    "score": 1.999548547720412,
+    "last": 1794209871
+  },
+  "crates/bowser_js/src/vm.rs": {
+    "score": 1.0,
+    "last": 1794209403
+  }
+}

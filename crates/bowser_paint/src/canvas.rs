@@ -38,6 +38,8 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
+use bowser_dom::NodeId;
+
 use crate::display_list::Color;
 
 /// Opaque handle to one canvas's command list: what
@@ -176,7 +178,14 @@ impl CanvasCommandList {
                     acc.f(*h);
                     acc.color(*color);
                 }
-                CanvasCommand::StrokeRect { x, y, w, h, color, width } => {
+                CanvasCommand::StrokeRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color,
+                    width,
+                } => {
                     acc.f(*x);
                     acc.f(*y);
                     acc.f(*w);
@@ -232,7 +241,10 @@ pub fn registry_alloc(width: u32, height: u32) -> CanvasId {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     let id = CanvasId(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let mut reg = registry().lock().expect("canvas registry lock poisoned");
-    reg.insert(id, CanvasSnapshot::new(CanvasCommandList::new(width, height)));
+    reg.insert(
+        id,
+        CanvasSnapshot::new(CanvasCommandList::new(width, height)),
+    );
     id
 }
 
@@ -247,6 +259,414 @@ pub fn registry_store(id: CanvasId, list: CanvasSnapshot) {
 pub fn registry_get(id: CanvasId) -> Option<CanvasSnapshot> {
     let reg = registry().lock().expect("canvas registry lock poisoned");
     reg.get(&id).cloned()
+}
+
+/// The DOM node -> canvas identity map: which `<canvas>` element owns
+/// which registry entry. The JS binding writes it when an element first
+/// acquires a 2D context; the display-list builder reads it at build
+/// time to resolve `NodeId` -> [`CanvasId`].
+///
+/// Why a global here and not a field on some session object: two
+/// independent crates need the association and should not learn about
+/// each other. `bowser_js` records (it owns the element) and
+/// `bowser_paint` resolves (it owns both the registry and the build).
+/// A process-global map is the minimal seam — like the registry, it is
+/// a `Mutex<HashMap>` behind a `OnceLock`, and like the registry it is
+/// keyed by ids that are process-unique: [`NodeId`] embeds its
+/// document's identity (see `bowser_dom`'s node-id docs), so nodes of
+/// different documents can never alias, and `CanvasId`s never repeat.
+///
+/// Lock discipline is identical to the registry's: hold the lock only
+/// across one map operation, never across a JS call, a raster, or
+/// anything that can re-enter.
+pub fn node_canvas_map() -> &'static Mutex<HashMap<NodeId, CanvasId>> {
+    static MAP: OnceLock<Mutex<HashMap<NodeId, CanvasId>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Bind `node` (a `<canvas>` element) to canvas `id`. Overwrites any
+/// previous binding: a `width`/`height` attribute change reallocates the
+/// bitmap, which the JS side expresses as a fresh registry entry.
+pub fn set_node_canvas(node: NodeId, id: CanvasId) {
+    let mut map = node_canvas_map()
+        .lock()
+        .expect("node canvas map lock poisoned");
+    map.insert(node, id);
+}
+
+/// The canvas bound to `node`, if the element ever acquired a 2D
+/// context. `None` = an untouched `<canvas>` (paints the transparent
+/// placeholder, same as a missing image).
+pub fn node_canvas(node: NodeId) -> Option<CanvasId> {
+    let map = node_canvas_map()
+        .lock()
+        .expect("node canvas map lock poisoned");
+    map.get(&node).copied()
+}
+
+/// Drop `node`'s binding, if any. The JS side calls this when an element
+/// leaves the document tree (its context outlives removal per spec, but
+/// no display list can reference an unattached element, so the entry
+/// becomes unreachable garbage to free now rather than at exit).
+pub fn remove_node_canvas(node: NodeId) {
+    let mut map = node_canvas_map()
+        .lock()
+        .expect("node canvas map lock poisoned");
+    map.remove(&node);
+}
+
+// ---------------------------------------------------------------------------
+// Rasterization (shared by both backends)
+// ---------------------------------------------------------------------------
+
+/// Max bake dimension (bitmap px, per axis) for one canvas. A hostile
+/// `width`/`height` attribute pair must not allocate a gigantic bitmap;
+/// the backends stretch the capped bake over the element's rect like
+/// they do for gradient bakes (`MAX_GRADIENT_BAKE_DIM` in each backend).
+pub const MAX_CANVAS_BAKE_DIM: u32 = 4096;
+
+/// Capped bitmap dimensions for a bake of `list`: the list's own
+/// dimensions clamped to [`MAX_CANVAS_BAKE_DIM`] per axis, never zero.
+fn bake_dims(list: &CanvasCommandList) -> (u32, u32) {
+    (
+        list.width.clamp(1, MAX_CANVAS_BAKE_DIM),
+        list.height.clamp(1, MAX_CANVAS_BAKE_DIM),
+    )
+}
+
+/// Source-over blend of a straight-RGBA8 `color` under a coverage-alpha
+/// `a` into one *premultiplied* pixel. `a` is the source alpha already
+/// multiplied by the pixel's geometric coverage (0..=255).
+///
+/// The bake buffer is kept premultiplied while commands replay (source-
+/// over is then add-and-scale, no per-pixel divide); one unpremultiply
+/// pass produces the straight-RGBA8 bytes the backends' image pipes
+/// take (decoded images are straight, so both compositors already
+/// speak straight alpha).
+#[inline]
+fn blend_over_premult(dst: &mut [u8], color: [u8; 4], a: u16) {
+    debug_assert!(a <= 255);
+    if a == 0 {
+        return;
+    }
+    let inv = 255 - a;
+    // Premultiplied source: c * a/255, rounded. Each component ≤ 255.
+    for i in 0..3 {
+        let src_p = (u16::from(color[i]) * a + 127) / 255;
+        let dst_p = u16::from(dst[i]);
+        let kept = (dst_p * inv + 127) / 255;
+        dst[i] = src_p.saturating_add(kept).min(255) as u8;
+    }
+    let da = u16::from(dst[3]);
+    dst[3] = (a).saturating_add((da * inv + 127) / 255).min(255) as u8;
+}
+
+/// Rasterize one command list to straight RGBA8, row-major, top-to-
+/// bottom, `width * height * 4` bytes — the shared bake both backends
+/// call (the CPU backend composites it as a pixmap, the GPU backend
+/// uploads it as a texture and draws one stretched quad). Coordinates
+/// are in bitmap space; the backends map bitmap px onto the element's
+/// placed rect like any replaced element (see
+/// [`DisplayItem::Canvas`](crate::display_list::DisplayItem::Canvas)).
+///
+/// A fresh bitmap is transparent black (HTML), so undrawn regions show
+/// the page through — the CPU composite-over-white contract makes that
+/// white, same as a missing image's placeholder.
+///
+/// Semantics (HTML 2D context, v1 subset):
+///
+/// - `fillRect`: source-over with the recorded color, box-coverage
+///   antialiasing on all four edges (a boundary pixel blends by its
+///   overlap fraction, the same convention the CSS quad raster uses).
+/// - `strokeRect`: the `lineWidth`-thick band centered on the rect
+///   edge. Rasterized as ring coverage (outer-rect coverage minus
+///   inner-rect coverage), so semi-transparent strokes do not
+///   double-blend at the corners the way four separate bands would.
+///   A zero-area rect strokes as a line through it, per spec.
+/// - `clearRect`: hard zero fill (transparent black), no blend.
+/// - `fill()` on the open path: even-odd scanline fill sampled at
+///   pixel centers — v1 polygon edges are not antialiased (documented
+///   divergence from browsers; interior pixels are exact).
+///
+/// Non-finite coordinates and negative/zero extents draw nothing, per
+/// the spec's "If width/height are zero or negative, do nothing" rule.
+pub fn bake_rgba8(list: &CanvasCommandList) -> Vec<u8> {
+    let (w, h) = bake_dims(list);
+    bake_rgba8_at(list, w, h)
+}
+
+/// [`bake_rgba8`] at caller-chosen dimensions: the bake's dimensions
+/// must match the texture/pixmap the caller creates from it exactly
+/// (the backends must never create one and bake the other). `w`/`h`
+/// must be >= 1; both backends clamp to their own caps first. A cap
+/// smaller than the bitmap *crops* the drawing rather than
+/// downsampling it (command coordinates stay in bitmap space, so the
+/// pixels past the cap are cut — same guard posture as the vertex
+/// caps).
+pub fn bake_rgba8_at(list: &CanvasCommandList, w: u32, h: u32) -> Vec<u8> {
+    debug_assert!(w >= 1 && h >= 1);
+    let (w, h) = (w as usize, h as usize);
+    let mut px = vec![0u8; w * h * 4];
+    for cmd in &list.commands {
+        match cmd {
+            CanvasCommand::ClearRect { x, y, w: cw, h: ch } => {
+                clear_rect_cmd(&mut px, w, h, *x, *y, *cw, *ch);
+            }
+            CanvasCommand::FillRect {
+                x,
+                y,
+                w: cw,
+                h: ch,
+                color,
+            } => {
+                fill_rect_cmd(&mut px, w, h, *x, *y, *cw, *ch, vec8(*color));
+            }
+            CanvasCommand::StrokeRect {
+                x,
+                y,
+                w: cw,
+                h: ch,
+                color,
+                width,
+            } => {
+                stroke_rect_cmd(&mut px, w, h, *x, *y, *cw, *ch, vec8(*color), *width);
+            }
+            CanvasCommand::FillPolygon { points, color } => {
+                fill_polygon_cmd(&mut px, w, h, points, vec8(*color));
+            }
+        }
+    }
+    unpremultiply(px)
+}
+
+/// One pixel of straight RGBA8 from a packed [`Color`].
+#[inline]
+fn vec8(c: Color) -> [u8; 4] {
+    [c.r8(), c.g8(), c.b8(), c.a8()]
+}
+
+/// Overlap fraction of the half-open span `[s0, s1)` with `[p, p + 1)`,
+/// clamped to `0..=1`. One axis of a rect's pixel coverage.
+#[inline]
+fn span_coverage(p: usize, s0: f32, s1: f32) -> f32 {
+    let lo = (p as f32).max(s0);
+    let hi = (p as f32 + 1.0).min(s1);
+    (hi - lo).clamp(0.0, 1.0)
+}
+
+/// Whole-pixel row/column range a rect can touch: `[floor(lo).max(0),
+/// ceil(hi).min(max))`. Empty when the rect is outside the bound.
+#[inline]
+fn pixel_range(lo: f32, hi: f32, max: usize) -> (usize, usize) {
+    let lo = lo.floor().max(0.0) as usize;
+    let hi = hi.ceil().min(max as f32) as usize;
+    (lo, lo.min(hi))
+}
+
+/// `fillRect`: box-coverage fill. Coverage is the product of the x and
+/// y overlap fractions, so all four edges antialias independently.
+fn fill_rect_cmd(
+    px: &mut [u8],
+    w: usize,
+    h: usize,
+    x: f32,
+    y: f32,
+    cw: f32,
+    ch: f32,
+    color: [u8; 4],
+) {
+    if !rect_args_finite(x, y, cw, ch) || cw <= 0.0 || ch <= 0.0 {
+        return;
+    }
+    let (x0, x1) = pixel_range(x, x + cw, w);
+    let (y0, y1) = pixel_range(y, y + ch, h);
+    for py in y0..y1 {
+        let cy = span_coverage(py, y, y + ch);
+        if cy <= 0.0 {
+            continue;
+        }
+        for pxx in x0..x1 {
+            let cov = cy * span_coverage(pxx, x, x + cw);
+            if cov <= 0.0 {
+                continue;
+            }
+            let a = (cov * f32::from(color[3])).round().min(255.0) as u16;
+            let i = (py * w + pxx) * 4;
+            blend_over_premult(&mut px[i..i + 4], color, a);
+        }
+    }
+}
+
+/// `strokeRect`: ring-coverage fill of the band between the rect
+/// inflated by `width / 2` and the same rect deflated by `width / 2`.
+/// A degenerate (negative-extent) inner rect is empty, so a zero-area
+/// rect strokes as a solid line of the full `width`, per spec.
+fn stroke_rect_cmd(
+    px: &mut [u8],
+    w: usize,
+    h: usize,
+    x: f32,
+    y: f32,
+    cw: f32,
+    ch: f32,
+    color: [u8; 4],
+    width: f32,
+) {
+    if !rect_args_finite(x, y, cw, ch) || !width.is_finite() || width <= 0.0 {
+        return;
+    }
+    let hw = width / 2.0;
+    let (ox, oy, ow, oh) = (x - hw, y - hw, cw + width, ch + width);
+    if ow <= 0.0 || oh <= 0.0 {
+        return;
+    }
+    // Inner rect: empty when deflating flips an axis.
+    let (ix, iy, iw, ih) = (x + hw, y + hw, cw - width, ch - width);
+    let has_inner = iw > 0.0 && ih > 0.0;
+    let (x0, x1) = pixel_range(ox, ox + ow, w);
+    let (y0, y1) = pixel_range(oy, oy + oh, h);
+    for py in y0..y1 {
+        let cy_o = span_coverage(py, oy, oy + oh);
+        let cy_i = if has_inner {
+            span_coverage(py, iy, iy + ih)
+        } else {
+            0.0
+        };
+        if cy_o <= cy_i {
+            continue;
+        }
+        for pxx in x0..x1 {
+            let cx_o = span_coverage(pxx, ox, ox + ow);
+            if cx_o <= 0.0 {
+                continue;
+            }
+            let cx_i = if has_inner {
+                span_coverage(pxx, ix, ix + iw)
+            } else {
+                0.0
+            };
+            let ring = (cx_o * cy_o - cx_i * cy_i).clamp(0.0, 1.0);
+            if ring <= 0.0 {
+                continue;
+            }
+            let a = (ring * f32::from(color[3])).round().min(255.0) as u16;
+            let i = (py * w + pxx) * 4;
+            blend_over_premult(&mut px[i..i + 4], color, a);
+        }
+    }
+}
+
+/// `clearRect`: hard transparent-black write, clipped to the bitmap.
+/// Fractional edges snap to whole pixels (no blend) — a clear cuts.
+fn clear_rect_cmd(px: &mut [u8], w: usize, h: usize, x: f32, y: f32, cw: f32, ch: f32) {
+    if !rect_args_finite(x, y, cw, ch) || cw <= 0.0 || ch <= 0.0 {
+        return;
+    }
+    let (x0, x1) = pixel_range(x, x + cw, w);
+    let (y0, y1) = pixel_range(y, y + ch, h);
+    for py in y0..y1 {
+        px[py * w * 4 + x0 * 4..py * w * 4 + x1 * 4].fill(0);
+    }
+}
+
+/// `fill()` on the open path: even-odd scanline fill sampled at pixel
+/// centers. Per row, the polygon's edge crossings of the scanline
+/// pair up left-to-right and the spans between pairs fill; the classic
+/// two-crossings sort handles self-intersecting and concave paths
+/// identically to browsers' even-odd rule. Edges are not antialiased
+/// in v1 (see [`bake_rgba8`]).
+fn fill_polygon_cmd(px: &mut [u8], w: usize, h: usize, points: &[(f32, f32)], color: [u8; 4]) {
+    if points.len() < 3 {
+        return;
+    }
+    // Reject the whole command on any non-finite vertex: the spec
+    // clamps silently, but a NaN vertex makes every crossing undefined.
+    if points.iter().any(|(x, y)| !x.is_finite() || !y.is_finite()) {
+        return;
+    }
+    let (mut lo_x, mut hi_x, mut lo_y, mut hi_y) = (
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for &(x, y) in points {
+        lo_x = lo_x.min(x);
+        hi_x = hi_x.max(x);
+        lo_y = lo_y.min(y);
+        hi_y = hi_y.max(y);
+    }
+    let (y0, y1) = pixel_range(lo_y, hi_y, h);
+    let a_base = f32::from(color[3]);
+    // Crossing xs per scanline; 32 covers every authored path (the JS
+    // binding caps `moveTo`/`lineTo` count far below this), and a
+    // longer path degrades to multiple spans, not a wrong fill.
+    let mut xs = [0f32; 32];
+    for py in y0..y1 {
+        let sy = py as f32 + 0.5;
+        let mut n = 0usize;
+        for i in 0..points.len() {
+            let (ax, ay) = points[i];
+            let (bx, by) = points[(i + 1) % points.len()];
+            // Half-open edge span [min(ay,by), max(ay,by)) so a vertex
+            // shared by two edges crosses exactly once.
+            let (y_lo, y_hi) = if ay < by { (ay, by) } else { (by, ay) };
+            if sy >= y_lo && sy < y_hi {
+                let t = (sy - ay) / (by - ay);
+                let cx = ax + (bx - ax) * t;
+                if n < xs.len() {
+                    xs[n] = cx;
+                    n += 1;
+                }
+            }
+        }
+        xs[..n].sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let mut k = 0;
+        while k + 1 < n {
+            let (xa, xb) = (xs[k], xs[k + 1]);
+            k += 2;
+            if xb <= xa {
+                continue;
+            }
+            // Pixels whose center lies inside the span: px + 0.5 in [xa, xb).
+            let sx0 = (xa - 0.5).ceil().max(0.0) as usize;
+            let sx1 = ((xb - 0.5).ceil()).min(w as f32) as usize;
+            for pxx in sx0..sx1.max(sx0) {
+                let a = a_base.round().min(255.0) as u16;
+                let i = (py * w + pxx) * 4;
+                blend_over_premult(&mut px[i..i + 4], color, a);
+            }
+        }
+    }
+}
+
+/// All four rect arguments finite (NaN/Inf commands draw nothing).
+#[inline]
+fn rect_args_finite(x: f32, y: f32, w: f32, h: f32) -> bool {
+    x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()
+}
+
+/// Unpremultiply the whole buffer in place: straight c = c_p * 255 / a
+/// per component (rounded), transparent stays all-zero. One divide
+/// per non-transparent pixel, once per bake — not per command.
+fn unpremultiply(mut px: Vec<u8>) -> Vec<u8> {
+    let (chunks, _) = px.as_chunks_mut::<4>();
+    for p in chunks {
+        let a = u16::from(p[3]);
+        if a == 0 {
+            continue;
+        }
+        if a == 255 {
+            // Already straight; the blend path can produce this when
+            // only opaque colors were recorded.
+            continue;
+        }
+        for c in p.iter_mut().take(3) {
+            let v = (u16::from(*c) * 255 + a / 2) / a;
+            *c = v.min(255) as u8;
+        }
+    }
+    px
 }
 
 #[cfg(test)]
@@ -271,40 +691,56 @@ mod tests {
     #[test]
     fn hash_covers_dimensions_and_commands() {
         // Same commands, different bitmap size: different drawings.
-        let a = list(300, 150, vec![CanvasCommand::FillRect {
-            x: 0.0,
-            y: 0.0,
-            w: 10.0,
-            h: 10.0,
-            color: red(),
-        }]);
-        let b = list(600, 300, vec![CanvasCommand::FillRect {
-            x: 0.0,
-            y: 0.0,
-            w: 10.0,
-            h: 10.0,
-            color: red(),
-        }]);
+        let a = list(
+            300,
+            150,
+            vec![CanvasCommand::FillRect {
+                x: 0.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+                color: red(),
+            }],
+        );
+        let b = list(
+            600,
+            300,
+            vec![CanvasCommand::FillRect {
+                x: 0.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+                color: red(),
+            }],
+        );
         assert_ne!(a.content_hash(), b.content_hash());
 
         // Same size, different commands.
-        let c = list(300, 150, vec![CanvasCommand::FillRect {
-            x: 0.0,
-            y: 0.0,
-            w: 11.0,
-            h: 10.0,
-            color: red(),
-        }]);
+        let c = list(
+            300,
+            150,
+            vec![CanvasCommand::FillRect {
+                x: 0.0,
+                y: 0.0,
+                w: 11.0,
+                h: 10.0,
+                color: red(),
+            }],
+        );
         assert_ne!(a.content_hash(), c.content_hash());
 
         // Identical content: identical hash.
-        let d = list(300, 150, vec![CanvasCommand::FillRect {
-            x: 0.0,
-            y: 0.0,
-            w: 10.0,
-            h: 10.0,
-            color: red(),
-        }]);
+        let d = list(
+            300,
+            150,
+            vec![CanvasCommand::FillRect {
+                x: 0.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+                color: red(),
+            }],
+        );
         assert_eq!(a.content_hash(), d.content_hash());
 
         // Append-order matters.

@@ -2275,11 +2275,8 @@ mod tests {
             assert_eq!(arabic_glyph.face, 0);
         }
         // Latin stays on the primary either way.
-        let latin_glyphs: Vec<&ShapedGlyph> = run
-            .glyphs
-            .iter()
-            .filter(|g| g.cluster != (1..3))
-            .collect();
+        let latin_glyphs: Vec<&ShapedGlyph> =
+            run.glyphs.iter().filter(|g| g.cluster != (1..3)).collect();
         assert!(!latin_glyphs.is_empty());
         for glyph in latin_glyphs {
             assert_ne!(glyph.glyph_id, 0, "Latin must shape on the primary");

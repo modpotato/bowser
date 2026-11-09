@@ -100,6 +100,7 @@ use bowser_layout::{Rect, Size};
 use crate::borders::{
     decoration_geometry, marker_geometry, marker_text, tessellate_border, tessellate_border_rounded,
 };
+use crate::canvas::{CanvasId, MAX_CANVAS_BAKE_DIM, bake_rgba8_at, registry_get};
 use crate::clip::{ClipSnapshot, MAX_CLIP_ENTRIES, MAX_POLY_VERTS, PageClip, snapshot_clips};
 use crate::cpu::{
     MAX_OPACITY_GROUPS, opacity_foldable, precompute_group_scans, scan_blend_group,
@@ -1092,6 +1093,13 @@ enum Op {
     /// bound from the gradient cache instead of the image cache, so
     /// gradient batches can never merge with image batches.
     DrawGradient { tex: u64, start: u32, count: u32 },
+    /// Draw `count` image-pipe instances sampling a baked `<canvas>`
+    /// texture: `tex` keys [`WgpuBackend::canvas_cache`]. Identical
+    /// layout to [`Op::DrawGradient`]; kept a separate variant so the
+    /// render pass resolves the texture from the canvas cache (the
+    /// key spaces are both content hashes, but a gradient and a canvas
+    /// sharing a hash by collision must not cross-serve).
+    DrawCanvas { tex: u64, start: u32, count: u32 },
     /// Composite an isolated opacity group: render
     /// [`Lowered::groups`]`[idx]` into an offscreen texture, then draw it
     /// over the target with the group's opacity.
@@ -1404,6 +1412,51 @@ impl Lowered {
         };
         if !merged {
             self.ops.push(Op::DrawGradient {
+                tex,
+                start,
+                count: 1,
+            });
+        }
+        push_rect(&mut self.image, rect);
+        for v in [0.0f32, 0.0, 1.0, 1.0] {
+            push_f32(&mut self.image, v);
+        }
+        push_f32(&mut self.image, alpha);
+        // Neutral repeat params: single copy, no wrap, no spacing.
+        for v in [0.0f32, 0.0, 0.0, 0.0] {
+            push_f32(&mut self.image, v);
+        }
+        for v in [0.0f32, 0.0] {
+            push_f32(&mut self.image, v);
+        }
+    }
+
+    /// One [`DisplayItem::Canvas`] quad: image-pipe instance bytes
+    /// identical to [`Lowered::gradient_quad`] (full-texture UVs,
+    /// neutral repeat), binding a texture from the canvas cache via
+    /// [`Op::DrawCanvas`]. Batches merge only within one canvas
+    /// texture and only when contiguous (same rule as the other
+    /// draw ops).
+    fn canvas_quad(&mut self, rect: Rect, tex: u64, alpha: f32) {
+        if !rect_is_finite(rect) || rect.w <= 0.0 || rect.h <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        let len = self.image.len();
+        debug_assert_eq!(len % IMAGE_STRIDE, 0);
+        let start = (len / IMAGE_STRIDE) as u32;
+        let merged = match self.ops.last_mut() {
+            Some(Op::DrawCanvas {
+                tex: t,
+                start: s,
+                count,
+            }) if *t == tex && *s + *count == start => {
+                *count += 1;
+                true
+            }
+            _ => false,
+        };
+        if !merged {
+            self.ops.push(Op::DrawCanvas {
                 tex,
                 start,
                 count: 1,
@@ -2170,12 +2223,22 @@ pub struct WgpuBackend {
     image_cache: ImageCache,
     /// Baked gradient textures by content hash (see [`GradientEntry`]).
     gradient_cache: HashMap<u64, GradientEntry>,
+    /// Baked `<canvas>` textures by the display item's content hash
+    /// ([`DisplayItem::Canvas::hash`]): the hash is the item's
+    /// build-time identity of the command list, so two items with
+    /// equal hash carry byte-identical lists — equal bakes (same
+    /// rationale as the CPU backend's `canvas_bake_cache`). Entries are
+    /// stamped with `canvas_frame` and evicted the same way.
+    canvas_cache: HashMap<u64, GradientEntry>,
     /// Lowering generation, bumped once per [`WgpuBackend::lower`]:
     /// [`GradientEntry::last_frame`] stamps entries with this, and
     /// `lower` evicts entries stamped with an older value when it
     /// finishes, so the cache holds at most the current frame's
     /// distinct gradients.
     gradient_frame: u64,
+    /// Stamp/evict generation for [`canvas_cache`], bumped alongside
+    /// `gradient_frame`.
+    canvas_frame: u64,
     /// Per-pipe persistent instance buffers: (buffer, capacity in bytes).
     /// Reused across frames and reallocated (grown) only when a frame's
     /// instance data outgrows the capacity, instead of allocating a fresh
@@ -2510,6 +2573,8 @@ impl WgpuBackend {
             image_cache: ImageCache::default(),
             gradient_cache: HashMap::new(),
             gradient_frame: 0,
+            canvas_cache: HashMap::new(),
+            canvas_frame: 0,
             instance_bufs: [None, None, None, None, None],
             instance_small_streak: [0; 5],
             group_target_pool: Vec::new(),
@@ -3275,6 +3340,33 @@ impl WgpuBackend {
                         pass.set_bind_group(1, &entry.bind_group, &[]);
                         // Exact fractional clip (group 2); the integer
                         // scissor above is only a coarse cull.
+                        pass.set_bind_group(2, &clip_bg, &[]);
+                        let buf = match &bufs[PipeKind::Image.slot()] {
+                            Some(b) => b,
+                            None => continue,
+                        };
+                        pass.set_vertex_buffer(0, buf.slice(..));
+                        let base = prepared.bases[PipeKind::Image.slot()];
+                        pass.draw(0..4, base + *start..base + *start + *count);
+                    }
+                    Op::DrawCanvas { tex, start, count } => {
+                        if clip_empty || *count == 0 {
+                            continue;
+                        }
+                        // Same shape as `Op::DrawGradient`, resolving the
+                        // bind group from the canvas cache (the caches
+                        // are separate so hash collisions between the two
+                        // content spaces cannot cross-serve textures).
+                        let Some(entry) = self.canvas_cache.get(tex) else {
+                            #[cfg(debug_assertions)]
+                            eprintln!(
+                                "[bowser_paint] skipping canvas draw batch: texture missing for {tex:?}"
+                            );
+                            continue;
+                        };
+                        pass.set_pipeline(&pipes.image);
+                        pass.set_bind_group(0, frame_bg, &[]);
+                        pass.set_bind_group(1, &entry.bind_group, &[]);
                         pass.set_bind_group(2, &clip_bg, &[]);
                         let buf = match &bufs[PipeKind::Image.slot()] {
                             Some(b) => b,
@@ -4482,6 +4574,8 @@ impl WgpuBackend {
         // `ensure_gradient_texture`), and the stale ones are evicted
         // below, bounding the cache at the frame's distinct gradients.
         self.gradient_frame = self.gradient_frame.wrapping_add(1);
+        // Same stamp/evict generation for the canvas texture cache.
+        self.canvas_frame = self.canvas_frame.wrapping_add(1);
         // Bound the image cache once per frame, before lowering (never
         // mid-frame). First collect every image id the frame references —
         // opacity groups lower from item ranges of this same list, so one
@@ -4567,6 +4661,9 @@ impl WgpuBackend {
         // frames, and only the frame's live set is retained.
         let frame = self.gradient_frame;
         self.gradient_cache.retain(|_, e| e.last_frame == frame);
+        // Same for canvas textures.
+        let frame = self.canvas_frame;
+        self.canvas_cache.retain(|_, e| e.last_frame == frame);
         lowered
     }
 
@@ -4850,6 +4947,23 @@ impl WgpuBackend {
                         parts.scale,
                     ) {
                         out.gradient_quad(*rect, tex, opacity);
+                    }
+                }
+                DisplayItem::Canvas { rect, id, hash } => {
+                    // Same bake-to-texture path as gradients, keyed by
+                    // the item's build-time content hash (see
+                    // `ensure_canvas_texture`).
+                    if let Some(tex) = ensure_canvas_texture(
+                        parts.device,
+                        parts.queue,
+                        parts.sampler,
+                        parts.tex_layout,
+                        parts.canvas_cache,
+                        parts.canvas_frame,
+                        *id,
+                        *hash,
+                    ) {
+                        out.canvas_quad(*rect, tex, opacity);
                     }
                 }
                 DisplayItem::Decoration {
@@ -5786,6 +5900,12 @@ struct LowerParts<'a> {
     /// Current [`WgpuBackend::gradient_frame`]: stamps
     /// [`GradientEntry::last_frame`] on every bake or cache hit.
     gradient_frame: u64,
+    /// Baked canvas textures (see [`WgpuBackend::canvas_cache`]),
+    /// stamped with `canvas_frame` on reference.
+    canvas_cache: &'a mut HashMap<u64, GradientEntry>,
+    /// Current [`WgpuBackend::canvas_frame`]: stamps
+    /// [`GradientEntry::last_frame`] on every canvas bake or hit.
+    canvas_frame: u64,
     /// Highest atlas generation observed while lowering this frame.
     /// [`emit_shaped_text`] bumps it from each rasterized glyph's owning
     /// generation; [`WgpuBackend::lower`] rebuilds the glyph bind group
@@ -5820,6 +5940,8 @@ impl<'a> LowerParts<'a> {
             get_font_data: &backend.get_font_data,
             gradient_cache: &mut backend.gradient_cache,
             gradient_frame: backend.gradient_frame,
+            canvas_cache: &mut backend.canvas_cache,
+            canvas_frame: backend.canvas_frame,
             atlas_generation,
             group_count: 0,
             group_scans: HashMap::new(),
@@ -6089,6 +6211,112 @@ fn ensure_gradient_texture(
         },
     );
     Some(key)
+}
+
+/// Bake a `<canvas>` command list to a GPU texture on first use and
+/// cache the bind group, returning the [`GradientEntry`]-shaped cache
+/// key. The bake runs through the shared [`bake_rgba8`] rasterizer, so
+/// GPU canvas pixels are identical to the CPU backend's; the entry
+/// reuses [`GradientEntry`] because a baked-texture-plus-bind-group
+/// with a frame stamp is the same shape for any source.
+///
+/// `hash` is the display item's build-time content hash of the command
+/// list ([`DisplayItem::Canvas::hash`]): command lists are immutable
+/// once stored, and script cannot run between a display-list build and
+/// its raster, so equal hashes name identical bakes. The snapshot is
+/// re-read here (not baked at build time) so the entry's bitmap
+/// dimensions always come from the list the hash identifies. An
+/// unresolvable `id` (registry entry dropped) returns `None` and the
+/// item paints nothing, like an unregistered image.
+#[allow(clippy::too_many_arguments)]
+fn ensure_canvas_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    sampler: &wgpu::Sampler,
+    tex_layout: &wgpu::BindGroupLayout,
+    cache: &mut HashMap<u64, GradientEntry>,
+    frame: u64,
+    id: CanvasId,
+    hash: u64,
+) -> Option<u64> {
+    // Stamp on hit like the gradient path (live entries survive the
+    // end-of-lowering eviction).
+    if let Some(entry) = cache.get_mut(&hash) {
+        entry.last_frame = frame;
+        return Some(hash);
+    }
+    let snapshot = registry_get(id)?;
+    let (w, h) = (
+        snapshot.width.clamp(1, MAX_CANVAS_BAKE_DIM),
+        snapshot.height.clamp(1, MAX_CANVAS_BAKE_DIM),
+    );
+    let device_max = device
+        .limits()
+        .max_texture_dimension_2d
+        .min(MAX_CANVAS_BAKE_DIM);
+    let (w, h) = (w.min(device_max).max(1), h.min(device_max).max(1));
+    // Bake at exactly the texture's dimensions: the rasterizer crops
+    // past the cap (see `bake_rgba8_at`), and the quad's full-texture
+    // UVs stretch the bake over the element's rect either way.
+    let rgba = bake_rgba8_at(&snapshot, w, h);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("bowser-canvas"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x: 0, y: 0, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w * 4),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("bowser-canvas-bg"),
+        layout: tex_layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    });
+    cache.insert(
+        hash,
+        GradientEntry {
+            _texture: texture,
+            _view: view,
+            bind_group,
+            last_frame: frame,
+        },
+    );
+    Some(hash)
 }
 
 /// Build all three pipelines for one output format.

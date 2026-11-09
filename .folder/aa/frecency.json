@@ -84,16 +84,16 @@
     "last": 1794046734
   },
   "crates/bowser_paint/src/canvas.rs": {
-    "score": 11.999619509782269,
-    "last": 1794202667
+    "score": 23.835802472100927,
+    "last": 1794213152
   },
   "crates/bowser_paint/src/cpu.rs": {
-    "score": 12.156546273039018,
-    "last": 1794138792
+    "score": 29.160195161964953,
+    "last": 1794212953
   },
   "crates/bowser_paint/src/display_list.rs": {
-    "score": 35.68616138931668,
-    "last": 1794058781
+    "score": 42.93058772809643,
+    "last": 1794212227
   },
   "crates/bowser_paint/src/fonts.rs": {
     "score": 84.68211652430591,
@@ -112,8 +112,8 @@
     "last": 1794143099
   },
   "crates/bowser_paint/src/wgpu_be.rs": {
-    "score": 8.387295913554128,
-    "last": 1794133473
+    "score": 21.656035743265154,
+    "last": 1794212947
   },
   "tools/wave-gate.sh": {
     "score": 1.0,

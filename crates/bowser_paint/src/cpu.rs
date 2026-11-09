@@ -110,6 +110,7 @@ use crate::borders::{
     decoration_geometry, marker_geometry, marker_text, tessellate_border_into,
     tessellate_border_rounded_into,
 };
+use crate::canvas::{CanvasId, MAX_CANVAS_BAKE_DIM, bake_rgba8_at, registry_get};
 use crate::clip::{CORNERS, MAX_POLY_VERTS, clip_stack_coverage_byte};
 use crate::display_list::{
     Backend, BackgroundRepeat, BlendMode, Color, DecoKind, DisplayItem, DisplayList,
@@ -572,6 +573,26 @@ pub struct CpuBackend {
     /// trimmed when disproportionate at the frame boundary, same as
     /// [`evict_referenced`](Self::evict_referenced).
     evict_order_buf: VecDeque<ImageId>,
+    /// Baked canvas bitmaps by the display item's content hash
+    /// ([`DisplayItem::Canvas::hash`]), persistent across frames.
+    /// The hash is the item's build-time identity of the command
+    /// list, so two items with equal hash carry byte-identical
+    /// command lists — equal bakes. Borrowed into the [`Painter`];
+    /// entries this frame does not stamp are evicted at the frame
+    /// boundary, exactly like `gradient_bake_cache`.
+    canvas_bake_cache: HashMap<u64, CpuCanvasBake>,
+    /// Frame generation for [`canvas_bake_cache`]'s stamp/evict cycle
+    /// (shared with `gradient_frame`'s scheme).
+    canvas_frame: u64,
+}
+
+/// One cached CPU canvas bake: straight-RGBA8 bytes at the command
+/// list's capped bitmap size, stamped with the frame that last used it.
+struct CpuCanvasBake {
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    last_frame: u64,
 }
 
 /// Max pooled group pixmaps kept for isolated opacity groups. A
@@ -653,6 +674,8 @@ impl CpuBackend {
             gradient_frame: 0,
             evict_referenced: HashSet::new(),
             evict_order_buf: VecDeque::new(),
+            canvas_bake_cache: HashMap::new(),
+            canvas_frame: 0,
         }
     }
 
@@ -676,6 +699,8 @@ impl CpuBackend {
         // paints stamp get to survive the frame-boundary eviction
         // below (mirrors the WGPU backend's `gradient_frame`).
         self.gradient_frame = self.gradient_frame.wrapping_add(1);
+        // Same stamp/evict generation for canvas bakes.
+        self.canvas_frame = self.canvas_frame.wrapping_add(1);
         // Frame-start image-cache eviction (mirrors the GPU backend):
         // `ImageId`s are only unique within one `DisplayList`, so entries
         // for ids this frame does not reference are stale cross-frame
@@ -781,6 +806,8 @@ impl CpuBackend {
                 &mut self.border_scratch,
                 &mut self.gradient_bake_cache,
                 self.gradient_frame,
+                &mut self.canvas_bake_cache,
+                self.canvas_frame,
                 scale,
                 scroll,
             );
@@ -793,6 +820,13 @@ impl CpuBackend {
         {
             let frame = self.gradient_frame;
             self.gradient_bake_cache
+                .retain(|_, entry| entry.last_frame == frame);
+        }
+        // Canvas-bake eviction (same stamp/evict policy): the cache
+        // holds at most the frame's distinct canvas drawings.
+        {
+            let frame = self.canvas_frame;
+            self.canvas_bake_cache
                 .retain(|_, entry| entry.last_frame == frame);
         }
         // Eviction policy: the atlas persists across frames, so bound it.
@@ -1537,6 +1571,7 @@ fn item_paint_bounds(item: &DisplayItem) -> Option<Rect> {
         DisplayItem::Border { rect, .. } => Some(*rect),
         DisplayItem::TextRun { rect, size_px, .. } => Some(inflate_rect(*rect, size_px.max(0.0))),
         DisplayItem::Image { rect, .. } | DisplayItem::BackgroundImage { rect, .. } => Some(*rect),
+        DisplayItem::Canvas { rect, .. } => Some(*rect),
         DisplayItem::Gradient { rect, .. } => Some(*rect),
         // The repeat area is backend-clamped before expansion, so bound
         // group offscreen textures by the clamped area, not the raw one.
@@ -2052,6 +2087,12 @@ struct Painter<'a> {
     gradient_bake_cache: &'a mut HashMap<u64, CpuGradientBake>,
     /// Current frame generation (owned by the backend).
     gradient_frame: u64,
+    /// Baked canvas bitmaps (owned by the backend, persists across
+    /// frames); stamped with `canvas_frame` on use and evicted at the
+    /// frame boundary, mirroring the gradient bake cache.
+    canvas_bake_cache: &'a mut HashMap<u64, CpuCanvasBake>,
+    /// Canvas stamp/evict generation (owned by the backend).
+    canvas_frame: u64,
 }
 
 /// Format a list-marker `index` as decimal into `buf`, returning the
@@ -2098,6 +2139,8 @@ impl<'a> Painter<'a> {
         border_scratch: &'a mut Vec<Quad>,
         gradient_bake_cache: &'a mut HashMap<u64, CpuGradientBake>,
         gradient_frame: u64,
+        canvas_bake_cache: &'a mut HashMap<u64, CpuCanvasBake>,
+        canvas_frame: u64,
         scale: f32,
         scroll: (f32, f32),
     ) -> Self {
@@ -2125,6 +2168,8 @@ impl<'a> Painter<'a> {
             glyph_misses,
             gradient_bake_cache,
             gradient_frame,
+            canvas_bake_cache,
+            canvas_frame,
         }
     }
 
@@ -2549,6 +2594,9 @@ impl<'a> Painter<'a> {
             }
             DisplayItem::Image { rect, image } => {
                 self.draw_image(list, *image, *rect);
+            }
+            DisplayItem::Canvas { rect, id, hash } => {
+                self.paint_canvas(*rect, *id, *hash);
             }
             DisplayItem::BackgroundImage { rect, image } => {
                 // A single background tile: stretched to its `rect` like
@@ -4745,6 +4793,88 @@ impl<'a> Painter<'a> {
     /// backend bakes textures with), then composite it like an image:
     /// group opacity through `PixmapPaint`, clips through the active
     /// clip mask.
+    fn paint_canvas(&mut self, rect: Rect, id: CanvasId, hash: u64) {
+        let opacity = self.opacity();
+        if opacity <= 0.0 {
+            return;
+        }
+        let Some(r) = self.to_device_rect(rect) else {
+            return;
+        };
+        // Same fully-clipped early-out as `draw_image`: the bake
+        // covers the unclipped device rect and the clip mask cuts it
+        // down, so a partial clip must not shrink the bake (that
+        // would squish the whole bitmap into the visible part).
+        if self.dev_rect(rect).is_none() {
+            return;
+        }
+        // Resolve outside the cache: the item's build-time `hash` is
+        // the content identity (command lists are immutable once
+        // stored, and script cannot run between the build and this
+        // raster), so equal hashes name identical bakes. A `None`
+        // snapshot (registry entry dropped) paints nothing, like an
+        // unregistered image.
+        let Some(snapshot) = registry_get(id) else {
+            return;
+        };
+        let frame = self.canvas_frame;
+        let entry = match self.canvas_bake_cache.entry(hash) {
+            HashMapEntry::Occupied(occupied) => occupied.into_mut(),
+            HashMapEntry::Vacant(vacant) => {
+                let bw = snapshot.width.clamp(1, MAX_CANVAS_BAKE_DIM);
+                let bh = snapshot.height.clamp(1, MAX_CANVAS_BAKE_DIM);
+                vacant.insert(CpuCanvasBake {
+                    // Bake at exactly the pixmap's dimensions (the
+                    // rasterizer crops past the cap; see
+                    // `bake_rgba8_at`).
+                    bytes: bake_rgba8_at(&snapshot, bw, bh),
+                    width: bw,
+                    height: bh,
+                    last_frame: frame,
+                })
+            }
+        };
+        entry.last_frame = frame;
+        let (bw, bh) = (entry.width, entry.height);
+        if bw == 0 || bh == 0 {
+            return;
+        }
+        let Some(size) = IntSize::from_wh(bw, bh) else {
+            return;
+        };
+        let Some(pm) = Pixmap::from_vec(premultiply_rgba(&entry.bytes), size) else {
+            return;
+        };
+        // Same stretch-to-rect composite as `draw_image`: bitmap px ->
+        // device px, bilinear, through the active clip mask.
+        let paint = PixmapPaint {
+            opacity,
+            quality: tiny_skia::FilterQuality::Bilinear,
+            ..PixmapPaint::default()
+        };
+        let transform = Transform::from_row(
+            r.width() / bw as f32,
+            0.0,
+            0.0,
+            r.height() / bh as f32,
+            r.x(),
+            r.y(),
+        );
+        self.px.draw_pixmap(
+            0,
+            0,
+            pm.as_ref(),
+            &paint,
+            transform,
+            Self::active_clip_mask(
+                &self.clip_stack,
+                self.clip_mask,
+                self.mask_region,
+                self.mask_stack,
+            ),
+        );
+    }
+
     fn paint_gradient(&mut self, rect: Rect, gradient: &Gradient) {
         let opacity = self.opacity();
         if opacity <= 0.0 {
@@ -6457,6 +6587,7 @@ mod tests {
         let mut cache_stats = CacheStats::default();
         let mut group_pool: Vec<Pixmap> = Vec::new();
         let mut gradient_bake_cache: HashMap<u64, CpuGradientBake> = HashMap::new();
+        let mut canvas_bake_cache: HashMap<u64, CpuCanvasBake> = HashMap::new();
         let mut filter_scratch = Vec::new();
         let mut shadow_scratch_pool: Vec<Vec<u8>> = Vec::new();
         let mut border_scratch: Vec<Quad> = Vec::new();
@@ -6475,6 +6606,8 @@ mod tests {
             &mut shadow_scratch_pool,
             &mut border_scratch,
             &mut gradient_bake_cache,
+            1,
+            &mut canvas_bake_cache,
             1,
             1.0,
             (0.0, 0.0),
@@ -6547,6 +6680,7 @@ mod tests {
         let mut cache_stats = CacheStats::default();
         let mut group_pool: Vec<Pixmap> = Vec::new();
         let mut gradient_bake_cache: HashMap<u64, CpuGradientBake> = HashMap::new();
+        let mut canvas_bake_cache: HashMap<u64, CpuCanvasBake> = HashMap::new();
         let mut filter_scratch = Vec::new();
         let mut shadow_scratch_pool: Vec<Vec<u8>> = Vec::new();
         let mut border_scratch: Vec<Quad> = Vec::new();
@@ -6565,6 +6699,8 @@ mod tests {
             &mut shadow_scratch_pool,
             &mut border_scratch,
             &mut gradient_bake_cache,
+            1,
+            &mut canvas_bake_cache,
             1,
             1.0,
             (0.0, 0.0),
@@ -6647,6 +6783,7 @@ mod tests {
         let mut cache_stats = CacheStats::default();
         let mut group_pool: Vec<Pixmap> = Vec::new();
         let mut gradient_bake_cache: HashMap<u64, CpuGradientBake> = HashMap::new();
+        let mut canvas_bake_cache: HashMap<u64, CpuCanvasBake> = HashMap::new();
         let mut filter_scratch = Vec::new();
         let mut shadow_scratch_pool: Vec<Vec<u8>> = Vec::new();
         let mut border_scratch: Vec<Quad> = Vec::new();
@@ -6665,6 +6802,8 @@ mod tests {
             &mut shadow_scratch_pool,
             &mut border_scratch,
             &mut gradient_bake_cache,
+            1,
+            &mut canvas_bake_cache,
             1,
             1.0,
             (0.0, 0.0),

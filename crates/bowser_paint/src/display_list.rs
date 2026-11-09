@@ -56,6 +56,7 @@ use bowser_layout::{
     TextFragment, resolve_font_size, sane_len, take_column_rules,
 };
 
+use crate::canvas::CanvasId;
 use crate::filter::{
     FilterOp, LengthCtx, ResolvedClip, filter_memo_key, resolve_clip_path, resolve_filter_chain,
 };
@@ -738,6 +739,18 @@ pub enum DisplayItem {
         rect: Rect,
         strength: f32,
     },
+    /// A `<canvas>` element's recorded 2D content, stretched to `rect`
+    /// (the element's placed border box; HTML: the bitmap is scaled to
+    /// the CSS box like any replaced element). `id` resolves through
+    /// the process-global canvas registry
+    /// ([`crate::canvas::registry`]) at raster time; `hash` is the
+    /// command list's content hash captured at build time, so
+    /// redraw-without-relayout works exactly like images: two display
+    /// lists for the same canvas compare unequal once the commands
+    /// change. An unresolvable `id` (script never drew, or the canvas
+    /// was reallocated) paints the transparent placeholder, matching
+    /// [`DisplayItem::Image`]'s missing-image contract.
+    Canvas { rect: Rect, id: CanvasId, hash: u64 },
 }
 
 /// One physical edge of a box: the side a
@@ -1399,6 +1412,15 @@ impl DisplayListBuilder {
     /// Append a replaced-element image.
     pub fn push_image(&mut self, rect: Rect, image: ImageId) -> &mut Self {
         self.list.push(DisplayItem::Image { rect, image });
+        self
+    }
+
+    /// Append a `<canvas>` element's recorded content, stretched to
+    /// `rect`. `hash` must be the command list's content hash at build
+    /// time ([`crate::canvas::CanvasCommandList::content_hash`]); it is
+    /// what backends validate their raster caches against.
+    pub fn push_canvas(&mut self, rect: Rect, id: CanvasId, hash: u64) -> &mut Self {
+        self.list.push(DisplayItem::Canvas { rect, id, hash });
         self
     }
 
@@ -4940,6 +4962,17 @@ fn build_box<'a>(
                 // Placeholder box for missing/unloadable images.
                 b.push_fill_rect(box_.rect, Color::rgba8(200, 200, 200, 255));
             }
+        } else if el.tag_name == "canvas"
+            && let Some(id) = crate::canvas::node_canvas(node)
+            && let Some(snapshot) = crate::canvas::registry_get(id)
+        {
+            // Script-drawn canvas: emit the recorded command list as one
+            // item, stretched to the placed box like a replaced element.
+            // Elements without a 2D context paint the placeholder (an
+            // untouched `<canvas>` is transparent black per HTML, which
+            // reads as page background here — same contract as a missing
+            // image).
+            b.push_canvas(box_.rect, id, snapshot.content_hash());
         } else if el.tag_name == "li"
             && let Some(style) = style
         {

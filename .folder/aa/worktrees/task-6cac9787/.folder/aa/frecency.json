@@ -1,0 +1,10 @@
+{
+  "crates/bowser_js/src/bindings_timers.rs": {
+    "score": 1.0,
+    "last": 1794208562
+  },
+  "crates/bowser_js/src/event_loop.rs": {
+    "score": 1.0,
+    "last": 1794208571
+  }
+}

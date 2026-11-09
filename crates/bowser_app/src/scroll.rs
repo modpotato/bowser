@@ -6058,7 +6058,8 @@ fn attribute_item(
         | DisplayItem::PopTransform => ItemAttribution::Structural,
         DisplayItem::BackgroundImage { .. }
         | DisplayItem::ListMarker { .. }
-        | DisplayItem::EdgeGlow { .. } => ItemAttribution::Unknown,
+        | DisplayItem::EdgeGlow { .. }
+        | DisplayItem::Canvas { .. } => ItemAttribution::Unknown,
     }
 }
 

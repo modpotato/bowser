@@ -1149,7 +1149,9 @@ impl FontCache {
             if index == primary_face || candidates.contains(&index) {
                 return;
             }
-            let Some(face) = cache.faces.get(index) else { return };
+            let Some(face) = cache.faces.get(index) else {
+                return;
+            };
             if face
                 .families
                 .iter()
@@ -1220,7 +1222,9 @@ impl FontCache {
         if let Some(entry) = self.chain_entry(self.fallback_key) {
             faces.push(entry);
         }
-        let chain = Arc::new(FallbackChain { faces: faces.into() });
+        let chain = Arc::new(FallbackChain {
+            faces: faces.into(),
+        });
         self.chains.borrow_mut().insert(primary, Arc::clone(&chain));
         chain
     }
