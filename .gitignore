@@ -3,3 +3,4 @@
 vendor-sources/test262/
 __pycache__/
 *.pyc
+.folder/
