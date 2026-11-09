@@ -23,3 +23,7 @@ pub mod display_list;
 pub mod filter;
 pub mod fonts;
 pub mod gradient;
+
+/// HTML5 `<canvas>` 2D shared state: the command list registry JS
+/// records into and paint rasterizes from.
+pub mod canvas;

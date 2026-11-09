@@ -3477,6 +3477,46 @@ fn dsr_open_shadow_root() {
 }
 
 #[test]
+fn dsr_legacy_shadowroot_attribute_parses_as_open() {
+    // WHATWG HTML 4.12.3 keeps the legacy `shadowroot` attribute as an
+    // alias of `shadowrootmode=open` (the original shipping spelling,
+    // before the rename). Presence alone means open; `shadowrootmode`
+    // wins when both appear.
+    let (doc, _) = Document::parse_html(
+        b"<div id=\"h\"><template shadowroot><p id=\"sk\">x</p></template></div>",
+    );
+    let host = doc.get_element_by_id("h").expect("host");
+    let shadow = doc.shadow_root(host).expect("legacy root attaches as open");
+    assert_eq!(shadow.mode, ShadowRootMode::Open);
+    // Encapsulation is the same as `shadowrootmode=open`: the id inside
+    // the shadow tree is not in the light index.
+    assert!(doc.get_element_by_id("sk").is_none());
+    let kids = doc.children(shadow.root);
+    assert_eq!(kids.len(), 1);
+    assert_eq!(tag(&doc, kids[0]), "p");
+}
+
+#[test]
+fn dsr_invalid_mode_stays_plain_template() {
+    // An invalid `shadowrootmode` value never attaches: the template
+    // stays an ordinary light-tree element with its contents in the
+    // template fragment (WHATWG 4.12.3 "the template element").
+    let (doc, _) = Document::parse_html(
+        b"<div id=\"v\"><template shadowrootmode=\"banana\"><p id=\"iv\">x</p></template></div>",
+    );
+    let host = doc.get_element_by_id("v").expect("host");
+    assert!(doc.shadow_root(host).is_none());
+    // The template element stays, with its contents reachable through
+    // the template-contents fragment.
+    let tpl = descendant(&doc, host, "template").expect("plain template stays");
+    assert!(doc.get_element_by_id("iv").is_none(), "template contents are unindexed");
+    let contents = doc.template_contents(tpl).expect("contents fragment");
+    let kids = doc.children(contents);
+    assert_eq!(kids.len(), 1);
+    assert_eq!(tag(&doc, kids[0]), "p");
+}
+
+#[test]
 fn dsr_closed_with_flags() {
     let (doc, _) = Document::parse_html(
         b"<div id=\"h\"><template shadowrootmode=\"closed\" shadowrootdelegatesfocus shadowrootclonable><span>x</span></template></div>",

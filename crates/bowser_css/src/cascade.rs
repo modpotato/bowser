@@ -1715,6 +1715,25 @@ computed_props! {
     TRANSITION_DELAY = "transition-delay",
     TRANSITION_TIMING_FUNCTION = "transition-timing-function",
     TRANSITION_BEHAVIOR = "transition-behavior",
+    // w87fix: CSS Transforms 2 longhands, appended at the END
+    // (see the w78fix note above). Each is a bare-keyword property,
+    // not inherited:
+    // * `transform-box` (§9): the reference box `transform-origin`
+    //   percentages resolve against. The spec initial is `view-box`
+    //   (nearest SVG viewport, the border box for HTML), so the
+    //   engine's border-box reference matches the default; layout
+    //   and paint ignore the property until a non-initial keyword
+    //   changes the reference box (follow-on work).
+    // * `transform-style` (§10): `flat` (the initial) flattens
+    //   3D-transformed descendants into the parent's plane;
+    //   `preserve-3d` preserves their 3D positions.
+    // * `backface-visibility` (§11): `visible` (the initial) paints
+    //   a transformed element's back face; `hidden` culls it.
+    // None participates in `evaluate_transforms` — the transform
+    // chain reads `translate`/`rotate`/`scale`/`transform` only.
+    TRANSFORM_BOX = "transform-box",
+    TRANSFORM_STYLE = "transform-style",
+    BACKFACE_VISIBILITY = "backface-visibility",
 }
 
 // `Styler` keys its resolved-value memo by `COMPUTED_PROPS` index as `u8`.
@@ -6539,6 +6558,17 @@ fn initial_value(property: &str) -> Option<CssValue> {
         "box-shadow" | "text-shadow" => CssValue::Shadows(Vec::new()),
         // CSS Transforms 2: no perspective by default.
         "perspective" => kw("none"),
+        // CSS Transforms 2 §9 (w87fix): the reference box for
+        // `transform-origin` percentages defaults to `view-box` (the
+        // nearest SVG viewport; the border box for HTML elements, so
+        // the engine's border-box reference needs no change).
+        "transform-box" => kw("view-box"),
+        // CSS Transforms 2 §10: flatten 3D-transformed descendants
+        // into the parent's plane by default.
+        "transform-style" => kw("flat"),
+        // CSS Transforms 2 §11: paint a transformed element's back
+        // face by default.
+        "backface-visibility" => kw("visible"),
         // CSS Contain 1: no containment by default.
         "contain" => kw("none"),
         // CSS Position 4: `overlay` is `none | auto`, not inherited.
@@ -7220,6 +7250,23 @@ pub fn is_valid_for_property(property: &str, value: &CssValue) -> bool {
                             CssValue::Number(n) if n.is_finite())
                             || matches!(i, CssValue::Percentage(_))))
         }
+        // CSS Transforms 2 §9-§11 (w87fix): bare-keyword properties.
+        // * `transform-box`: the reference box `transform-origin`
+        //   percentages resolve against — `content-box | border-box |
+        //   stroke-box | view-box` (the engine measures origins against
+        //   the border box, the `view-box` default's HTML mapping, so a
+        //   non-initial keyword changes the reference only).
+        // * `transform-style`: `flat` (the initial) flattens
+        //   3D-transformed descendants; `preserve-3d` keeps their 3D
+        //   positions (the renderer projects regardless, so this is a
+        //   computed-style/inheritance surface only for now).
+        // * `backface-visibility`: `visible` (the initial) paints the
+        //   transformed element's back face; `hidden` culls it.
+        // None participates in `evaluate_transforms` — the transform
+        // chain reads `translate`/`rotate`/`scale`/`transform` only.
+        "transform-box" => is_kw(value, &["content-box", "border-box", "stroke-box", "view-box"]),
+        "transform-style" => is_kw(value, &["flat", "preserve-3d"]),
+        "backface-visibility" => is_kw(value, &["visible", "hidden"]),
         // CSS Will Change 1 §3: `auto | <custom-ident>#`. `auto` stands
         // alone; anything else is a non-empty comma-separated ident
         // list (the value parser lowercases idents and splits top-level
@@ -13181,36 +13228,36 @@ mod tests {
         let n = COMPUTED_PROPS.len();
         assert_eq!(
             COMPUTED_PROPS.iter().position(|p| *p == "outline-color"),
-            Some(n - 11),
+            Some(n - 14),
             "outline-color must stay second among the appended tail"
         );
         assert_eq!(
             COMPUTED_PROPS
                 .iter()
                 .position(|p| *p == "text-decoration-color"),
-            Some(n - 10),
+            Some(n - 13),
             "text-decoration-color must follow outline-color"
         );
         // w79 appended the three background longhands after them.
         assert_eq!(
             COMPUTED_PROPS.iter().position(|p| *p == "background-size"),
-            Some(n - 9)
+            Some(n - 12)
         );
         assert_eq!(
             COMPUTED_PROPS
                 .iter()
                 .position(|p| *p == "background-origin"),
-            Some(n - 8)
+            Some(n - 11)
         );
         assert_eq!(
             COMPUTED_PROPS.iter().position(|p| *p == "background-clip"),
-            Some(n - 7),
+            Some(n - 10),
             "background-clip must precede overlay"
         );
         // w79 overlay phase 1 appended `overlay` after them.
         assert_eq!(
             COMPUTED_PROPS.iter().position(|p| *p == "overlay"),
-            Some(n - 6),
+            Some(n - 9),
             "overlay must precede the transition longhands"
         );
         // w80 appended the five transition longhands after overlay.
@@ -13218,30 +13265,48 @@ mod tests {
             COMPUTED_PROPS
                 .iter()
                 .position(|p| *p == "transition-property"),
-            Some(n - 5)
+            Some(n - 8)
         );
         assert_eq!(
             COMPUTED_PROPS
                 .iter()
                 .position(|p| *p == "transition-duration"),
-            Some(n - 4)
+            Some(n - 7)
         );
         assert_eq!(
             COMPUTED_PROPS.iter().position(|p| *p == "transition-delay"),
-            Some(n - 3)
+            Some(n - 6)
         );
         assert_eq!(
             COMPUTED_PROPS
                 .iter()
                 .position(|p| *p == "transition-timing-function"),
-            Some(n - 2)
+            Some(n - 5)
         );
         assert_eq!(
             COMPUTED_PROPS
                 .iter()
                 .position(|p| *p == "transition-behavior"),
+            Some(n - 4),
+            "transition-behavior must precede the transforms-2 tail"
+        );
+        // The transforms-2 follow-ons (w87fix) append after the
+        // transition longhands: three bare-keyword properties.
+        assert_eq!(
+            COMPUTED_PROPS.iter().position(|p| *p == "transform-box"),
+            Some(n - 3),
+            "transform-box must precede transform-style"
+        );
+        assert_eq!(
+            COMPUTED_PROPS.iter().position(|p| *p == "transform-style"),
+            Some(n - 2)
+        );
+        assert_eq!(
+            COMPUTED_PROPS
+                .iter()
+                .position(|p| *p == "backface-visibility"),
             Some(n - 1),
-            "transition-behavior must be appended last"
+            "backface-visibility must be appended last"
         );
         let aqua = CssValue::Color(Color {
             r: 0,
@@ -14558,14 +14623,16 @@ mod tests {
         // adds five transition slots (196 total), crossing the 192
         // boundary: the memo bitset grows from 3 to 4 words, so the
         // bound moves from 48 to 56. w87 adds the three CSS
-        // Transforms 2 §5 individual properties (199 total); 199
-        // slots is still under 256, so the bitset bound is unchanged
-        // and the dense array is 199 * 8 bytes.
+        // Transforms 2 §5 individual properties (199 total); the
+        // w87fix tail adds `transform-box`/`transform-style`/
+        // `backface-visibility` (202 total). 202 slots is still under
+        // 256, so the bitset bound is unchanged and the dense array
+        // is 202 * 8 bytes.
         assert_eq!(std::mem::size_of::<ComputedStyle>(), 24);
         assert!(std::mem::size_of::<MemoSet>() <= 56);
         assert_eq!(
             PROP_COUNT * std::mem::size_of::<Option<Arc<CssValue>>>(),
-            1592
+            1616
         );
     }
 

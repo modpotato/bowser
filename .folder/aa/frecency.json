@@ -24,8 +24,8 @@
     "last": 1794046572
   },
   "crates/bowser_css/src/cascade.rs": {
-    "score": 66.75625247896838,
-    "last": 1794047758
+    "score": 68.79457416367696,
+    "last": 1794204095
   },
   "crates/bowser_css/src/cbprops.rs": {
     "score": 19.65806455677262,
@@ -51,13 +51,21 @@
     "score": 6.917548654806298,
     "last": 1794045872
   },
+  "crates/bowser_html/src/tree.rs": {
+    "score": 4.999660801096983,
+    "last": 1794203476
+  },
+  "crates/bowser_html/tests/tree.rs": {
+    "score": 1.0,
+    "last": 1794203504
+  },
   "crates/bowser_js/src/animation.rs": {
     "score": 7.971330369838029,
     "last": 1794035947
   },
   "crates/bowser_js/src/bindings.rs": {
-    "score": 30.925822535804667,
-    "last": 1794148818
+    "score": 70.0175993023162,
+    "last": 1794203887
   },
   "crates/bowser_js/src/lib.rs": {
     "score": 1.0,
@@ -74,6 +82,10 @@
   "crates/bowser_layout/src/lib.rs": {
     "score": 26.371892848341194,
     "last": 1794046734
+  },
+  "crates/bowser_paint/src/canvas.rs": {
+    "score": 11.999619509782269,
+    "last": 1794202667
   },
   "crates/bowser_paint/src/cpu.rs": {
     "score": 12.156546273039018,

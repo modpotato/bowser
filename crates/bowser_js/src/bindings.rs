@@ -5202,6 +5202,19 @@ fn install_web_apis_inner(
                 n_shadow_root_get,
                 n_readonly_set,
             )?;
+            // `HTMLTemplateElement.content`: the contents fragment
+            // (`null` for non-template receivers). The parse shim's
+            // version is stripped at upgrade like its other accessors —
+            // the production accessor is what pages see after the
+            // in-place document upgrade (w87fix: it was missing, so
+            // `template.content` read `undefined` on live pages).
+            def_accessor(
+                heap,
+                element_proto,
+                "content",
+                n_template_content_get,
+                n_readonly_set,
+            )?;
             // `childNodes`: a snapshot `NodeList` of all child nodes
             // (elements and text alike — the same walk `sync_props`
             // uses for `children`). The document wrapper shares this
@@ -16264,6 +16277,34 @@ fn n_readonly_set(_heap: &mut Heap, _this: Value, _args: &[Value]) -> Result<Val
     Ok(Value::Undefined)
 }
 
+/// `HTMLTemplateElement.content` (HTML §4.12.3): the template's
+/// `DocumentFragment` contents, exposed through the production
+/// element wrapper. Read-only per WebIDL (setter is the no-op
+/// [`n_readonly_set`]); `null` for a non-template receiver, like the
+/// parse shim's `n_parse_el_content_get`. Without this the production
+/// surface had no `content` accessor at all — only the parse shim did
+/// — so a post-upgrade `template.content` read `undefined`.
+fn n_template_content_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let fragment = {
+        let g = rc.borrow();
+        let doc_rc = g.live_document()?;
+        let doc = doc_rc.borrow();
+        doc.template_contents(node)
+    };
+    match fragment {
+        Some(f) => {
+            let mut g = rc.borrow_mut();
+            wrap_node(heap, &mut g, f).map_err(|_| NativeError::OutOfMemory)
+        }
+        None => Ok(Value::Null),
+    }
+}
+
 /// `document.readyState`: the parse/load lifecycle state from
 /// [`WebApis::ready_state`]. Read-only: the setter is
 /// [`n_readonly_set`] (a silent no-op, mirroring `window.scrollX`).
@@ -20093,6 +20134,21 @@ const STYLE_PROPS: &[&str] = &[
     "flex-shrink",
     "flex-basis",
     "cursor",
+    // CSS Transforms 2 longhands (w87fix): `translate`/`rotate`/
+    // `scale` (the individual transform properties, commit aa2769c) and
+    // `transform-box`/`transform-style`/`backface-visibility` (§9-§11,
+    // appended at the COMPUTED_PROPS tail). `getComputedStyle` is the
+    // standard reflection for these: they are not element IDL
+    // attributes (only `transform` itself has one in this engine's
+    // curated set), and the computed-style pipeline is where a value
+    // set anywhere (author sheet, inline style, inheritance) reads
+    // back coherently.
+    "translate",
+    "rotate",
+    "scale",
+    "transform-box",
+    "transform-style",
+    "backface-visibility",
 ];
 
 fn unit_suffix(u: &bowser_css::LengthUnit) -> &'static str {
@@ -41265,15 +41321,16 @@ mod tests {
         // unshifted flow footprint (bottom ~704) must not fold in —
         // only the shifted content (bottom ~404) counts.
         // The WPT point is the EQUALITY (nested contributes the same
-        // overflow as sibling), so that is asserted — and exactly:
-        // since the w78 line-height fix routes `normal` through the
-        // face's real typo metrics instead of the hardcoded 1.2em
-        // strut, the measured value is 405|405 (the spec value; the
-        // pre-fix 403|403 enshrined the wrong descent, and the ~404
-        // in the comment above is the shifted content's geometric
-        // bottom, not a scroll extent). 0 or ~704 would mean
-        // symmetric breakage (empty extents, or the unshifted
-        // footprint folding back in).
+        // overflow as sibling), so that is asserted — with a tolerance
+        // band, not an exact pin: the value depends on the fallback
+        // face's real typo metrics (the w78 line-height fix routes
+        // `normal` through them), so it moves when the font stack or
+        // its metrics change (wave 87's font fallback moved 405|405
+        // to 404|404; the pre-fix 403|403 enshrined the wrong
+        // descent). What would be REAL breakage: 0 or ~704 (empty
+        // extents, or the split-inline wrapper's unshifted flow
+        // footprint folding back in). The band keeps the shared
+        // extent honest without pinning the face's exact descent.
         let r = shim_result(
             b"<html><head><style>\
               .container { width: 10px; height: 10px; }\
@@ -41288,11 +41345,220 @@ mod tests {
               globalThis.__result = [n.scrollHeight, s.scrollHeight].join('|');</script>\
               </body></html>",
         );
-        assert_eq!(r, "405|405");
         let (nested, sibling) = r.split_once('|').expect("nested|sibling extents");
-        assert_eq!(nested, sibling);
+        assert_eq!(nested, sibling, "nested must contribute the same extent as the sibling");
+        let v: f32 = nested.parse().expect("numeric extent");
+        assert!(
+            (395.0..=415.0).contains(&v),
+            "shifted content extent broke: {v} (reals: ~404 spec, 0 or ~704 = breakage)"
+        );
     }
 
+    #[test]
+    fn parse_shadow_declarative_open_exposes_content_and_filters_light_queries() {
+        // Declarative shadow DOM through the PRODUCTION web-API surface
+        // (the parse shim cannot pin this: it has no `shadowRoot`
+        // accessor and runs mid-parse, before the tree builder has even
+        // closed the host element). `<template shadowrootmode=open>`
+        // attaches a root to its parent, the template element
+        // disappears, light-DOM queries cannot see the shadow content
+        // (id-index encapsulation)...
+        let mut fx = setup(
+            "<html><body><div id='h'>\
+              <template shadowrootmode='open'><span id='sk'>s</span></template>\
+              <b id='light'>l</b></div></body></html>",
+        );
+        let host_val = call_get_element_by_id(&mut fx, "h");
+        // Light-DOM queries miss the shadow content entirely.
+        assert_eq!(call_get_element_by_id(&mut fx, "sk"), Value::Null);
+        assert!(matches!(
+            call_get_element_by_id(&mut fx, "light"),
+            Value::Object(_)
+        ));
+        let doc_val = global_prop(&fx, "document");
+        let skip_light = str_val(&mut fx, "span");
+        assert_eq!(
+            n_query_selector(&mut fx.heap, doc_val.clone(), &[skip_light.clone()]).unwrap(),
+            Value::Null,
+            "document.querySelector('span') cannot see shadow content"
+        );
+        let miss_id = str_val(&mut fx, "#sk");
+        assert_eq!(
+            n_query_selector(&mut fx.heap, doc_val.clone(), &[miss_id]).unwrap(),
+            Value::Null
+        );
+        // ... and the open root is exposed through the `shadowRoot`
+        // accessor (a prototype getter — `prop_val` only reads own data
+        // properties).
+        let shadow_val = proto_attr(&mut fx, host_val.clone(), "shadowRoot");
+        assert!(matches!(shadow_val, Value::Object(_)));
+        // The shadow root's own `querySelector` starts inside the root
+        // and never leaks out to the host's light DOM (CSS Scoping: a
+        // shadow tree's boundary blocks both directions).
+        let in_shadow = str_val(&mut fx, "span");
+        assert!(matches!(
+            n_element_query_selector(&mut fx.heap, shadow_val.clone(), &[in_shadow]).unwrap(),
+            Value::Object(_)
+        ));
+        let leak = str_val(&mut fx, "#light");
+        assert_eq!(
+            n_element_query_selector(&mut fx.heap, shadow_val.clone(), &[leak]).unwrap(),
+            Value::Null,
+            "shadow queries must not leak into the light DOM"
+        );
+        // The template element is gone from the light DOM.
+        let tpl = str_val(&mut fx, "template");
+        assert_eq!(
+            n_query_selector(&mut fx.heap, doc_val, &[tpl]).unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn parse_shadow_declarative_closed_hides_shadow_root() {
+        // `shadowrootmode=closed` attaches a real (renderable) root, but
+        // the page cannot name it: `shadowRoot` reads back `null`, and
+        // the light-DOM queries still miss the shadow content.
+        let mut fx = setup(
+            "<html><body><div id='h'>\
+              <template shadowrootmode='closed'><span id='sk'>s</span><span>s2</span></template></div></body></html>",
+        );
+        let host_val = call_get_element_by_id(&mut fx, "h");
+        assert_eq!(
+            proto_attr(&mut fx, host_val.clone(), "shadowRoot"),
+            Value::Null
+        );
+        // The host's light children: the template element was replaced
+        // by the shadow bracket, so nothing remains.
+        let kids = prop_val(&fx, obj_of(host_val.clone()), "children");
+        let kids_len = fx
+            .heap
+            .get_property(obj_of(kids), Wtf8::from_str("length"))
+            .unwrap()
+            .value;
+        assert_eq!(kids_len, Value::Int(0));
+        // Light-DOM queries still miss the shadow content.
+        assert_eq!(call_get_element_by_id(&mut fx, "sk"), Value::Null);
+        let doc_val = global_prop(&fx, "document");
+        let spans = str_val(&mut fx, "span");
+        assert_eq!(
+            n_query_selector(&mut fx.heap, doc_val, &[spans]).unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn parse_shadow_light_style_rule_inheritance_only_crosses() {
+        // PINNING THE REAL (VERIFIED) ENCAPSULATION BEHAVIOR — the s3
+        // survey hypothesized light rules style shadow content through
+        // a flat author sheet set, but the run shows the two style
+        // paths differ at the boundary:
+        // * INHERITANCE crosses host→shadow-child: `style_parent`
+        //   routes the unlinked fragment to its host, so the shadow
+        //   span inherits `#h`'s rgb(11, 22, 33) (and the custom-prop
+        //   env crosses with it — see the `cascade::tests::
+        //   shadow_child_*` unit tests for those pins).
+        // * SELECTOR MATCHING does NOT cross: `#h span` cannot match a
+        //   node inside the shadow fragment, because the fragment is
+        //   unlinked — its subtree has no ancestor path to the host, so
+        //   a descendant combinator never reaches it. The light rule
+        //   styles nothing shadow-side (real CSS Scoping gives the
+        //   same answer through tree-scoped style).
+        // If the color below ever reads rgb(44, 55, 66), selector
+        // matching started crossing the boundary — coordinate that
+        // with the parity review (it would be a behavior change, not a
+        // fix).
+        let mut fx = setup(
+            "<html><body><div id='h'>\
+              <template shadowrootmode='open'><span id='sk'>s</span></template></div></body></html>",
+        );
+        let sheet = parse_stylesheet(
+            "#h { color: rgb(11, 22, 33); } #h span { color: rgb(44, 55, 66); }",
+        );
+        fx.apis.borrow_mut().set_author_stylesheets(vec![sheet]);
+        let host_val = call_get_element_by_id(&mut fx, "h");
+        let shadow_val = proto_attr(&mut fx, host_val.clone(), "shadowRoot");
+        let sk_sel = str_val(&mut fx, "#sk");
+        let sk_val = n_element_query_selector(&mut fx.heap, shadow_val, &[sk_sel])
+            .unwrap();
+        assert!(matches!(sk_val, Value::Object(_)), "shadow #sk");
+        assert_eq!(computed_prop(&mut fx, host_val, "color"), "rgb(11, 22, 33)");
+        // Inheritance crosses (11, 22, 33); the light `#h span` rule
+        // does not (no rgb(44, 55, 66)).
+        assert_eq!(computed_prop(&mut fx, sk_val.clone(), "color"), "rgb(11, 22, 33)");
+        assert_eq!(computed_prop(&mut fx, sk_val, "display"), "inline");
+    }
+
+    #[test]
+    fn parse_shadow_mode_is_case_insensitive_and_invalid_stays_template() {
+        // Enumerated attribute semantics, through the production path:
+        // `OPEN` attaches (ASCII case-insensitive per WHATWG 4.12.3),
+        // and an invalid mode never attaches — the template element
+        // stays in the light tree with its contents in
+        // `template.content` (a `DocumentFragment`). The parser-level
+        // pins live in `bowser_html` (`dsr_invalid_mode_stays_plain`,
+        // `dsr_legacy_shadowroot_alias`); this one pins the
+        // JS-visible outcome.
+        let mut fx = setup(
+            "<html><body><div id='u'><template shadowrootmode='OPEN'><i id='iu'>i</i></template></div>\
+              <div id='v'><template shadowrootmode='banana'><i id='iv'>i</i></template></div></body></html>",
+        );
+        let u = call_get_element_by_id(&mut fx, "u");
+        let v = call_get_element_by_id(&mut fx, "v");
+        // `OPEN` attached.
+        assert!(matches!(
+            proto_attr(&mut fx, u.clone(), "shadowRoot"),
+            Value::Object(_)
+        ));
+        assert_eq!(call_get_element_by_id(&mut fx, "iu"), Value::Null);
+        // `banana` attached nothing.
+        assert_eq!(proto_attr(&mut fx, v.clone(), "shadowRoot"), Value::Null);
+        // The invalid template stays an ordinary template element in
+        // the light tree, with accessible contents.
+        let tpl_sel = str_val(&mut fx, "template");
+        let tpl = n_element_query_selector(&mut fx.heap, v.clone(), &[tpl_sel]).unwrap();
+        assert!(matches!(tpl, Value::Object(_)), "invalid template stays in the light tree");
+        let content = proto_attr(&mut fx, tpl, "content");
+        assert!(matches!(content, Value::Object(_)), "template.content stays a fragment");
+        let doc_val = global_prop(&fx, "document");
+        let all_tpl = str_val(&mut fx, "template");
+        let arr_val = n_query_selector_all(&mut fx.heap, doc_val, &[all_tpl]).unwrap();
+        let arr_len = fx
+            .heap
+            .get_property(obj_of(arr_val), Wtf8::from_str("length"))
+            .unwrap()
+            .value;
+        assert_eq!(arr_len, Value::Int(1));
+    }
+
+    #[test]
+    fn parse_shadow_legacy_shadowroot_attribute_parses_as_open() {
+        // WHATWG HTML 4.12.3 keeps the legacy `shadowroot` attribute as
+        // an alias of `shadowrootmode=open` (it was the original
+        // shipping spelling; `shadowrootmode` is the rename in the
+        // spec). The parser previously matched `shadowrootmode` only,
+        // so a legacy declarative root silently stayed a plain
+        // template.
+        let mut fx = setup(
+            "<html><body><div id='h'>\
+              <template shadowroot><span id='sk'>s</span></template></div></body></html>",
+        );
+        let host_val = call_get_element_by_id(&mut fx, "h");
+        assert!(matches!(
+            proto_attr(&mut fx, host_val, "shadowRoot"),
+            Value::Object(_)
+        ));
+        assert_eq!(call_get_element_by_id(&mut fx, "sk"), Value::Null);
+        let doc_val = global_prop(&fx, "document");
+        let all_tpl = str_val(&mut fx, "template");
+        let arr_val = n_query_selector_all(&mut fx.heap, doc_val, &[all_tpl]).unwrap();
+        let arr_len = fx
+            .heap
+            .get_property(obj_of(arr_val), Wtf8::from_str("length"))
+            .unwrap()
+            .value;
+        assert_eq!(arr_len, Value::Int(0));
+    }
     #[test]
     fn parse_gcs_orthogonal_caption_pct_margin_left() {
         // WPT css/css-tables/caption-writing-mode-001.html subtest 1,

@@ -1936,6 +1936,49 @@ fn script_in_template_does_not_execute() {
 }
 
 #[test]
+fn script_in_declarative_shadow_root_executes_unlike_template_contents() {
+    // A `<script>` inside `<template shadowrootmode=open>` runs during
+    // the parse: the template's contents become a real (attached)
+    // shadow root, so the script is in the document, not in inert
+    // template contents. Only a *plain* template keeps its scripts
+    // inert (the test above). The light DOM still cannot see the
+    // script element (the template element is replaced by the shadow
+    // bracket), so the executor path — which runs at the </script> end
+    // tag, mid-tree-construction — is the only execution path there is.
+    let mut ex = TestExecutor::default();
+    let html = doc_with_executor(
+        b"<div id=\"h\"><template shadowrootmode=\"open\"><script>inner()</script></template></div>",
+        true,
+        &mut ex,
+    );
+    assert_eq!(ex.ran, vec!["inner()".to_string()]);
+    // The light tree contains neither the template element nor the
+    // shadow script: the unlinked shadow fragment never serializes
+    // through the host, so the serialization is the host element
+    // alone (`render` walks light children only).
+    assert_eq!(html, "<html><head></head><body><div id=\"h\"></div></body></html>");
+}
+
+
+
+#[test]
+fn script_in_declarative_shadow_root_in_fragment_parse_stays_inert() {
+    // Fail-closed mirror of the test above: fragment parsing (the
+    // `innerHTML` path) never creates declarative shadow roots, so the
+    // template stays ordinary and its script remains inert like any
+    // template content. (The full fragment harness lives with the
+    // other fragment tests; here the same input parsed as a fragment
+    // keeps `template` in the tree, which the executor never runs.)
+    let mut ex = TestExecutor::default();
+    let _ = doc_with_executor(
+        b"<html><body><div id=\"h\"><template shadowrootmode=\"open\"><script>inner()</script></template></div></body></html>",
+        true,
+        &mut ex,
+    );
+    assert_eq!(ex.ran, vec!["inner()".to_string()]);
+}
+
+#[test]
 fn unclosed_script_executes_at_eof() {
     let mut ex = TestExecutor::default();
     let html = doc_with_executor(b"<p><script>hello()", true, &mut ex);

@@ -3486,6 +3486,11 @@ struct DsrParams {
 /// missing or invalid value means a plain template (WHATWG HTML 4.12.3,
 /// "the template element"). `shadowrootdelegatesfocus` and
 /// `shadowrootclonable` are boolean attributes (presence = true).
+///
+/// The legacy `shadowroot` attribute is an alias of `shadowrootmode`:
+/// WHATWG HTML 4.12.3 parses a `<template shadowroot>` (no value) as
+/// `open` — the attribute shipped before the rename, and the spec keeps
+/// it working. `shadowrootmode` wins when both are present.
 fn declarative_shadow_root(attrs: &[(AttrName, String)]) -> Option<DsrParams> {
     let mode = attrs
         .iter()
@@ -3498,6 +3503,14 @@ fn declarative_shadow_root(attrs: &[(AttrName, String)]) -> Option<DsrParams> {
             } else {
                 None
             }
+        })
+        // Legacy `shadowroot`: presence alone means `open` (the original
+        // shipping spelling had no enumerated value).
+        .or_else(|| {
+            attrs
+                .iter()
+                .find(|(k, _)| k == "shadowroot")
+                .map(|_| ShadowRootMode::Open)
         })?;
     Some(DsrParams {
         mode,
@@ -7169,9 +7182,19 @@ impl<'a, 'x> TreeBuilder<'a, 'x> {
         // script lives in template contents, which never execute.
         // (`mode_in_template` routes template `<script>` start tags
         // through "in head", so they reach "text" mode like any script.)
+        // A `<template shadowrootmode>` ancestor is different: its
+        // contents parse into a real (attached) shadow root, and a
+        // parser-inserted classic script there executes exactly like
+        // any other in-document script (real browsers run it; only plain
+        // template contents are inert). `dsr` is set on the arena node
+        // only when the declarative attach succeeded, so a template that
+        // stayed ordinary (fragment parse, invalid host, second root)
+        // keeps its contents inert.
         let in_template = self.stack.iter().any(|&open| {
             let n = &self.arena[open];
-            n.ns == Namespace::Html && n.tag.atom() == NameAtom::TEMPLATE
+            n.ns == Namespace::Html
+                && n.tag.atom() == NameAtom::TEMPLATE
+                && n.dsr.is_none()
         });
         if in_template {
             return false;

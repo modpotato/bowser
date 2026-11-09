@@ -5,14 +5,22 @@ api_key_env = "LOGFARE_API_KEY"
 reasoning_effort = "high"
 stream = true
 timeout_seconds = 600
-max_retries = 3
+max_retries = 5
+
+[provider.model_aliases]
+# Exact validated Logflare economy route: zero rate limits, unlimited tokens
+eco = "economy/deepseek-v4.1-flash"
+economy = "economy/deepseek-v4.1-flash"
+subagent = "economy/deepseek-v4.1-flash"
+deepseek = "deepseek-v4.1-flash-1017"
+fast = "glm-5.3-flash"
+main = "glm-5.3"
 
 [agent]
 auto_commit = true
-# 0 = uncapped steps so iterations never abort on max_steps
-max_steps = 0
+max_steps = 1000
 max_task_depth = 0
-task_max_steps = 64
+task_max_steps = 256
 
 [permissions]
 approval = "full-auto"

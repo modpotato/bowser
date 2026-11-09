@@ -921,6 +921,64 @@ fn default_intrinsic_for_tag(tag: &str) -> Option<IntrinsicDims> {
     }
 }
 
+/// Intrinsic dimensions a `<canvas>` brings to layout: the HTML
+/// `width`/`height` content attributes when they parse as nonnegative
+/// integers (HTML §4.8.11: the attributes set the bitmap dimensions,
+/// and a canvas with both missing defaults to 300x150), else the CSS
+/// 2.1 §10.3.2 replaced-element default.
+///
+/// This mirrors what the intrinsics map does for decoded images —
+/// the caller-supplied entry wins, the tag default fills the gap —
+/// except the values come from the element's own attributes, which no
+/// resource-loading step provides for canvas (there is nothing to
+/// fetch). Invalid values (`"abc"`, negative, non-integer) are ignored
+/// per HTML's "rules for parsing non-negative integers": a canvas
+/// with `width="abc"` keeps the 300 default, not a zero.
+fn canvas_intrinsic(doc: &Document, node: NodeId) -> IntrinsicDims {
+    let dims = |name: &str| -> Option<f32> {
+        doc.get_attribute(node, name)
+            .and_then(|v| parse_non_negative_int(v.trim()))
+            .map(|n| n as f32)
+    };
+    let (w, h) = (dims("width"), dims("height"));
+    if w.is_none() && h.is_none() {
+        // Both absent: the HTML 300x150 default, exactly like
+        // `<iframe>` (unknown dimensions, no ratio, CSS `auto` sizes
+        // to the spec's replaced-element fallback).
+        return IntrinsicDims::unknown();
+    }
+    IntrinsicDims {
+        // One axis absent falls back to CSS `auto` handling for that
+        // axis (the width-or-300 default in `IntrinsicDims`), so a
+        // canvas with only `width="500"` is 500 wide and CSS-auto
+        // tall.
+        w,
+        h,
+        ratio: None,
+    }
+}
+
+/// Attribute value an HTML "non-negative integer" parse accepts: ASCII
+/// digits only, empty fails. Returns `None` for anything else (the
+/// caller then ignores the attribute, per HTML).
+fn parse_non_negative_int(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// The intrinsics a replaced element contributes when the decoded-
+/// resource map has no entry for it: the tag default (see
+/// [`default_intrinsic_for_tag`], plus `<canvas>`'s attribute-derived
+/// size), or `None` for tags with no default.
+fn default_intrinsic(doc: &Document, node: NodeId, tag: &str) -> Option<IntrinsicDims> {
+    if tag == "canvas" {
+        return Some(canvas_intrinsic(doc, node));
+    }
+    default_intrinsic_for_tag(tag)
+}
+
 /// The intrinsic content height for an `<input>` with no map entry,
 /// or `None` when the input type renders a non-text control and keeps
 /// the v1 0x0 default. An `<input>` is not a missing image: a text,
@@ -994,6 +1052,26 @@ fn sanitize_intrinsic(
             default_intrinsic_for_tag(tag).unwrap_or(IntrinsicDims::from_size(0.0, 0.0))
         }
     }
+}
+
+/// [`sanitize_intrinsic`] without a map entry, plus the tag defaults
+/// that need the document: `<canvas>` reads its `width`/`height`
+/// attributes (see [`canvas_intrinsic`]); every other tag falls back
+/// to [`default_intrinsic_for_tag`], which needs no DOM access.
+fn sanitize_intrinsic_for(
+    entry: Option<IntrinsicDims>,
+    doc: &Document,
+    node: NodeId,
+    tag: &str,
+    input_line_height: Option<f32>,
+) -> IntrinsicDims {
+    if entry.is_none()
+        && tag == "canvas"
+        && let Some(dims) = default_intrinsic(doc, node, tag)
+    {
+        return sanitize_intrinsic(Some(dims), tag, input_line_height);
+    }
+    sanitize_intrinsic(entry, tag, input_line_height)
 }
 
 /// CSS Tables 3 table-structure fixup for replaced elements (see
@@ -1951,8 +2029,10 @@ fn build_box_tree_rooted(
         // same treatment (sanitized like pass 1) or it would size 0x0.
         let tag = tag_name(doc, root_el);
         let root_line_height = forest.nodes[root_idx].data.line_height;
-        forest.nodes[root_idx].intrinsic = Some(sanitize_intrinsic(
+        forest.nodes[root_idx].intrinsic = Some(sanitize_intrinsic_for(
             intrinsics.get(&root_el).copied(),
+            doc,
+            root_el,
             tag,
             input_default_line_height(tag, doc.get_attribute(root_el, "type"), root_line_height),
         ));
@@ -2324,8 +2404,10 @@ fn build_box_tree_rooted(
                     // intrinsic content height (see
                     // [`input_default_line_height`]).
                     let line_height = forest.nodes[idx].data.line_height;
-                    forest.nodes[idx].intrinsic = Some(sanitize_intrinsic(
+                    forest.nodes[idx].intrinsic = Some(sanitize_intrinsic_for(
                         intrinsics.get(&item.dom).copied(),
+                        doc,
+                        item.dom,
                         tag,
                         input_default_line_height(
                             tag,
@@ -3568,6 +3650,130 @@ mod tests {
             Some("2. ")
         );
     }
+
+    #[test]
+    fn intrinsic_defaults_by_tag_includes_canvas() {
+        // `<canvas>` with no attributes: the HTML 300x150 default via
+        // unknown dimensions (CSS `auto` falls back to the spec's
+        // replaced-element sizes), like `<iframe>`.
+        assert_eq!(default_intrinsic_for_tag("canvas"), None);
+    }
+
+    #[test]
+    fn canvas_intrinsic_reads_attributes() {
+        use bowser_dom::Document;
+        let html = concat!(
+            "<html><body>",
+            "<canvas id=a></canvas>",
+            "<canvas id=b width=\"500\"></canvas>",
+            "<canvas id=c width=\"800\" height=\"200\"></canvas>",
+            "<canvas id=d width=\"abc\" height=\"-5\"></canvas>",
+            "<canvas id=e height=\"77\"></canvas>",
+            "</body></html>"
+        );
+        let (doc, _) = Document::parse_html(html.as_bytes());
+        let by_id = |name: &str| {
+            let id = doc
+                .get_elements_by_tag_name("canvas")
+                .iter()
+                .find(|n| {
+                    doc.get_attribute(*n, "id").is_some_and(|v| v == name)
+                })
+                .expect("canvas element");
+            id
+        };
+        // Both attributes absent: unknown (300x150 CSS default).
+        let a = canvas_intrinsic(&doc, by_id("a"));
+        assert_eq!(a, IntrinsicDims::unknown());
+        assert_eq!(a.width_or_default(), 300.0);
+        assert_eq!(a.height_or_default(), 150.0);
+        // `width` only: the width is honored, the height stays
+        // unknown (CSS `auto` height -> 150 through the default).
+        let b = canvas_intrinsic(&doc, by_id("b"));
+        assert_eq!(b.w, Some(500.0));
+        assert_eq!(b.h, None);
+        assert_eq!(b.height_or_default(), 150.0);
+        // Both: honored exactly.
+        let c = canvas_intrinsic(&doc, by_id("c"));
+        assert_eq!(c, IntrinsicDims::from_size(800.0, 200.0));
+        // Invalid values are ignored per HTML (the "-5" is not a
+        // non-negative integer), so this canvas keeps the spec default.
+        let d = canvas_intrinsic(&doc, by_id("d"));
+        assert_eq!(d, IntrinsicDims::unknown());
+        // `height` only mirrors `width` only.
+        let e = canvas_intrinsic(&doc, by_id("e"));
+        assert_eq!(e.w, None);
+        assert_eq!(e.h, Some(77.0));
+    }
+
+    #[test]
+    fn canvas_lays_out_at_intrinsic_size() {
+        use bowser_dom::Document;
+        let (doc, _) = Document::parse_html(
+            b"<html><body><canvas width=\"800\" height=\"200\"></canvas></body></html>",
+        );
+        let root = crate::layout(
+            &doc,
+            &[&bowser_css::parse_stylesheet("")],
+            crate::Size { w: 1000.0, h: 800.0 },
+            &crate::FixedFontMetrics,
+        );
+        let canvas = find_canvas_box(&root, &doc).expect("canvas box exists");
+        assert!(
+            (canvas.rect.w - 800.0).abs() < 0.5,
+            "canvas width {} != 800",
+            canvas.rect.w
+        );
+        assert!(
+            (canvas.rect.h - 200.0).abs() < 0.5,
+            "canvas height {} != 200",
+            canvas.rect.h
+        );
+    }
+
+    #[test]
+    fn canvas_defaults_to_300x150_when_css_auto() {
+        use bowser_dom::Document;
+        let (doc, _) = Document::parse_html(b"<html><body><canvas></canvas></body></html>");
+        let root = crate::layout(
+            &doc,
+            &[&bowser_css::parse_stylesheet("")],
+            crate::Size { w: 1000.0, h: 800.0 },
+            &crate::FixedFontMetrics,
+        );
+        let canvas = find_canvas_box(&root, &doc).expect("canvas box exists");
+        assert!(
+            (canvas.rect.w - 300.0).abs() < 0.5,
+            "default canvas width {} != 300",
+            canvas.rect.w
+        );
+        assert!(
+            (canvas.rect.h - 150.0).abs() < 0.5,
+            "default canvas height {} != 150",
+            canvas.rect.h
+        );
+    }
+
+    /// Depth-first search for the box whose DOM node is the `<canvas>`
+    /// element: the tests read `rect` (the placed border box), so a
+    /// borrow is enough. Stacked iterative, not recursive (the box tree
+    /// is adversarially deep in other tests, and this helper serves as
+    /// the pattern for any future tag-specific box lookup).
+    fn find_canvas_box<'a>(
+        root: &'a crate::LayoutBox,
+        doc: &bowser_dom::Document,
+    ) -> Option<&'a crate::LayoutBox> {
+        let mut stack: Vec<&crate::LayoutBox> = vec![root];
+        while let Some(b) = stack.pop() {
+            if let Some(n) = b.node
+                && matches!(doc.kind(n), bowser_dom::NodeKind::Element(e) if e.tag_name == "canvas")
+            {
+                return Some(b);
+            }
+            stack.extend(b.children.iter());
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -3822,4 +4028,5 @@ mod w65_p_layout_tests {
         let m = super::count_dom_nodes(&doc, p);
         assert!(m >= 5 && m < n, "subtree count {m} out of range");
     }
+
 }
