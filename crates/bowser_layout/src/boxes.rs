@@ -3676,9 +3676,7 @@ mod tests {
             let id = doc
                 .get_elements_by_tag_name("canvas")
                 .iter()
-                .find(|n| {
-                    doc.get_attribute(*n, "id").is_some_and(|v| v == name)
-                })
+                .find(|n| doc.get_attribute(*n, "id").is_some_and(|v| v == name))
                 .expect("canvas element");
             id
         };
@@ -3715,7 +3713,10 @@ mod tests {
         let root = crate::layout(
             &doc,
             &[&bowser_css::parse_stylesheet("")],
-            crate::Size { w: 1000.0, h: 800.0 },
+            crate::Size {
+                w: 1000.0,
+                h: 800.0,
+            },
             &crate::FixedFontMetrics,
         );
         let canvas = find_canvas_box(&root, &doc).expect("canvas box exists");
@@ -3738,7 +3739,10 @@ mod tests {
         let root = crate::layout(
             &doc,
             &[&bowser_css::parse_stylesheet("")],
-            crate::Size { w: 1000.0, h: 800.0 },
+            crate::Size {
+                w: 1000.0,
+                h: 800.0,
+            },
             &crate::FixedFontMetrics,
         );
         let canvas = find_canvas_box(&root, &doc).expect("canvas box exists");
@@ -4028,5 +4032,4 @@ mod w65_p_layout_tests {
         let m = super::count_dom_nodes(&doc, p);
         assert!(m >= 5 && m < n, "subtree count {m} out of range");
     }
-
 }
