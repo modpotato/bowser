@@ -1956,10 +1956,11 @@ fn script_in_declarative_shadow_root_executes_unlike_template_contents() {
     // shadow script: the unlinked shadow fragment never serializes
     // through the host, so the serialization is the host element
     // alone (`render` walks light children only).
-    assert_eq!(html, "<html><head></head><body><div id=\"h\"></div></body></html>");
+    assert_eq!(
+        html,
+        "<html><head></head><body><div id=\"h\"></div></body></html>"
+    );
 }
-
-
 
 #[test]
 fn script_in_declarative_shadow_root_in_fragment_parse_stays_inert() {

@@ -7192,9 +7192,7 @@ impl<'a, 'x> TreeBuilder<'a, 'x> {
         // keeps its contents inert.
         let in_template = self.stack.iter().any(|&open| {
             let n = &self.arena[open];
-            n.ns == Namespace::Html
-                && n.tag.atom() == NameAtom::TEMPLATE
-                && n.dsr.is_none()
+            n.ns == Namespace::Html && n.tag.atom() == NameAtom::TEMPLATE && n.dsr.is_none()
         });
         if in_template {
             return false;
