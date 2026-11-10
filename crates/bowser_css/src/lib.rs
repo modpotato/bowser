@@ -38,7 +38,10 @@ pub use matching::{
     ElementState, MatchScratch, matches, matches_with_scratch, matches_with_state,
     matches_with_state_and_scratch,
 };
-pub use parse::{Declaration, MediaQuery, Rule, Stylesheet, parse_declarations, parse_stylesheet};
+pub use parse::{
+    Declaration, MediaQuery, Rule, Stylesheet, parse_declarations, parse_media_query_string,
+    parse_stylesheet,
+};
 pub use propatom::{PropertyAtom, PropertyName};
 pub use selector::{
     Selector, SelectorParseError, has_combinator, parse_selector_list, specificity,

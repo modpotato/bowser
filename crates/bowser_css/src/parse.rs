@@ -251,6 +251,16 @@ impl MediaPart {
     }
 }
 
+/// Parse one standalone media-query string, as `window.matchMedia(q)`
+/// and `MediaQueryList.media` need: comma-separated parts, identical
+/// grammar to an `@media` prelude (they share [`parse_media_query`]).
+/// Never fails — an unparseable query yields an `unsupported` query that
+/// never matches, the same posture as [`parse_stylesheet`].
+pub fn parse_media_query_string(input: &str) -> MediaQuery {
+    let tokens = tokenize(input);
+    parse_media_query(&tokens)
+}
+
 /// Parse a whole stylesheet. Never fails; broken rules/declarations are dropped.
 pub fn parse_stylesheet(input: &str) -> Stylesheet {
     let tokens = tokenize(input);
