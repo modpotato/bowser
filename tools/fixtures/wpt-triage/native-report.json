@@ -1,0 +1,9 @@
+{
+  "test": "/dom/nodes/subtest-failure.html",
+  "harness_status": "OK",
+  "duration_ms": 9,
+  "tests": [
+    {"name": "passes", "status": "PASS", "message": null},
+    {"name": "fails", "status": "FAIL", "message": "assert_equals: expected 2 but got 3"}
+  ]
+}

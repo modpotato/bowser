@@ -1,0 +1,135 @@
+{
+  "run_info": {
+    "product": "bowser",
+    "os": "linux",
+    "arch": "x86_64",
+    "driver": "bowser",
+    "time_start": 1700000000000,
+    "time_end": 1700000060000
+  },
+  "results": [
+    {
+      "test": "/dom/nodes/createElement.html",
+      "subsuite": "",
+      "status": "OK",
+      "message": null,
+      "duration": 12,
+      "subtests": [
+        {"name": "createElement returns an Element", "status": "PASS", "message": null},
+        {"name": "createElement is case insensitive", "status": "PASS", "message": null}
+      ],
+      "known_intermittent": []
+    },
+    {
+      "test": "/dom/nodes/subtest-failure.html",
+      "subsuite": "",
+      "status": "OK",
+      "message": null,
+      "duration": 9,
+      "subtests": [
+        {"name": "passes", "status": "PASS", "message": null},
+        {"name": "fails", "status": "FAIL", "message": "assert_equals: expected 2 but got 3"}
+      ],
+      "known_intermittent": []
+    },
+    {
+      "test": "/dom/nodes/unknown-subtest-status.html",
+      "subsuite": "",
+      "status": "OK",
+      "message": null,
+      "subtests": [
+        {"name": "passes", "status": "PASS", "message": null},
+        {"name": "never reported", "status": "NOTRUN", "message": null},
+        {"name": "future status", "status": "WEIRD", "message": null},
+        {"name": "status field dropped", "message": null}
+      ],
+      "known_intermittent": []
+    },
+    {
+      "test": "/dom/nodes/watchdog.html",
+      "subsuite": "",
+      "status": "TIMEOUT",
+      "message": "runner watchdog expired after 30s: driver produced no harness report",
+      "subtests": [],
+      "known_intermittent": []
+    },
+    {
+      "test": "/css/css-transforms/2d-rotate-002.html",
+      "subsuite": "",
+      "status": "FAIL",
+      "message": "match /css/css-transforms/2d-rotate-002-ref.html: diff=42 pixels (0.000700 fraction) FAIL",
+      "subtests": [],
+      "known_intermittent": []
+    },
+    {
+      "test": "/dom/nodes/catalogued.html",
+      "subsuite": "",
+      "status": "OK",
+      "message": null,
+      "expected": "FAIL",
+      "subtests": [
+        {"name": "passes", "status": "PASS", "message": null},
+        {"name": "still broken", "status": "FAIL", "message": "assert_true: nope"}
+      ],
+      "known_intermittent": []
+    },
+    {
+      "test": "/dom/nodes/catalogued-timeout.html",
+      "subsuite": "",
+      "status": "TIMEOUT",
+      "message": "test timed out",
+      "expected": "TIMEOUT",
+      "subtests": [],
+      "known_intermittent": []
+    },
+    {
+      "test": "/dom/nodes/fixed.html",
+      "subsuite": "",
+      "status": "OK",
+      "message": null,
+      "expected": "FAIL",
+      "subtests": [
+        {"name": "now passes", "status": "PASS", "message": null}
+      ],
+      "known_intermittent": []
+    },
+    {
+      "test": "/dom/nodes/changed.html",
+      "subsuite": "",
+      "status": "ERROR",
+      "message": "uncaught exception: TypeError: undefined is not a function",
+      "expected": "FAIL",
+      "subtests": [],
+      "known_intermittent": []
+    },
+    {
+      "test": "/dom/nodes/manual.html",
+      "subsuite": "",
+      "status": "SKIP",
+      "message": "precondition failed for /dom/nodes/manual.html",
+      "subtests": [],
+      "known_intermittent": []
+    },
+    {
+      "test": "/dom/nodes/meta-only.html",
+      "subsuite": "",
+      "status": "OK",
+      "message": null,
+      "subtests": [
+        {"name": "passes", "status": "PASS", "message": null},
+        {"name": "still broken", "status": "FAIL", "message": "assert_true: nope"}
+      ],
+      "known_intermittent": []
+    },
+    {
+      "test": "/dom/nodes/meta-changed.html",
+      "subsuite": "",
+      "status": "OK",
+      "message": null,
+      "subtests": [
+        {"name": "now passes", "status": "PASS", "message": null}
+      ],
+      "known_intermittent": []
+    }
+  ]
+}
