@@ -2,6 +2,7 @@
 //!
 //! Standard-library Rust only. See /AGENTS.md.
 
+pub mod chunked;
 pub mod cookies;
 pub mod crypto;
 pub mod decode;
