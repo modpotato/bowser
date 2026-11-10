@@ -27,3 +27,7 @@ pub mod gradient;
 /// HTML5 `<canvas>` 2D shared state: the command list registry JS
 /// records into and paint rasterizes from.
 pub mod canvas;
+/// `CanvasGradient` object representation shared between the JS
+/// binding (a page holds the gradient object alive) and recording of
+/// fills/strokes that sample it pixel by pixel at record time.
+pub mod canvas_gradient;
