@@ -36,7 +36,7 @@
 //! scratch.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bowser_dom::NodeId;
 
@@ -99,7 +99,7 @@ pub enum CanvasCommand {
 
 /// One canvas's recorded commands plus the bitmap size they were
 /// recorded against.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CanvasCommandList {
     /// Commands in record order.
     pub commands: Vec<CanvasCommand>,
@@ -254,11 +254,41 @@ pub fn registry_store(id: CanvasId, list: CanvasSnapshot) {
     reg.insert(id, list);
 }
 
+/// Append one command to the snapshot stored under `id`, in place
+/// when possible: the drawing side's hot path (every
+/// `fillRect`/`fill`/... call from `bowser_js` funnels through here).
+/// O(1) amortized — `Arc::make_mut` appends into the stored list
+/// directly when no display list (or bake) holds a clone of the
+/// snapshot, and clones the list exactly once when one does (then
+/// keeps the unique copy for the rest of that drawing sequence). A
+/// no-op for an unknown id (same posture as [`registry_store`]).
+///
+/// Why not `get`-clone-`store`: that is O(commands) per draw call,
+/// O(commands²) for a script that animates a busy canvas — the shape
+/// this replaces. The lock discipline is unchanged (one map
+/// operation, never held across a JS call or a raster).
+pub fn registry_push(id: CanvasId, cmd: CanvasCommand) {
+    let mut reg = registry().lock().expect("canvas registry lock poisoned");
+    if let Some(list) = reg.get_mut(&id) {
+        Arc::make_mut(list).push(cmd);
+    }
+}
+
 /// The snapshot stored under `id`, or `None` (the backend paints
 /// nothing for an unknown canvas, same as an unresolvable image).
 pub fn registry_get(id: CanvasId) -> Option<CanvasSnapshot> {
     let reg = registry().lock().expect("canvas registry lock poisoned");
     reg.get(&id).cloned()
+}
+
+/// Drop `id`'s registry entry: the teardown path when a document
+/// dies (the JS side drops its node binding via [`remove_node_canvas`]
+/// first, then the list the binding pointed at, so neither map can
+/// outgrow the live pages). Ids never repeat, so a display-list
+/// reference to a removed id cannot alias new content mid-frame.
+pub fn registry_remove(id: CanvasId) {
+    let mut reg = registry().lock().expect("canvas registry lock poisoned");
+    reg.remove(&id);
 }
 
 /// The DOM node -> canvas identity map: which `<canvas>` element owns
@@ -465,6 +495,7 @@ fn pixel_range(lo: f32, hi: f32, max: usize) -> (usize, usize) {
 
 /// `fillRect`: box-coverage fill. Coverage is the product of the x and
 /// y overlap fractions, so all four edges antialias independently.
+#[allow(clippy::too_many_arguments)]
 fn fill_rect_cmd(
     px: &mut [u8],
     w: usize,
@@ -501,6 +532,7 @@ fn fill_rect_cmd(
 /// inflated by `width / 2` and the same rect deflated by `width / 2`.
 /// A degenerate (negative-extent) inner rect is empty, so a zero-area
 /// rect strokes as a solid line of the full `width`, per spec.
+#[allow(clippy::too_many_arguments)]
 fn stroke_rect_cmd(
     px: &mut [u8],
     w: usize,

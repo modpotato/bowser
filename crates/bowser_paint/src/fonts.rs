@@ -1159,10 +1159,10 @@ impl FontCache {
             {
                 return;
             }
-            if let Some(path) = cache.face_path(index) {
-                if !seen_files.insert(path) {
-                    return;
-                }
+            if let Some(path) = cache.face_path(index)
+                && !seen_files.insert(path)
+            {
+                return;
             }
             candidates.push(index);
         };

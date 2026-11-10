@@ -66,6 +66,9 @@ mod compiler;
 /// for it are wired in `bindings.rs`, after the transition hook.
 mod animation;
 mod bindings;
+/// `<canvas>` 2D context bindings: `getContext("2d")` records
+/// commands into the paint-side registry (see `bowser_paint::canvas`).
+mod bindings_canvas;
 /// `TextEncoder`/`TextDecoder` per the WHATWG Encoding Standard, installed
 /// on the page global next to the URL bindings.
 mod bindings_encoding;

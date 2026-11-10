@@ -538,6 +538,11 @@ pub fn remove_context(id: ContextId) {
     }
     crate::bindings_timers::remove_timers_context(id);
     crate::bindings_storage::remove_storage_context(id);
+    // Canvas 2D contexts the page created: drop the Rust-side state,
+    // the paint-side node bindings, and the registry lists (the
+    // registry is process-global, so without this a closed tab would
+    // pin its drawing forever).
+    crate::bindings_canvas::remove_canvas_context(id);
 }
 
 /// The viewport scroll state shared between the embedder's tab and a
@@ -2383,6 +2388,33 @@ impl WebApis {
     pub(crate) fn response_headers(&self, handle: u32) -> Option<&[(String, String)]> {
         self.responses.get(&handle).map(|r| r.headers.as_slice())
     }
+
+    /// The live document, or a `TypeError` when the context's
+    /// embedder-released tree is gone (the same error every binding
+    /// reports). Pub(crate) for the sibling bindings modules, which
+    /// own natives of their own ([`crate::bindings_canvas`]).
+    pub(crate) fn live_document(&self) -> Result<Rc<RefCell<Document>>, NativeError> {
+        self.document
+            .upgrade()
+            .ok_or_else(|| err_type("document is gone"))
+    }
+
+    /// Mint the next node-handle id and bind it to `node`: the same
+    /// registration the element-wrapper path performs (see
+    /// `create_wrapper`). Pub(crate) for the canvas context object,
+    /// which carries its own node handle (see
+    /// [`crate::bindings_canvas::CTX_NODE_KEY`]).
+    pub(crate) fn register_node_handle(&mut self, node: NodeId) -> u32 {
+        let handle = self.next_handle();
+        self.node_handles.insert(handle, node);
+        handle
+    }
+
+    /// The node bound to `handle` (the wrapper/node resolution the
+    /// bindings share; see `target_node`).
+    pub(crate) fn node_of_handle(&self, handle: u32) -> Option<NodeId> {
+        self.node_handles.get(&handle).copied()
+    }
 }
 
 impl WebApis {
@@ -2457,18 +2489,6 @@ impl WebApis {
             host_event_inline_armed: false,
             host_event_core_armed: false,
         }
-    }
-
-    /// Upgrade the registry's weak document handle to the live tree.
-    ///
-    /// `Err` only when the owning tab tore the document down while the
-    /// realm still lives — a genuine embedder bug, never a normal path
-    /// (tab and realm die together through the atomic `InstalledDocument`
-    /// bundle and `PageVm::Drop`).
-    fn live_document(&self) -> Result<Rc<RefCell<Document>>, NativeError> {
-        self.document
-            .upgrade()
-            .ok_or_else(|| err_type("document is gone"))
     }
 
     /// Replace the author stylesheets used by `getComputedStyle`.
@@ -5120,6 +5140,17 @@ fn install_web_apis_inner(
             def_native(heap, element_proto, "removeChild", n_remove_child)?;
             def_native(heap, element_proto, "matches", n_matches)?;
             def_native(heap, element_proto, "closest", n_closest)?;
+            // HTML canvas: `getContext` on the shared element
+            // prototype (returns `null` on non-canvas elements, see
+            // `bindings_canvas::n_get_context`). Installed here like
+            // `matches`/`closest` — one shared prototype, tag-gated
+            // natives — because there is no per-tag prototype chain.
+            def_native(
+                heap,
+                element_proto,
+                "getContext",
+                crate::bindings_canvas::n_get_context,
+            )?;
             // Popover API (HTML §6.12, w80): `showPopover` /
             // `hidePopover` / `togglePopover` on the shared element
             // prototype, so production wrappers (and upgraded shim
@@ -5919,7 +5950,12 @@ fn native_val(heap: &mut Heap, f: NativeFn) -> Result<Value, AllocError> {
     Ok(Value::Object(heap.alloc_object(obj)?))
 }
 
-fn def_native(heap: &mut Heap, obj: Gc<Object>, name: &str, f: NativeFn) -> Result<(), AllocError> {
+pub(crate) fn def_native(
+    heap: &mut Heap,
+    obj: Gc<Object>,
+    name: &str,
+    f: NativeFn,
+) -> Result<(), AllocError> {
     let v = native_val(heap, f)?;
     def(heap, obj, name, v)
 }
@@ -5986,7 +6022,7 @@ fn def_locked_native(
 
 /// Define a getter/setter pair (e.g. `innerHTML`) as an accessor property
 /// on the shared prototype, so every wrapper sees it through the chain.
-fn def_accessor(
+pub(crate) fn def_accessor(
     heap: &mut Heap,
     obj: Gc<Object>,
     name: &str,
@@ -6658,7 +6694,7 @@ pub fn drain_page_microtasks(vm: &mut Vm, ctx: u32) -> Vec<String> {
 // Native-function plumbing
 // ---------------------------------------------------------------------------
 
-fn err_type(msg: impl Into<String>) -> NativeError {
+pub(crate) fn err_type(msg: impl Into<String>) -> NativeError {
     NativeError::TypeError(msg.into())
 }
 
@@ -6667,7 +6703,7 @@ fn err_syntax(msg: impl Into<String>) -> NativeError {
 }
 
 /// The [`WebApis`] behind the receiver's hidden context id.
-fn apis_rc(heap: &Heap, this: Value) -> Result<Rc<RefCell<WebApis>>, NativeError> {
+pub(crate) fn apis_rc(heap: &Heap, this: Value) -> Result<Rc<RefCell<WebApis>>, NativeError> {
     let Value::Object(obj) = this else {
         return Err(err_type("web api called with invalid receiver"));
     };
@@ -6685,7 +6721,7 @@ fn apis_rc(heap: &Heap, this: Value) -> Result<Rc<RefCell<WebApis>>, NativeError
 
 /// The DOM node a wrapper targets: the wrapped node, or the `Document`
 /// node for the document wrapper (which carries no node handle).
-fn target_node(heap: &Heap, this: Value, apis: &WebApis) -> Result<NodeId, NativeError> {
+pub(crate) fn target_node(heap: &Heap, this: Value, apis: &WebApis) -> Result<NodeId, NativeError> {
     let Value::Object(obj) = this else {
         return Err(err_type("web api called with invalid receiver"));
     };
@@ -6717,7 +6753,7 @@ fn require_callable(v: Value) -> Result<(), NativeError> {
 /// (`@@toPrimitive("string")`, then `toString`/`valueOf`, falling back to
 /// `"[object Object]"`), which may run script — hence `&mut Heap`.
 /// Symbols throw, per WebIDL.
-fn arg_to_string(heap: &mut Heap, v: Value) -> Result<String, NativeError> {
+pub(crate) fn arg_to_string(heap: &mut Heap, v: Value) -> Result<String, NativeError> {
     match v {
         // DOMString boundary: lossy.
         Value::Str(s) => Ok(s.as_wtf8().to_string()),
@@ -12306,7 +12342,11 @@ fn wrap_style(
 // Document natives
 // ---------------------------------------------------------------------------
 
-fn n_get_element_by_id(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+pub(crate) fn n_get_element_by_id(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
     let rc = apis_rc(heap, this)?;
     let id = arg_to_string(
         &mut *heap,
@@ -16284,7 +16324,11 @@ fn n_readonly_set(_heap: &mut Heap, _this: Value, _args: &[Value]) -> Result<Val
 /// parse shim's `n_parse_el_content_get`. Without this the production
 /// surface had no `content` accessor at all — only the parse shim did
 /// — so a post-upgrade `template.content` read `undefined`.
-fn n_template_content_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+fn n_template_content_get(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
     let rc = apis_rc(heap, this)?;
     let node = {
         let g = rc.borrow();
@@ -41346,7 +41390,10 @@ mod tests {
               </body></html>",
         );
         let (nested, sibling) = r.split_once('|').expect("nested|sibling extents");
-        assert_eq!(nested, sibling, "nested must contribute the same extent as the sibling");
+        assert_eq!(
+            nested, sibling,
+            "nested must contribute the same extent as the sibling"
+        );
         let v: f32 = nested.parse().expect("numeric extent");
         assert!(
             (395.0..=415.0).contains(&v),
@@ -41378,31 +41425,31 @@ mod tests {
         let doc_val = global_prop(&fx, "document");
         let skip_light = str_val(&mut fx, "span");
         assert_eq!(
-            n_query_selector(&mut fx.heap, doc_val.clone(), &[skip_light.clone()]).unwrap(),
+            n_query_selector(&mut fx.heap, doc_val, std::slice::from_ref(&skip_light)).unwrap(),
             Value::Null,
             "document.querySelector('span') cannot see shadow content"
         );
         let miss_id = str_val(&mut fx, "#sk");
         assert_eq!(
-            n_query_selector(&mut fx.heap, doc_val.clone(), &[miss_id]).unwrap(),
+            n_query_selector(&mut fx.heap, doc_val, &[miss_id]).unwrap(),
             Value::Null
         );
         // ... and the open root is exposed through the `shadowRoot`
         // accessor (a prototype getter — `prop_val` only reads own data
         // properties).
-        let shadow_val = proto_attr(&mut fx, host_val.clone(), "shadowRoot");
+        let shadow_val = proto_attr(&mut fx, host_val, "shadowRoot");
         assert!(matches!(shadow_val, Value::Object(_)));
         // The shadow root's own `querySelector` starts inside the root
         // and never leaks out to the host's light DOM (CSS Scoping: a
         // shadow tree's boundary blocks both directions).
         let in_shadow = str_val(&mut fx, "span");
         assert!(matches!(
-            n_element_query_selector(&mut fx.heap, shadow_val.clone(), &[in_shadow]).unwrap(),
+            n_element_query_selector(&mut fx.heap, shadow_val, &[in_shadow]).unwrap(),
             Value::Object(_)
         ));
         let leak = str_val(&mut fx, "#light");
         assert_eq!(
-            n_element_query_selector(&mut fx.heap, shadow_val.clone(), &[leak]).unwrap(),
+            n_element_query_selector(&mut fx.heap, shadow_val, &[leak]).unwrap(),
             Value::Null,
             "shadow queries must not leak into the light DOM"
         );
@@ -41425,12 +41472,12 @@ mod tests {
         );
         let host_val = call_get_element_by_id(&mut fx, "h");
         assert_eq!(
-            proto_attr(&mut fx, host_val.clone(), "shadowRoot"),
+            proto_attr(&mut fx, host_val, "shadowRoot"),
             Value::Null
         );
         // The host's light children: the template element was replaced
         // by the shadow bracket, so nothing remains.
-        let kids = prop_val(&fx, obj_of(host_val.clone()), "children");
+        let kids = prop_val(&fx, obj_of(host_val), "children");
         let kids_len = fx
             .heap
             .get_property(obj_of(kids), Wtf8::from_str("length"))
@@ -41472,20 +41519,21 @@ mod tests {
             "<html><body><div id='h'>\
               <template shadowrootmode='open'><span id='sk'>s</span></template></div></body></html>",
         );
-        let sheet = parse_stylesheet(
-            "#h { color: rgb(11, 22, 33); } #h span { color: rgb(44, 55, 66); }",
-        );
+        let sheet =
+            parse_stylesheet("#h { color: rgb(11, 22, 33); } #h span { color: rgb(44, 55, 66); }");
         fx.apis.borrow_mut().set_author_stylesheets(vec![sheet]);
         let host_val = call_get_element_by_id(&mut fx, "h");
-        let shadow_val = proto_attr(&mut fx, host_val.clone(), "shadowRoot");
+        let shadow_val = proto_attr(&mut fx, host_val, "shadowRoot");
         let sk_sel = str_val(&mut fx, "#sk");
-        let sk_val = n_element_query_selector(&mut fx.heap, shadow_val, &[sk_sel])
-            .unwrap();
+        let sk_val = n_element_query_selector(&mut fx.heap, shadow_val, &[sk_sel]).unwrap();
         assert!(matches!(sk_val, Value::Object(_)), "shadow #sk");
         assert_eq!(computed_prop(&mut fx, host_val, "color"), "rgb(11, 22, 33)");
         // Inheritance crosses (11, 22, 33); the light `#h span` rule
         // does not (no rgb(44, 55, 66)).
-        assert_eq!(computed_prop(&mut fx, sk_val.clone(), "color"), "rgb(11, 22, 33)");
+        assert_eq!(
+            computed_prop(&mut fx, sk_val, "color"),
+            "rgb(11, 22, 33)"
+        );
         assert_eq!(computed_prop(&mut fx, sk_val, "display"), "inline");
     }
 
@@ -41507,19 +41555,25 @@ mod tests {
         let v = call_get_element_by_id(&mut fx, "v");
         // `OPEN` attached.
         assert!(matches!(
-            proto_attr(&mut fx, u.clone(), "shadowRoot"),
+            proto_attr(&mut fx, u, "shadowRoot"),
             Value::Object(_)
         ));
         assert_eq!(call_get_element_by_id(&mut fx, "iu"), Value::Null);
         // `banana` attached nothing.
-        assert_eq!(proto_attr(&mut fx, v.clone(), "shadowRoot"), Value::Null);
+        assert_eq!(proto_attr(&mut fx, v, "shadowRoot"), Value::Null);
         // The invalid template stays an ordinary template element in
         // the light tree, with accessible contents.
         let tpl_sel = str_val(&mut fx, "template");
-        let tpl = n_element_query_selector(&mut fx.heap, v.clone(), &[tpl_sel]).unwrap();
-        assert!(matches!(tpl, Value::Object(_)), "invalid template stays in the light tree");
+        let tpl = n_element_query_selector(&mut fx.heap, v, &[tpl_sel]).unwrap();
+        assert!(
+            matches!(tpl, Value::Object(_)),
+            "invalid template stays in the light tree"
+        );
         let content = proto_attr(&mut fx, tpl, "content");
-        assert!(matches!(content, Value::Object(_)), "template.content stays a fragment");
+        assert!(
+            matches!(content, Value::Object(_)),
+            "template.content stays a fragment"
+        );
         let doc_val = global_prop(&fx, "document");
         let all_tpl = str_val(&mut fx, "template");
         let arr_val = n_query_selector_all(&mut fx.heap, doc_val, &[all_tpl]).unwrap();
