@@ -39,8 +39,8 @@ pub use matching::{
     matches_with_state_and_scratch,
 };
 pub use parse::{
-    Declaration, MediaQuery, Rule, Stylesheet, parse_declarations, parse_media_query_string,
-    parse_stylesheet,
+    Declaration, MediaEnv, MediaQuery, Rule, Stylesheet, parse_declarations,
+    parse_media_query_string, parse_stylesheet,
 };
 pub use propatom::{PropertyAtom, PropertyName};
 pub use selector::{
