@@ -47,6 +47,8 @@ mod tests;
 
 pub mod anchor;
 
+pub mod mutation_observer;
+
 mod event;
 
 pub use bowser_html::{
