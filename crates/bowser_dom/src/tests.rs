@@ -3509,7 +3509,10 @@ fn dsr_invalid_mode_stays_plain_template() {
     // The template element stays, with its contents reachable through
     // the template-contents fragment.
     let tpl = descendant(&doc, host, "template").expect("plain template stays");
-    assert!(doc.get_element_by_id("iv").is_none(), "template contents are unindexed");
+    assert!(
+        doc.get_element_by_id("iv").is_none(),
+        "template contents are unindexed"
+    );
     let contents = doc.template_contents(tpl).expect("contents fragment");
     let kids = doc.children(contents);
     assert_eq!(kids.len(), 1);

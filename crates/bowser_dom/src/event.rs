@@ -76,6 +76,14 @@ pub struct Event {
     /// which read this through the stored event. The `source`
     /// member is not carried (out of scope: popover state only).
     pub toggle_states: Option<(String, String)>,
+    /// Serialized `history.state` payload for `PopStateEvent` (HTML
+    /// §7.11 history-and-session-tracking-of-history): the JSON text
+    /// the embedder recorded at `pushState`/`replaceState` time.
+    /// `None` for events that are not popstate: the JS wrapper only
+    /// defines the `state` property when this is `Some` (the embedder's
+    /// popstate dispatch populates it; see
+    /// `bowser_app::tab_history::drain_pending_popstate`).
+    pub state_json: Option<String>,
 }
 
 impl Event {
@@ -90,6 +98,7 @@ impl Event {
             pointer: None,
             snap_targets: None,
             toggle_states: None,
+            state_json: None,
         }
     }
 
@@ -120,6 +129,15 @@ impl Event {
         new_state: impl Into<String>,
     ) -> Self {
         self.toggle_states = Some((old_state.into(), new_state.into()));
+        self
+    }
+
+    /// Attach the serialized `history.state` payload to this event,
+    /// making it a `PopStateEvent` payload carrier. The JS wrapper
+    /// parses the JSON text into a value for the listener's
+    /// `event.state` read (see `bowser_js::bindings`).
+    pub fn with_state_json(mut self, state_json: impl Into<String>) -> Self {
+        self.state_json = Some(state_json.into());
         self
     }
 
