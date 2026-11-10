@@ -18,7 +18,7 @@ use std::io;
 ///
 /// Returns an error if the OS entropy source cannot be opened or read, or if
 /// the platform has no supported entropy source.
-pub(crate) fn fill_random(buf: &mut [u8]) -> io::Result<()> {
+pub fn fill_random(buf: &mut [u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::fs::File;
