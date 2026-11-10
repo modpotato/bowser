@@ -161,13 +161,71 @@ struct MediaPart {
     unsupported: bool,
 }
 
+/// One media feature test, plus the value it compares against. The four
+/// width/height variants carry a px length (the shape the parser has always
+/// produced); the two boolean variants carry the value the query demands.
+#[derive(Clone, Debug, PartialEq)]
+enum ConditionKind {
+    /// `(min-width: Npx)`
+    WidthMin(f32),
+    /// `(max-width: Npx)`
+    WidthMax(f32),
+    /// `(min-height: Npx)`
+    HeightMin(f32),
+    /// `(max-height: Npx)`
+    HeightMax(f32),
+    /// `(prefers-reduced-motion: reduce)` when true, `no-preference` when
+    /// false.
+    ReducedMotion(bool),
+    /// `(orientation: portrait)` when true, `landscape` when false.
+    Orientation(bool),
+}
+
+impl ConditionKind {
+    fn eval(&self, w: f32, h: f32, env: &MediaEnv) -> bool {
+        match *self {
+            ConditionKind::WidthMin(px) => w >= px,
+            ConditionKind::WidthMax(px) => w <= px,
+            ConditionKind::HeightMin(px) => h >= px,
+            ConditionKind::HeightMax(px) => h <= px,
+            ConditionKind::ReducedMotion(want) => env.reduced_motion == want,
+            ConditionKind::Orientation(portrait) => env.portrait == portrait,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct MediaCondition {
-    is_min: bool,
-    /// Whether the condition tests the viewport height (`min-height` /
-    /// `max-height`) rather than the width.
-    is_height: bool,
-    value_px: f32,
+    kind: ConditionKind,
+}
+
+/// The non-geometric media features that [`MediaQuery::matches_with`] needs.
+///
+/// Viewport *size* is passed separately, as `viewport_w`/`viewport_h` in px;
+/// this struct carries the features that have no length value. `bowser_app`
+/// threads the real user preferences in here, while the plain
+/// [`MediaQuery::matches`] keeps deriving them from the viewport alone so
+/// pre-existing callers are unaffected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediaEnv {
+    /// `prefers-reduced-motion: reduce` when true, `no-preference` when false.
+    pub reduced_motion: bool,
+    /// `orientation: portrait` when true, `landscape` when false.
+    pub portrait: bool,
+}
+
+impl MediaEnv {
+    /// The environment implied by a viewport size alone: portrait when the
+    /// viewport is at least as tall as it is wide (Media Queries L4's
+    /// `orientation` definition, so a square viewport is portrait), and
+    /// `no-preference` for reduced motion. A real user preference has to be
+    /// supplied explicitly through the field.
+    pub fn for_viewport(viewport_w: f32, viewport_h: f32) -> Self {
+        MediaEnv {
+            reduced_motion: false,
+            portrait: viewport_h >= viewport_w,
+        }
+    }
 }
 
 impl MediaQuery {
@@ -175,8 +233,25 @@ impl MediaQuery {
     /// Only `screen`/`all` media types match; `min-width`/`max-width`
     /// are compared against `viewport_w` in px, `min-height` /
     /// `max-height` against `viewport_h`.
+    ///
+    /// Delegates to [`matches_with`](Self::matches_with) with the
+    /// [`MediaEnv::for_viewport`] environment, so `orientation` follows the
+    /// viewport and `prefers-reduced-motion` is assumed `no-preference`. This
+    /// is lossless for every query the pre-`MediaEnv` parser could build
+    /// (width/height conditions only); a caller that cares about the other
+    /// features calls `matches_with` directly.
     pub fn matches(&self, viewport_w: f32, viewport_h: f32) -> bool {
-        self.parts.iter().any(|p| p.matches(viewport_w, viewport_h))
+        let env = MediaEnv::for_viewport(viewport_w, viewport_h);
+        self.matches_with(viewport_w, viewport_h, &env)
+    }
+
+    /// Whether this query matches, with the non-geometric features taken from
+    /// `env` (see [`MediaEnv`]). Comma-separated parts are ORed, conditions
+    /// inside one part are ANDed.
+    pub fn matches_with(&self, viewport_w: f32, viewport_h: f32, env: &MediaEnv) -> bool {
+        self.parts
+            .iter()
+            .any(|p| p.matches(viewport_w, viewport_h, env))
     }
 
     /// AND two queries (used for nested `@media`): cross product of parts,
@@ -197,7 +272,7 @@ impl MediaQuery {
 }
 
 impl MediaPart {
-    fn matches(&self, w: f32, h: f32) -> bool {
+    fn matches(&self, w: f32, h: f32, env: &MediaEnv) -> bool {
         if self.unsupported {
             return false;
         }
@@ -207,12 +282,7 @@ impl MediaPart {
         };
         let mut ok = type_ok;
         for c in &self.conditions {
-            let v = if c.is_height { h } else { w };
-            ok &= if c.is_min {
-                v >= c.value_px
-            } else {
-                v <= c.value_px
-            };
+            ok &= c.kind.eval(w, h, env);
         }
         if self.negate { !ok } else { ok }
     }
@@ -1387,6 +1457,42 @@ fn parse_media_condition(tokens: &[&Token], part: &mut MediaPart) {
         part.unsupported = true;
         return;
     }
+    // Features whose value is a keyword instead of a length. An unknown value
+    // makes the part false (Media Queries L4 §3: an unrecognized feature value
+    // evaluates to false), which the existing `unsupported` flag already
+    // expresses — the sibling parts of a comma list still evaluate on their
+    // own, exactly as for an unknown feature name below.
+    match feature.as_str() {
+        "prefers-reduced-motion" => {
+            let reduce = match tokens[2] {
+                Token::Ident(v) if v.eq_ignore_ascii_case("reduce") => true,
+                Token::Ident(v) if v.eq_ignore_ascii_case("no-preference") => false,
+                _ => {
+                    part.unsupported = true;
+                    return;
+                }
+            };
+            part.conditions.push(MediaCondition {
+                kind: ConditionKind::ReducedMotion(reduce),
+            });
+            return;
+        }
+        "orientation" => {
+            let portrait = match tokens[2] {
+                Token::Ident(v) if v.eq_ignore_ascii_case("portrait") => true,
+                Token::Ident(v) if v.eq_ignore_ascii_case("landscape") => false,
+                _ => {
+                    part.unsupported = true;
+                    return;
+                }
+            };
+            part.conditions.push(MediaCondition {
+                kind: ConditionKind::Orientation(portrait),
+            });
+            return;
+        }
+        _ => {}
+    }
     let value_px = match tokens[2] {
         Token::Dimension { value: n, unit, .. } => match unit.to_ascii_lowercase().as_str() {
             "px" => *n,
@@ -1406,21 +1512,18 @@ fn parse_media_condition(tokens: &[&Token], part: &mut MediaPart) {
             return;
         }
     };
-    let is_min = match feature.as_str() {
-        "min-width" | "min-height" => true,
-        "max-width" | "max-height" => false,
+    let kind = match feature.as_str() {
+        "min-width" => ConditionKind::WidthMin(value_px),
+        "max-width" => ConditionKind::WidthMax(value_px),
+        "min-height" => ConditionKind::HeightMin(value_px),
+        "max-height" => ConditionKind::HeightMax(value_px),
         _ => {
             // Unknown media features evaluate to false per spec.
             part.unsupported = true;
             return;
         }
     };
-    let is_height = feature.ends_with("-height");
-    part.conditions.push(MediaCondition {
-        is_min,
-        is_height,
-        value_px,
-    });
+    part.conditions.push(MediaCondition { kind });
 }
 
 // ---------------------------------------------------------------------------
@@ -5200,6 +5303,211 @@ mod tests {
         assert!(!mq.matches(150.0, 800.0));
     }
 
+    /// `prefers-reduced-motion: reduce` matches only when `env.reduced_motion`
+    /// is true. The delegating `matches()` assumes the default (no-preference).
+    #[test]
+    fn media_prefers_reduced_motion_reduce() {
+        let mq = parse_media_query_string("(prefers-reduced-motion: reduce)");
+        let reduce = MediaEnv {
+            reduced_motion: true,
+            ..MediaEnv::default()
+        };
+        assert!(mq.matches_with(800.0, 600.0, &reduce));
+        assert!(!mq.matches_with(800.0, 600.0, &MediaEnv::default()));
+        // The delegating `matches` assumes `no-preference`.
+        assert!(!mq.matches(800.0, 600.0));
+    }
+
+    /// `prefers-reduced-motion: no-preference` matches only when
+    /// `env.reduced_motion` is false.
+    #[test]
+    fn media_prefers_reduced_motion_no_preference() {
+        let mq = parse_media_query_string("(prefers-reduced-motion: no-preference)");
+        let reduce = MediaEnv {
+            reduced_motion: true,
+            ..MediaEnv::default()
+        };
+        assert!(!mq.matches_with(800.0, 600.0, &reduce));
+        assert!(mq.matches_with(800.0, 600.0, &MediaEnv::default()));
+        assert!(mq.matches(800.0, 600.0));
+    }
+
+    /// Keyword values are ASCII case-insensitive.
+    #[test]
+    fn media_prefers_reduced_motion_case_insensitive() {
+        let mq = parse_media_query_string("(PREFERS-REDUCED-MOTION: REDUCE)");
+        let reduce = MediaEnv {
+            reduced_motion: true,
+            ..MediaEnv::default()
+        };
+        assert!(mq.matches_with(800.0, 600.0, &reduce));
+        assert!(!mq.matches_with(800.0, 600.0, &MediaEnv::default()));
+
+        let mq = parse_media_query_string("(prefers-reduced-motion: No-Preference)");
+        assert!(mq.matches_with(800.0, 600.0, &MediaEnv::default()));
+        assert!(!mq.matches_with(800.0, 600.0, &reduce));
+    }
+
+    /// `(orientation: landscape)` matches landscape viewports (w >= h not
+    /// portrait), and `(orientation: portrait)` matches portrait (h >= w).
+    /// Square viewports are portrait per the `h >= w` rule.
+    #[test]
+    fn media_orientation_portrait_landscape() {
+        let portrait = parse_media_query_string("(orientation: portrait)");
+        let landscape = parse_media_query_string("(orientation: landscape)");
+        // 800x600 is landscape.
+        assert!(!portrait.matches(800.0, 600.0));
+        assert!(landscape.matches(800.0, 600.0));
+        // 600x800 is portrait.
+        assert!(portrait.matches(600.0, 800.0));
+        assert!(!landscape.matches(600.0, 800.0));
+        // Square viewports are portrait (`h >= w`).
+        assert!(portrait.matches(700.0, 700.0));
+        assert!(!landscape.matches(700.0, 700.0));
+    }
+
+    /// An explicit `MediaEnv` overrides the viewport-derived orientation.
+    #[test]
+    fn media_orientation_env_overrides() {
+        let portrait_q = parse_media_query_string("(orientation: portrait)");
+        let landscape_q = parse_media_query_string("(orientation: landscape)");
+        let forced_portrait = MediaEnv {
+            portrait: true,
+            ..MediaEnv::default()
+        };
+        let forced_landscape = MediaEnv {
+            portrait: false,
+            ..MediaEnv::default()
+        };
+        assert!(portrait_q.matches_with(800.0, 600.0, &forced_portrait));
+        assert!(!portrait_q.matches_with(600.0, 800.0, &forced_landscape));
+        assert!(landscape_q.matches_with(600.0, 800.0, &forced_landscape));
+    }
+
+    /// Conditions inside a part are ANDed, including the new keyword ones.
+    #[test]
+    fn media_combined_width_and_orientation() {
+        let mq = parse_media_query_string("(min-width: 500px) and (orientation: portrait)");
+        assert!(mq.matches(600.0, 800.0));
+        // Wide enough but landscape.
+        assert!(!mq.matches(800.0, 600.0));
+        // Portrait but too narrow.
+        assert!(!mq.matches(400.0, 800.0));
+        assert!(!mq.matches(400.0, 600.0));
+    }
+
+    /// Media types combine with the new features: `screen and
+    /// (prefers-reduced-motion: reduce)` still gates on `screen` AND the env.
+    #[test]
+    fn media_screen_and_reduced_motion() {
+        let mq = parse_media_query_string("screen and (prefers-reduced-motion: reduce)");
+        let reduce = MediaEnv {
+            reduced_motion: true,
+            ..MediaEnv::default()
+        };
+        assert!(mq.matches_with(1000.0, 800.0, &reduce));
+        assert!(!mq.matches_with(1000.0, 800.0, &MediaEnv::default()));
+        assert!(!mq.matches(1000.0, 800.0));
+
+        // `print` still never matches, whatever the preference.
+        let mq = parse_media_query_string("print and (prefers-reduced-motion: reduce)");
+        assert!(!mq.matches_with(1000.0, 800.0, &reduce));
+    }
+
+    /// An unrecognized value for a known feature makes that part false.
+    #[test]
+    fn media_unknown_keyword_value_never_matches() {
+        let reduce = MediaEnv {
+            reduced_motion: true,
+            ..MediaEnv::default()
+        };
+        let portrait = MediaEnv {
+            portrait: true,
+            ..MediaEnv::default()
+        };
+        for q in [
+            "(prefers-reduced-motion: fast)",
+            "(prefers-reduced-motion:)",
+            "(orientation: diagonal)",
+            "(orientation: PORTRAIT-)",
+        ] {
+            let mq = parse_media_query_string(q);
+            assert!(!mq.matches_with(600.0, 800.0, &reduce), "{q}");
+            assert!(!mq.matches_with(600.0, 800.0, &portrait), "{q}");
+            assert!(!mq.matches(600.0, 800.0), "{q}");
+        }
+    }
+
+    /// An unknown value in a comma-separated `or` part does not kill the
+    /// sibling parts.
+    #[test]
+    fn media_bad_value_or_keeps_other_parts() {
+        let mq = parse_media_query_string("(prefers-reduced-motion: fast), (min-width: 1px)");
+        assert!(mq.matches(100.0, 800.0));
+        let mq = parse_media_query_string("(orientation: diagonal), (max-width: 10px)");
+        assert!(mq.matches(5.0, 800.0));
+        assert!(!mq.matches(500.0, 800.0));
+    }
+
+    /// Malformed conditions keep their pre-existing "whole part is unknown"
+    /// behavior: missing colon, missing value, and trailing garbage.
+    #[test]
+    fn media_malformed_conditions_unchanged() {
+        for q in [
+            "(min-width 100px)",
+            "(min-width:)",
+            "(orientation)",
+            "(orientation portrait)",
+            "(prefers-reduced-motion: reduce extra)",
+        ] {
+            let mq = parse_media_query_string(q);
+            assert!(!mq.matches(1000.0, 800.0), "{q}");
+        }
+    }
+
+    /// The new features do not disturb the existing length features when
+    /// combined, and the nested-`@media` AND path still clones them.
+    #[test]
+    fn media_new_conditions_survive_nesting() {
+        let s = sheet(
+            "@media (orientation: portrait) { @media (min-width: 100px) { div { color: red; } } }",
+        );
+        let mq = s.rules()[0].media.as_ref().unwrap();
+        assert!(mq.matches(150.0, 800.0));
+        assert!(!mq.matches(50.0, 800.0));
+        assert!(!mq.matches(800.0, 600.0));
+
+        let s = sheet("@media (prefers-reduced-motion: reduce) { div { color: red; } }");
+        let mq = s.rules()[0].media.as_ref().unwrap();
+        let reduce = MediaEnv {
+            reduced_motion: true,
+            ..MediaEnv::default()
+        };
+        assert!(mq.matches_with(800.0, 600.0, &reduce));
+        assert!(!mq.matches(800.0, 600.0));
+    }
+
+    /// An empty query still matches everything; `MediaEnv` must not disturb
+    /// the vacuous-part shortcut.
+    #[test]
+    fn media_empty_query_with_env() {
+        let mq = parse_media_query_string("");
+        assert!(mq.matches_with(1.0, 1.0, &MediaEnv::default()));
+        let reduce = MediaEnv {
+            reduced_motion: true,
+            portrait: true,
+        };
+        assert!(mq.matches_with(800.0, 600.0, &reduce));
+    }
+
+    /// `MediaEnv::for_viewport` derives portrait and default reduced-motion.
+    #[test]
+    fn media_env_for_viewport_derivation() {
+        assert!(MediaEnv::for_viewport(600.0, 800.0).portrait);
+        assert!(MediaEnv::for_viewport(700.0, 700.0).portrait);
+        assert!(!MediaEnv::for_viewport(800.0, 600.0).portrait);
+        assert!(!MediaEnv::for_viewport(800.0, 600.0).reduced_motion);
+    }
     #[test]
     fn at_rules_skipped() {
         let s = sheet("@font-face { font-family: x; src: url(a.woff); } div { color: red; }");
