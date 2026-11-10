@@ -543,6 +543,10 @@ pub fn remove_context(id: ContextId) {
     // registry is process-global, so without this a closed tab would
     // pin its drawing forever).
     crate::bindings_canvas::remove_canvas_context(id);
+    // Parsed documents held by `DOMParser` results (their JS wrapper
+    // is a GC root, but the Rust-side arena must not outlive the
+    // context).
+    crate::bindings_dom_parse::remove_dom_parser_context(id);
 }
 
 /// The viewport scroll state shared between the embedder's tab and a
@@ -5909,6 +5913,10 @@ fn install_web_apis_inner(
 
     // `TextEncoder`/`TextDecoder`.
     crate::bindings_encoding::install_encoding(heap, global)?;
+
+    // `DOMParser`: HTML parsing into a detached document with
+    // descriptor-object navigation (v1; see `bindings_dom_parse`).
+    crate::bindings_dom_parse::install_dom_parser(heap, global)?;
 
     Ok(ctx)
 }
@@ -41471,10 +41479,7 @@ mod tests {
               <template shadowrootmode='closed'><span id='sk'>s</span><span>s2</span></template></div></body></html>",
         );
         let host_val = call_get_element_by_id(&mut fx, "h");
-        assert_eq!(
-            proto_attr(&mut fx, host_val, "shadowRoot"),
-            Value::Null
-        );
+        assert_eq!(proto_attr(&mut fx, host_val, "shadowRoot"), Value::Null);
         // The host's light children: the template element was replaced
         // by the shadow bracket, so nothing remains.
         let kids = prop_val(&fx, obj_of(host_val), "children");
@@ -41530,10 +41535,7 @@ mod tests {
         assert_eq!(computed_prop(&mut fx, host_val, "color"), "rgb(11, 22, 33)");
         // Inheritance crosses (11, 22, 33); the light `#h span` rule
         // does not (no rgb(44, 55, 66)).
-        assert_eq!(
-            computed_prop(&mut fx, sk_val, "color"),
-            "rgb(11, 22, 33)"
-        );
+        assert_eq!(computed_prop(&mut fx, sk_val, "color"), "rgb(11, 22, 33)");
         assert_eq!(computed_prop(&mut fx, sk_val, "display"), "inline");
     }
 

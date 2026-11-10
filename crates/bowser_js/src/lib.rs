@@ -69,6 +69,10 @@ mod bindings;
 /// `<canvas>` 2D context bindings: `getContext("2d")` records
 /// commands into the paint-side registry (see `bowser_paint::canvas`).
 mod bindings_canvas;
+/// `DOMParser.parseFromString`: parses HTML into a detached
+/// document and hands back descriptor objects reading from it (see
+/// `bindings_dom_parse`).
+mod bindings_dom_parse;
 /// `TextEncoder`/`TextDecoder` per the WHATWG Encoding Standard, installed
 /// on the page global next to the URL bindings.
 mod bindings_encoding;
