@@ -13,3 +13,4 @@ pub mod http2;
 mod pool;
 pub mod psl;
 pub mod tls;
+pub mod websocket;
