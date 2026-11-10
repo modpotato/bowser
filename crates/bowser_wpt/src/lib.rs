@@ -27,6 +27,9 @@
 pub mod driver;
 pub mod manifest;
 pub mod reftest;
+/// Regression analysis over two runs of the Bowser-native report
+/// format (`diff_reports`, [`ReportSet`](report_diff::ReportSet)).
+pub mod report_diff;
 pub mod results;
 pub mod runner;
 
