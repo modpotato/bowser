@@ -4123,13 +4123,49 @@ fn fire_window_scroll_tab(tab: &mut Tab) {
     tab.sync_dirty_flags();
 }
 
-/// Tab-level `scrollend` dispatch for the viewport (the former
-/// `WindowApp::fire_window_scrollend`, factored out so the headless pump
-/// can fire it without a `WindowApp`): dispatch a `scrollend` event to
-/// the tab's page after the viewport's scroll gesture ended — the mirror
-/// of [`fire_window_scroll_tab`]: the page's `window`/`document`
-/// `scrollend` listeners observe it. No-ops when the tab has no page
+/// Tab-level `popstate` dispatch (HTML §7.11.8): fire one `popstate` event
+/// at the tab's page for each traversal the pump converged — the mirror of
+/// [`fire_window_scroll_tab`] with a payload. `state_json` is the entry's
+/// serialized `history.state`; the JS wrapper parses it back into the
+/// listener's `event.state` (the same round-trip the `history.state` stub
+/// runs), so a traversal surfaces the destination entry's state. A
+/// `pushState`/`replaceState` never lands here (the drain folds them into
+/// the mirror without an event, per spec). No-ops when the tab has no page
 /// realm, or the bindings install failed.
+fn fire_popstate_tab(tab: &mut Tab, state_json: &Option<String>) {
+    let Some(installed) = tab.installed_mut() else {
+        return;
+    };
+    let root = Some(installed.document().borrow().root());
+    InstalledDocument::assert_no_live_borrow(installed.document());
+    let page_vm = installed.page_vm_mut();
+    let source = match state_json {
+        // The state member must reach `event_of` as a *string* holding
+        // the JSON text (the wrapper runs `state_from_json` on it), so
+        // embed the engine-serialized document as a quoted JS string
+        // literal — `js_quoted` escapes every metacharacter including
+        // U+2028/U+2029, so a state document can never break out of the
+        // payload slot.
+        Some(json) => format!(
+            "window.dispatchEvent({{type:'popstate',state:{}}})",
+            crate::tab_history::js_quoted(json)
+        ),
+        // No recorded state (a traversal to an entry created before
+        // any `pushState`, or a `pushState(null)` entry): `event.state`
+        // reads back as `null`, the spec's initial value.
+        None => "window.dispatchEvent({type:'popstate',state:null})".to_owned(),
+    };
+    if let Err(e) = page_vm.eval(&source) {
+        // The global install failed or was removed: no listener could
+        // have registered, so this is only bookkeeping.
+        if let Some(node) = root {
+            page_vm.record_error(crate::script::ScriptError::eval_error(node, None, e));
+        }
+    }
+    page_vm.pump();
+    tab.sync_dirty_flags();
+}
+
 fn fire_window_scrollend_tab(tab: &mut Tab) {
     let Some(installed) = tab.installed_mut() else {
         return;
@@ -4477,6 +4513,19 @@ fn pump_headless_with_budget(
         // empty on its first pass).
         complete_and_report_smooth_scrolls(&mut dispatch, tab);
         crate::testdriver::drain_testdriver_requests(tab);
+        // Session-history convergence (windowed `pump_scripts` parity):
+        // collect the ops the page's `history` stub queued this
+        // iteration, apply them to the mirror, and fire the
+        // `popstate` events the traversals owe — after the refresh
+        // above, so handlers observe the post-mutation tree (a
+        // `popstate` handler that re-mutates dirt is folded by the
+        // next iteration's fold/refresh pair).
+        let popstates = tab.drain_pending_history();
+        for dispatch in &popstates {
+            if dispatch.fires_popstate() {
+                fire_popstate_tab(tab, &dispatch.state_json);
+            }
+        }
         // w76fix M4-redrain: image-event listeners and testdriver
         // actions above run after the refresh check, so re-drain and
         // refresh here — otherwise a page completing in this
@@ -7353,6 +7402,19 @@ impl<'a> WindowApp<'a> {
             // flight) are refused by the drain itself; layout-dependent
             // steps degrade gracefully on dirty layout, as in headless.
             crate::testdriver::drain_testdriver_requests(tab);
+            // Session-history convergence: collect the ops the page's
+            // `history` stub queued this turn (pushState/replaceState/
+            // back/forward/go from its scripts and timer callbacks),
+            // apply them to the tab's mirror, and fire the `popstate`
+            // events the traversals owe. Same per-turn cadence as the
+            // testdriver drain above — a page that pushes without
+            // bound still only owes events for entries it created.
+            let popstates = tab.drain_pending_history();
+            for dispatch in &popstates {
+                if dispatch.fires_popstate() {
+                    fire_popstate_tab(tab, &dispatch.state_json);
+                }
+            }
         }
         if active_paint_dirty {
             self.needs_redraw = true;

@@ -880,6 +880,12 @@ pub struct Tab {
     pub(crate) pending_load: bool,
     /// Document title (first `<title>` element's text), or empty.
     pub title: String,
+    /// `history` mutations queued by the page's JS stub (pushState,
+    /// replaceState, back/forward/go) not yet converged into
+    /// [`Tab::history`]. Drained by the window worker after each pump —
+    /// see [`Tab::drain_pending_history`] — which applies them to the
+    /// mirror and returns the `popstate` dispatches owed to the page.
+    pub(crate) pending_history: Vec<crate::tab_history::PendingHistoryOp>,
 }
 
 impl std::ops::Deref for Tab {
@@ -914,12 +920,32 @@ impl Tab {
             defer_load: false,
             pending_load: false,
             title: String::new(),
+            pending_history: Vec::new(),
         }
     }
 
     /// The current session-history entry, if any navigation has committed.
     pub fn current_url(&self) -> Option<&Url> {
         self.history.current()
+    }
+
+    /// Converge the tab's session-history mirror with the page's JS stub:
+    /// collect the ops the stub queued during its scripts (if a page
+    /// realm exists), apply them to [`Tab::history`], and return the
+    /// `popstate` dispatches owed to the page. The window worker calls
+    /// this once per pump; the headless driver after `refresh`.
+    pub fn drain_pending_history(&mut self) -> Vec<crate::tab_history::PopstateDispatch> {
+        let Some(inst) = self.installed.as_ref() else {
+            self.pending_history.clear();
+            return Vec::new();
+        };
+        let ctx = inst.page_vm().web_api_context();
+        if let Some(ctx) = ctx {
+            crate::tab_history::collect_pending_history_ops(ctx, &mut self.pending_history);
+        } else {
+            self.pending_history.clear();
+        }
+        crate::tab_history::drain_pending_popstate(&mut self.pending_history, &mut self.history)
     }
 
     /// Whether a document is installed.

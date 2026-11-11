@@ -45,6 +45,8 @@ mod tab;
 
 pub use tab::{InstalledDocument, Tab};
 
+pub mod tab_history;
+
 /// testdriver.js Action API (phase 1: bless/click/send_keys). Unconditional:
 /// the headless pump drains automation requests, and the WPT fixture
 /// server (feature `wpt-driver`) appends the vendor shim.
