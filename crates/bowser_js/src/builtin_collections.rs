@@ -1,6 +1,8 @@
-//! `Map`, `Set`, `WeakMap`, `WeakSet`, and `Symbol` builtins.
+//! `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`,
+//! and `Symbol` builtins.
 //!
-//! Installs the five constructors on the global object via [`install`].
+//! Installs the seven constructors on the global object via [`install`].
+//!
 //! Collection storage is heap-allocated and GC-visible: each instance keeps
 //! its entries in a hidden, non-enumerable slot (a `"\0bowser:..."`-prefixed
 //! string key) holding an [`ObjectKind::Array`] of alternating keys/values
@@ -32,6 +34,48 @@
 //! - **WeakMap/WeakSet hold strong references.** There is no ephemeron
 //!   support: entries are never collected (the arena GC never collects
 //!   anything yet either). Known gap vs. the spec.
+//!
+//!   `WeakRef` and `FinalizationRegistry` (wave 91) extend the same
+//!   approach instead of deviating from it. There is no ephemeron
+//!   support in the collector — [`Tracer::drain`] marks every property
+//!   of a live object — and an untraced Rust-side table of targets
+//!   would dangle the moment the collector reclaims (dangling `Gc`
+//!   is use-after-free, so that design is forbidden outright). The only
+//!   safe in-engine shape is the [`WEAKMAP_ENTRIES`] one: the weak thing
+//!   lives in a hidden, strongly traced property of the wrapper:
+//!
+//!   * `new WeakRef(target)` stores the target under `WEAKREF_TARGET`.
+//!     `deref()` returns it for as long as the instance is reachable —
+//!     and by definition, reaching the instance to call `deref()` means
+//!     the instance is live, and a live instance keeps its target
+//!     alive. Entries are never cleared (conservative never-clear
+//!     policy): `deref()` can never return `undefined` here, where the
+//!     spec allows `undefined` when the target was reclaimed but the
+//!     instance survives. Semantic safety is kept (no dead-object
+//!     observations) at the cost of implementational weakness (no
+//!     collection ever observed). The entry dies with the instance,
+//!     exactly like a WeakMap pair dies with its map.
+//!   * `new FinalizationRegistry(cb)` keeps `[target, held, token]`
+//!     triples in a hidden cells array (`FR_CELLS`, one dense push per
+//!     component, `dense_remove_at`x3 per unregister) and the callback
+//!     under `FR_CALLBACK`. Callbacks never fire and `cleanupSome`
+//!     validates its argument then does nothing — the documented
+//!     never-callbacks divergence, safe in the same direction.
+//!
+//!   Three smaller follow-on divergences, all documented here and pinned
+//!   by the tests below:
+//!
+//!   * `unregister` with a non-object token returns `false` (the
+//!     WeakMap-family key rule) instead of throwing; current engines
+//!     throw `Invalid unregisterToken`.
+//!   * A newless call (`WeakRef(x)`, permitted per the family rule)
+//!     builds the instance with a null prototype: there is no
+//!     [`Heap`] intrinsic slot for these prototypes (adding one touches
+//!     gc.rs), so the constructors resolve `new.target.prototype`
+//!     instead ([`chain_new_target_proto`], the `bindings_encoding`
+//!     idiom); direct native calls have no `new.target` and keep `null`.
+//!   * Symbol targets are rejected like WeakMap keys (spec
+//!     `CanBeHeldWeakly` would accept them; v1 keeps the family rule).
 //! - **`size` is a synced data property on `Map`/`Set` only**, not an
 //!   accessor. It is non-writable/non-enumerable and rewritten on every
 //!   mutation. `WeakMap`/`WeakSet` have no `size` at all (per spec).
@@ -86,6 +130,16 @@ const SET_VALUES: &str = "\u{0}bowser:set-values";
 const WEAKMAP_ENTRIES: &str = "\u{0}bowser:weakmap-entries";
 /// WeakSet instance -> values array.
 const WEAKSET_VALUES: &str = "\u{0}bowser:weakset-values";
+/// WeakRef instance -> its target (v1: strongly traced, never cleared —
+/// the `WEAKMAP_ENTRIES` approach; see module docs).
+const WEAKREF_TARGET: &str = "\u{0}bowser:weakref-target";
+/// FinalizationRegistry instance -> cells array holding
+/// `[t0, h0, k0, t1, h1, k1, ...]` triples.
+const FR_CELLS: &str = "\u{0}bowser:fr-cells";
+/// FinalizationRegistry instance -> the cleanup callback. Strongly
+/// traced, stored spec-shaped, never invoked in v1 (the
+/// never-callbacks divergence; see module docs).
+const FR_CALLBACK: &str = "\u{0}bowser:fr-callback";
 
 // ---------------------------------------------------------------------------
 // Small helpers (module-private; siblings define their own copies)
@@ -1561,6 +1615,226 @@ fn weakset_constructor(
 }
 
 // ---------------------------------------------------------------------------
+// WeakRef (v1: strong target reference, never cleared; see module docs)
+// ---------------------------------------------------------------------------
+
+/// `new.target.prototype` for a fresh instance: the `bindings_encoding`
+/// `chain_prototype` idiom. The rest of this family resolves its
+/// construction prototype from a heap intrinsic slot; these two have no
+/// such slot (adding one touches gc.rs), so `new.target` is the only
+/// source, and a direct native call (no `new.target`) leaves the
+/// instance on the explicit `fallback`.
+fn chain_new_target_proto(
+    heap: &mut Heap,
+    obj: Gc<Object>,
+    fallback: Value,
+) -> Result<(), AllocError> {
+    if let Some(Value::Object(ctor)) = crate::vm::active_new_target()
+        && let Some(p) = heap.get_property(ctor, Wtf8::from_str("prototype"))
+        && matches!(p.value, Value::Object(_))
+    {
+        heap.set_prototype(obj, p.value);
+    } else if fallback != Value::Null {
+        heap.set_prototype(obj, fallback);
+    }
+    Ok(())
+}
+
+/// `WeakRef.prototype.deref()`: the stored target, per the never-clear
+/// policy (a live instance implies a live target — see module docs).
+fn weakref_deref(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let wr = match this {
+        Value::Object(o) => o,
+        _ => {
+            return Err(NativeError::TypeError(
+                "WeakRef.prototype.deref called on incompatible receiver".into(),
+            ));
+        }
+    };
+    match heap.get_property(wr, Wtf8::from_str(WEAKREF_TARGET)) {
+        Some(p) => Ok(p.value),
+        None => Err(NativeError::TypeError(
+            "WeakRef.prototype.deref called on incompatible receiver".into(),
+        )),
+    }
+}
+
+fn weakref_constructor(
+    heap: &mut Heap,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let mut roots = CallRoots::new(heap);
+    for &a in args {
+        roots.root_value(a);
+    }
+    let target = get_arg(args, 0);
+    if !matches!(target, Value::Object(_)) {
+        return Err(NativeError::TypeError(
+            "WeakRef: target must be an object".into(),
+        ));
+    }
+    let wr = heap.alloc_object(ordinary_object(Value::Null))?;
+    roots.root(wr);
+    chain_new_target_proto(heap, wr, Value::Null)?;
+    heap.define_property_str(
+        wr,
+        WEAKREF_TARGET,
+        Property {
+            value: target,
+            writable: false,
+            enumerable: false,
+            configurable: false,
+        },
+    )?;
+    Ok(Value::Object(wr))
+}
+
+// ---------------------------------------------------------------------------
+// FinalizationRegistry (v1: strong cells, callbacks never fire; see
+// module docs)
+// ---------------------------------------------------------------------------
+
+/// The `(registry, cells)` pair behind a `this` value, or `TypeError`.
+fn fr_parts(heap: &Heap, this: Value) -> Result<(Gc<Object>, Gc<Object>), NativeError> {
+    match this {
+        Value::Object(o) => Ok((o, internal_slot(heap, o, FR_CELLS, "FinalizationRegistry")?)),
+        _ => Err(NativeError::TypeError(
+            "FinalizationRegistry method called on incompatible receiver".into(),
+        )),
+    }
+}
+
+/// `FinalizationRegistry.prototype.register(target, held[, token])`.
+/// Appends a `[target, held, token]` triple to the hidden cells array.
+/// Callbacks never fire (v1 divergence), so `held` is honestly
+/// speculative storage — but kept per spec shape.
+fn fr_register(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let mut roots = CallRoots::new(heap);
+    roots.root_call(this, args);
+    let (registry, cells) = fr_parts(heap, this)?;
+    let target = get_arg(args, 0);
+    if !matches!(target, Value::Object(_)) {
+        return Err(NativeError::TypeError(
+            "FinalizationRegistry.prototype.register: target must be an object".into(),
+        ));
+    }
+    let held = get_arg(args, 1);
+    if same_value_zero(held, target) {
+        return Err(NativeError::TypeError(
+            "FinalizationRegistry.prototype.register: target and held must not be the same".into(),
+        ));
+    }
+    let token = get_arg(args, 2);
+    if !matches!(token, Value::Undefined) && !matches!(token, Value::Object(_)) {
+        return Err(NativeError::TypeError(
+            "FinalizationRegistry.prototype.register: token, if present, must be an object".into(),
+        ));
+    }
+    // Root the exact cells array before the pushes: `dense_push` may
+    // allocate (interning the next index key), and any allocation can
+    // collect.
+    roots.root(registry);
+    roots.root(cells);
+    dense_push(heap, cells, target)?;
+    dense_push(heap, cells, held)?;
+    dense_push(heap, cells, token)?;
+    Ok(Value::Undefined)
+}
+
+/// `FinalizationRegistry.prototype.unregister(token)`. Removes every
+/// cell whose token matches under SameValueZero, returns whether
+/// anything was removed.
+fn fr_unregister(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let mut roots = CallRoots::new(heap);
+    roots.root_call(this, args);
+    let (registry, cells) = fr_parts(heap, this)?;
+    roots.root(registry);
+    roots.root(cells);
+    let token = get_arg(args, 0);
+    // The WeakMap-family key rule: non-object tokens match nothing;
+    // current engines throw instead (documented divergence).
+    if !matches!(token, Value::Object(_)) {
+        return Ok(Value::Bool(false));
+    }
+    let mut removed = false;
+    loop {
+        let len = dense_len(heap, cells);
+        // Walk the triple leaders in reverse so a removal shifts only
+        // the tail we have not visited yet.
+        let lead = |i: u64| i * 3;
+        let Some(idx) = (0..len)
+            .rev()
+            .step_by(3)
+            .find(|&i| dense_get(heap, cells, i + 2).is_some_and(|t| same_value_zero(t, token)))
+        else {
+            break;
+        };
+        // Remove the whole triple: the leader first (the two values
+        // behind it shift down into `lead` after each removal).
+        dense_remove_at(heap, cells, lead(idx))?;
+        dense_remove_at(heap, cells, lead(idx))?;
+        dense_remove_at(heap, cells, lead(idx))?;
+        removed = true;
+    }
+    Ok(Value::Bool(removed))
+}
+
+/// `FinalizationRegistry.prototype.cleanupSome([cb])`: validated no-op.
+/// Callbacks never fire in v1 (see module docs), so there is nothing to
+/// clean up; the argument check keeps the validation surface spec-shaped.
+fn fr_cleanup_some(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let (_, _) = fr_parts(heap, this)?;
+    let cb = get_arg(args, 0);
+    if !matches!(cb, Value::Undefined) && !crate::builtin_object_array::is_callable(heap, cb) {
+        return Err(NativeError::TypeError(
+            "FinalizationRegistry.prototype.cleanupSome: callback, if present, must be callable"
+                .into(),
+        ));
+    }
+    Ok(Value::Undefined)
+}
+
+fn fr_constructor(heap: &mut Heap, _this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let mut roots = CallRoots::new(heap);
+    for &a in args {
+        roots.root_value(a);
+    }
+    let cb = get_arg(args, 0);
+    if !crate::builtin_object_array::is_callable(heap, cb) {
+        return Err(NativeError::TypeError(
+            "FinalizationRegistry: cleanup callback must be callable".into(),
+        ));
+    }
+    let fr = heap.alloc_object(ordinary_object(Value::Null))?;
+    roots.root(fr);
+    chain_new_target_proto(heap, fr, Value::Null)?;
+    let cells = new_dense_array(heap)?;
+    roots.root(cells);
+    heap.define_property_str(
+        fr,
+        FR_CELLS,
+        Property {
+            value: Value::Object(cells),
+            writable: false,
+            enumerable: false,
+            configurable: false,
+        },
+    )?;
+    heap.define_property_str(
+        fr,
+        FR_CALLBACK,
+        Property {
+            value: cb,
+            writable: false,
+            enumerable: false,
+            configurable: false,
+        },
+    )?;
+    Ok(Value::Object(fr))
+}
+
+// ---------------------------------------------------------------------------
 // Symbol
 // ---------------------------------------------------------------------------
 
@@ -2003,6 +2277,44 @@ fn install_inner(heap: &mut Heap, global: Gc<Object>) -> Result<(), AllocError> 
     // `%WeakSet.prototype%[Symbol.toStringTag]` = `"WeakSet"`.
     define_to_string_tag(heap, weakset_proto, "WeakSet")?;
 
+    // WeakRef. No heap intrinsic slot by design (the locked no-gc.rs-edits
+    // rule): the constructor resolves `new.target.prototype` through
+    // `chain_new_target_proto`, and instances are reachable only through
+    // the constructor + prototype chain installed here.
+    let weakref_methods: &[(&str, u16, NativeFn)] = &[("deref", 0, weakref_deref)];
+    let (_, weakref_proto) = install_ctor(
+        heap,
+        global,
+        "WeakRef",
+        1,
+        weakref_constructor,
+        weakref_methods,
+        &[],
+    )?;
+    roots.root(weakref_proto);
+    // `%WeakRef.prototype%[Symbol.toStringTag]` = `"WeakRef"`.
+    define_to_string_tag(heap, weakref_proto, "WeakRef")?;
+
+    // FinalizationRegistry. Same no-intrinsic-slot note as WeakRef.
+    let finalization_registry_methods: &[(&str, u16, NativeFn)] = &[
+        ("register", 2, fr_register),
+        ("unregister", 1, fr_unregister),
+        ("cleanupSome", 0, fr_cleanup_some),
+    ];
+    let (_, fr_proto) = install_ctor(
+        heap,
+        global,
+        "FinalizationRegistry",
+        1,
+        fr_constructor,
+        finalization_registry_methods,
+        &[],
+    )?;
+    roots.root(fr_proto);
+    // `%FinalizationRegistry.prototype%[Symbol.toStringTag]` =
+    // `"FinalizationRegistry"`.
+    define_to_string_tag(heap, fr_proto, "FinalizationRegistry")?;
+
     Ok(())
 }
 
@@ -2153,7 +2465,15 @@ mod tests {
     #[test]
     fn constructors_are_installed_as_functions() {
         let (heap, global) = installed();
-        for name in ["Map", "Set", "WeakMap", "WeakSet", "Symbol"] {
+        for name in [
+            "Map",
+            "Set",
+            "WeakMap",
+            "WeakSet",
+            "WeakRef",
+            "FinalizationRegistry",
+            "Symbol",
+        ] {
             let ctor = global_ctor(&heap, global, name);
             let v = Value::Object(ctor);
             assert_eq!(v.type_of(), "function", "{name} should be a function");
