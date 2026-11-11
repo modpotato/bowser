@@ -45,8 +45,9 @@
 //!   are not over-sent on cross-site redirect chains.
 //! * Body decoding: [`Response::text`] decodes per the `Content-Type`
 //!   charset via `bowser_encoding` (UTF-8 default, BOM wins). Chunked
-//!   bodies are decoded incrementally and the 32 MiB cap is enforced on
-//!   decoded bytes as they arrive; chunked trailers are appended to
+//!   bodies are decoded incrementally (strict CRLF end to end, via
+//!   [`crate::chunked`]) and the 32 MiB cap is enforced on decoded bytes
+//!   as they arrive; chunked trailers are appended to
 //!   [`Response::headers`].
 //!
 //! Deliberate limitations, documented so callers are not surprised:
@@ -108,6 +109,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bowser_encoding::{Encoding, decode, encoding_from_label};
 use bowser_url::{ParseError, Url, parse as parse_url, percent_decode};
 
+use crate::chunked::{self, ChunkedError, FeedOutcome};
 use crate::cookies::{CookieJar, RequestContext};
 use crate::decode::{DecodeChain, DecodeError};
 use crate::http1::{self, BodySpec, HttpError, HttpVersion, Limits, is_token};
@@ -1955,7 +1957,6 @@ struct ParsedHead {
     fields: HeaderFields,
     /// Bytes consumed by the head; the body starts here in `buf`.
     head_len: usize,
-    headers_seen: usize,
     spec: BodySpec,
     buf: Vec<u8>,
     /// Whether the connection may be reused after this response
@@ -2037,7 +2038,6 @@ fn read_head(
                 }
                 let spec = http1::response_body_spec(&head, method.as_bytes(), limits)
                     .map_err(map_http_error)?;
-                let headers_seen = head.headers.len();
                 let persistent = http1::is_persistent(head.version, &head.headers);
                 let fields = head
                     .headers
@@ -2050,7 +2050,6 @@ fn read_head(
                     status,
                     fields,
                     head_len: consumed,
-                    headers_seen,
                     spec,
                     buf,
                     persistent,
@@ -2081,6 +2080,23 @@ fn read_head(
 /// is checked before every read so a drip-feeding peer cannot keep the
 /// body phase alive past it.
 fn read_more(conn: &mut Conn, buf: &mut Vec<u8>, deadline: Instant) -> Result<(), FetchError> {
+    if !read_more_or_eof(conn, buf, deadline)? {
+        return Err(FetchError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "connection closed mid-body",
+        )));
+    }
+    Ok(())
+}
+
+/// [`read_more`], but a clean EOF reports `false` instead of failing: a
+/// chunked body that ends there was truncated, and its reader wants to
+/// distinguish the two cases (see `BodySpec::Chunked` in [`read_body`]).
+fn read_more_or_eof(
+    conn: &mut Conn,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+) -> Result<bool, FetchError> {
     // 64 KiB reads: bulk bodies arrive in a quarter of the syscalls of
     // the old 16 KiB chunk; the stack cost is negligible and short reads
     // still return as soon as data is available.
@@ -2088,13 +2104,10 @@ fn read_more(conn: &mut Conn, buf: &mut Vec<u8>, deadline: Instant) -> Result<()
     let mut chunk = [0u8; 65536];
     let n = conn.read(&mut chunk).map_err(map_io_error)?;
     if n == 0 {
-        return Err(FetchError::Io(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "connection closed mid-body",
-        )));
+        return Ok(false);
     }
     buf.extend_from_slice(&chunk[..n]);
-    Ok(())
+    Ok(true)
 }
 
 /// Read the body per its framing, enforcing [`MAX_BODY_BYTES`]. When the
@@ -2117,7 +2130,6 @@ fn read_body(
         status,
         mut fields,
         head_len,
-        headers_seen,
         spec,
         mut buf,
         ..
@@ -2191,44 +2203,78 @@ fn read_body(
             }
         }
         BodySpec::Chunked => {
-            // Stream through the incremental decoder: each input byte is
-            // fed once (no O(n^2) re-parse of the whole buffer), and the
-            // decoder counts decoded payload bytes against the cap as they
-            // arrive, so framing bytes can never blow past it either.
-            let mut decoder = http1::ChunkedDecoder::new_with_headers_seen(*limits, headers_seen);
+            // Strict, accumulating decoding via `crate::chunked`: bytes are
+            // fed once as they arrive (no O(n^2) re-parse of the whole
+            // buffer) and the decoder counts cumulative decoded payload
+            // against the same cap as before, rejecting an oversized chunk
+            // at its size line, before any payload is buffered. See the
+            // `map_chunked_error` docs for how its errors surface.
+            //
+            // Divergence from `crate::http1::ChunkedDecoder`, which served
+            // here before, beyond the accumulating-vs-event shape:
+            // * CRLF is required everywhere, including the chunk-data
+            //   terminator (the old decoder tolerated a lone LF there).
+            // * Trailer field names are no longer screened against the
+            //   forbidden-trailer list: that list is private to `http1`,
+            //   and trailers arrive too late to affect anything this
+            //   layer acts on (cookies, redirects, and HSTS are read from
+            //   head fields, before the body starts).
+            // * The trailer count is capped by `chunked::MAX_TRAILERS`
+            //   (16) rather than the head's unused `max_headers` budget.
+            let mut decoder = chunked::ChunkedDecoder::new(limits.max_body_bytes);
             let mut out = Vec::new();
-            // Offset into `buf` of the first not-yet-fed byte.
-            let mut start = head_len;
+            // The head bytes are framing, not payload: strip them so the
+            // loop below only ever handles body bytes.
+            buf.drain(..head_len);
+            // Offset into `buf` of the first byte not yet fed to the
+            // decoder. `feed` absorbs the whole slice it is given (or
+            // fails), so a successful feed moves this to the end.
+            let mut start = 0usize;
+            // Payload bytes of `decoder.completed()` already handed to the
+            // content decoder. Tracked only while a decoder is active: the
+            // plain case takes the payload once, below.
+            let mut drained = 0usize;
+            // Set once the terminating 0-chunk and its trailer section have
+            // been fully received: the body is complete, so nothing after
+            // the loop is a truncation.
+            let mut done = false;
             loop {
-                // `events` is per-iteration: its `Data` slices borrow
-                // `buf`, so the borrow must end before `buf` is mutated
-                // below; a `Vec` reused across iterations (even with
-                // `clear()`, which counts as a use of the borrow) would
-                // keep the borrow live for the whole loop.
-                let mut events = Vec::new();
-                let consumed = decoder
-                    .feed(&buf[start..], &mut events)
-                    .map_err(map_http_error)?;
-                for event in events.drain(..) {
-                    match event {
-                        http1::ChunkEvent::Data(data) => match chain.as_mut() {
-                            // Content-decoding streams too: chunk payload
-                            // feeds the decoder instead of accumulating
-                            // encoded.
-                            Some(chain) => chain.feed(data, &mut out).map_err(map_decode_error)?,
-                            None => out.extend_from_slice(data),
-                        },
-                        // Trailers are surfaced as response headers,
-                        // appended after the head fields.
-                        http1::ChunkEvent::Trailer(t) => {
-                            fields.push((t.name, t.value));
-                        }
-                        http1::ChunkEvent::End => {}
+                match decoder.feed(&buf[start..]) {
+                    Ok(FeedOutcome::Done) => {
+                        start = buf.len();
+                        done = true;
+                        break;
                     }
+                    Ok(FeedOutcome::Consumed) => {
+                        start = buf.len();
+                    }
+                    // The terminator completed inside this feed and the same
+                    // read carried further bytes. The decoder is already in
+                    // its terminal state, so the body and the trailer
+                    // section are final and complete; the extra bytes were
+                    // not consumed and belong to no message this stack can
+                    // decode (it never pipelines). Keep the completed body
+                    // and let `framed_exact` below keep the connection out
+                    // of the pool.
+                    Err(ChunkedError::DataAfterDone) => {
+                        done = true;
+                        break;
+                    }
+                    Err(e) => return Err(map_chunked_error(e)),
                 }
-                start += consumed;
-                if decoder.is_done() {
-                    break;
+                // Content-decoding streams too: each batch of completed
+                // chunk payload feeds the decoder as it arrives, so the
+                // encoded side does not grow the content decoder's own
+                // buffers. (The chunked decoder still accumulates the
+                // transfer-decoded payload until the body ends — its
+                // accumulating shape is why it was adopted — so payload
+                // and decoded output can be resident at once, together
+                // bounded by the cap. The plain case copies once below
+                // and holds a single payload.)
+                if let Some(chain) = chain.as_mut() {
+                    let fresh = &decoder.completed()[drained..];
+                    chain.feed(fresh, &mut out).map_err(map_decode_error)?;
+                    drained += fresh.len();
                 }
                 // Compact the buffer so a slow peer cannot grow it without
                 // bound; only undecoded framing bytes are retained.
@@ -2236,13 +2282,42 @@ fn read_body(
                     buf.drain(..start);
                     start = 0;
                 }
-                read_more(conn, &mut buf, deadline)?;
+                // A clean EOF here means the connection closed before the
+                // terminating 0-chunk: a truncated body, which the decoder
+                // reports through `finish` below.
+                if !read_more_or_eof(conn, &mut buf, deadline)? {
+                    break;
+                }
             }
-            if let Some(chain) = chain.as_mut() {
-                finish_chain(status, chain, &mut out)?;
+            if !done {
+                // The stream is over but the decoder never reached the
+                // terminating 0-chunk: a truncated chunked body is an
+                // error, not a partial result.
+                decoder.finish().map_err(map_chunked_error)?;
             }
-            // The decoder stops exactly at the message boundary; any
-            // unfed bytes past `start` belong to the next response.
+            // Flush any payload the loop's last iteration did not hand to
+            // the content decoder (the terminator completes inside a feed,
+            // after the incremental drain already ran), then run the
+            // decoder's end-of-stream checks. The plain case takes the
+            // whole payload once.
+            match chain.as_mut() {
+                Some(chain) => {
+                    chain
+                        .feed(&decoder.completed()[drained..], &mut out)
+                        .map_err(map_decode_error)?;
+                    finish_chain(status, chain, &mut out)?;
+                }
+                None => out.extend_from_slice(decoder.completed()),
+            }
+            // Trailers are surfaced as response headers, appended after
+            // the head fields, in received order.
+            for (name, value) in decoder.trailers() {
+                fields.push((name.clone(), value.clone().into_bytes()));
+            }
+            // The decoder consumed exactly the message when it consumed
+            // everything fed to it: any bytes left in `buf` after the
+            // terminator belong to no response this stack can decode, so
+            // that connection is never pooled.
             let framed_exact = start == buf.len();
             (out, framed_exact)
         }
@@ -2349,6 +2424,44 @@ pub(crate) fn map_decode_error(e: DecodeError) -> FetchError {
         DecodeError::Truncated | DecodeError::InvalidData => FetchError::Io(io::Error::new(
             io::ErrorKind::InvalidData,
             "content-encoding body failed to decode",
+        )),
+    }
+}
+
+/// Map a [`ChunkedError`] from the strict chunked decoder
+/// ([`crate::chunked`]) to the fetch-layer error.
+///
+/// Every framing violation has a natural [`HttpError`] twin, so the error
+/// surfaces under the same `FetchError::Http` umbrella the head parser
+/// already uses, and the body cap keeps surfacing as
+/// [`FetchError::BodyTooLarge`] exactly as it did with the previous
+/// event-based decoder. [`ChunkedError::DataAfterDone`] is handled inline
+/// in `read_body` (the body is complete when it fires), so the arm here
+/// only exists to keep the mapping total.
+pub(crate) fn map_chunked_error(e: ChunkedError) -> FetchError {
+    match e {
+        ChunkedError::BodyTooLarge => FetchError::BodyTooLarge,
+        ChunkedError::InvalidChunkSize => FetchError::Http(HttpError::InvalidChunkSize),
+        ChunkedError::ChunkTooLarge => FetchError::Http(HttpError::ChunkTooLarge),
+        ChunkedError::InvalidChunkExtension => FetchError::Http(HttpError::InvalidChunkExtension),
+        ChunkedError::LineTooLong => FetchError::Http(HttpError::LineTooLong),
+        ChunkedError::InvalidChunkTerminator => FetchError::Http(HttpError::InvalidChunkTerminator),
+        ChunkedError::BareCr => FetchError::Http(HttpError::BareCr),
+        ChunkedError::BareLf => FetchError::Http(HttpError::BareLf),
+        ChunkedError::TooManyTrailers => FetchError::Http(HttpError::TooManyHeaders),
+        ChunkedError::InvalidTrailerName => FetchError::Http(HttpError::InvalidHeaderName),
+        ChunkedError::MissingTrailerColon => FetchError::Http(HttpError::MissingHeaderColon),
+        ChunkedError::InvalidTrailerValue => FetchError::Http(HttpError::InvalidHeaderValue),
+        // A caller that knows the stream is over demands the terminator
+        // with `finish`; a failure here is a truncated body, which the
+        // other readers report as an EOF I/O error.
+        ChunkedError::Truncated => FetchError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "chunked body ended before the terminating chunk",
+        )),
+        ChunkedError::DataAfterDone => FetchError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "data after chunked body terminator",
         )),
     }
 }
@@ -4008,6 +4121,168 @@ mod tests {
     }
 
     #[test]
+    fn chunked_multichunk_body_with_trailers_is_exact() {
+        // Multi-chunk body with a trailer section: the decoded body must be
+        // the exact concatenation of chunk payloads (framing removed), the
+        // trailers surface as headers after the head fields in order, and
+        // the clean terminator leaves the connection reusable.
+        let base = spawn_server(1, |_| {
+            let mut r = head(
+                200,
+                &[
+                    ("Transfer-Encoding", "chunked"),
+                    ("Trailer", "X-Sum, X-End"),
+                ],
+            );
+            // "streaming chunked body!" in 6/9/8-byte pieces.
+            r.extend_from_slice(b"6\r\nstream\r\n");
+            r.extend_from_slice(b"9\r\ning chunk\r\n");
+            r.extend_from_slice(b"8\r\ned body!\r\n");
+            // Terminating chunk, two trailers, empty line.
+            r.extend_from_slice(b"0\r\nX-Sum: 4\r\nX-End: yes\r\n\r\n");
+            r
+        });
+        let resp = fetch(&get_request(&format!("{base}/"))).unwrap();
+        assert_eq!(resp.body, b"streaming chunked body!");
+        assert_eq!(resp.header("x-sum"), Some("4"));
+        assert_eq!(resp.header("x-end"), Some("yes"));
+        let names: Vec<&str> = resp.headers.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Transfer-Encoding", "Trailer", "X-Sum", "X-End"]);
+    }
+
+    #[test]
+    fn chunked_single_short_body() {
+        // One short chunk: the smallest non-empty chunked body.
+        let base = spawn_server(1, |_| {
+            let mut r = head(200, &[("Transfer-Encoding", "chunked")]);
+            r.extend_from_slice(b"3\r\nabc\r\n0\r\n\r\n");
+            r
+        });
+        let resp = fetch(&get_request(&format!("{base}/"))).unwrap();
+        assert_eq!(resp.body, b"abc");
+        assert_eq!(resp.status, 200);
+    }
+
+    #[test]
+    fn chunked_empty_body_terminator_only() {
+        // Zero chunks: the terminating 0-chunk alone is a legal empty body.
+        let base = spawn_server(1, |_| {
+            let mut r = head(200, &[("Transfer-Encoding", "chunked")]);
+            r.extend_from_slice(b"0\r\n\r\n");
+            r
+        });
+        let resp = fetch(&get_request(&format!("{base}/"))).unwrap();
+        assert_eq!(resp.body, b"");
+        assert_eq!(resp.status, 200);
+    }
+
+    #[test]
+    fn chunked_truncated_mid_chunk_is_error() {
+        // The connection closes partway through a chunk's payload: the body
+        // never reached its terminating 0-chunk, so the fetch must fail with
+        // a truncation error rather than return a partial body.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_request(&mut s);
+            let _ = s.write_all(&head(200, &[("Transfer-Encoding", "chunked")]));
+            // Announce 5 bytes, deliver 3, then close.
+            let _ = s.write_all(b"5\r\nhel");
+            drop(s);
+        });
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        let mut conn = Conn::Plain(stream);
+        let limits = Limits::default();
+        let parsed = read_head(&mut conn, "GET", &limits, test_deadline()).unwrap();
+        match read_body(&mut conn, parsed, &limits, test_deadline()) {
+            Err(FetchError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
+            other => panic!("expected truncated-body Io error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chunked_truncated_before_terminator_is_error() {
+        // Full chunk payload delivered, but the closing 0-chunk never
+        // arrives: still a truncated body, not a mid-chunk one.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_request(&mut s);
+            let _ = s.write_all(&head(200, &[("Transfer-Encoding", "chunked")]));
+            let _ = s.write_all(b"3\r\nabc\r\n");
+            drop(s);
+        });
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        let mut conn = Conn::Plain(stream);
+        let limits = Limits::default();
+        let parsed = read_head(&mut conn, "GET", &limits, test_deadline()).unwrap();
+        match read_body(&mut conn, parsed, &limits, test_deadline()) {
+            Err(FetchError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
+            other => panic!("expected truncated-body Io error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chunked_transfer_encoding_on_http10_rejected() {
+        // A Transfer-Encoding on an HTTP/1.0 response is faulty framing
+        // (RFC 9112 §6.1): this stack rejects it rather than treating the
+        // chunked syntax as framing, which is stricter than the RFC's
+        // "ignore the header" guidance for recipients — a 1.0 peer using
+        // chunked is misconfigured, and guessing framing from body syntax
+        // would be wrong either way.
+        let base = spawn_server(1, |_| {
+            let mut r = http1::serialize_response_head(
+                HttpVersion::HTTP_10,
+                200,
+                "OK",
+                &[("Transfer-Encoding", b"chunked")],
+            )
+            .unwrap();
+            r.extend_from_slice(b"2\r\nhi\r\n0\r\n\r\n");
+            r
+        });
+        match fetch(&get_request(&format!("{base}/"))) {
+            Err(FetchError::Http(HttpError::TransferEncodingOnHttp10)) => {}
+            other => panic!("expected TransferEncodingOnHttp10, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chunked_bare_lf_terminator_rejected() {
+        // Strict CRLF applies to the chunk-data terminator too: a lone LF
+        // there is a framing error (the previous, lenient decoder accepted
+        // it; see the BodySpec::Chunked notes in `read_body`).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_request(&mut s);
+            let _ = s.write_all(&head(200, &[("Transfer-Encoding", "chunked")]));
+            // Chunk payload "hi" terminated by a bare LF instead of CRLF.
+            let _ = s.write_all(b"2\r\nhi\n0\r\n\r\n");
+        });
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        let mut conn = Conn::Plain(stream);
+        let limits = Limits::default();
+        let parsed = read_head(&mut conn, "GET", &limits, test_deadline()).unwrap();
+        match read_body(&mut conn, parsed, &limits, test_deadline()) {
+            Err(FetchError::Http(HttpError::InvalidChunkTerminator)) => {}
+            other => panic!("expected InvalidChunkTerminator, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn tunnel_framing_in_body_reader_fails_closed() {
         // `fetch` never issues CONNECT, but if the proxy path ever
         // evolves to construct BodySpec::Tunnel here, the body reader
@@ -4020,7 +4295,6 @@ mod tests {
             status: 200,
             fields: Vec::new(),
             head_len: 0,
-            headers_seen: 0,
             spec: BodySpec::Tunnel,
             buf: Vec::new(),
             persistent: false,
@@ -5046,6 +5320,32 @@ mod tests {
         assert_eq!(r1.body, b"hi");
         assert_eq!(r2.body, b"hi");
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn chunked_trailing_bytes_keep_body_but_block_reuse() {
+        // Bytes after the terminating 0-chunk, with no Content-Length (the
+        // response is chunked-framed): the body was fully delimited by the
+        // terminator, so the completed body is kept rather than discarded —
+        // but the leftover bytes cannot be attributed to a next response,
+        // so the connection is never handed back to the pool (the next
+        // fetch dials a fresh connection). `feed` rejects those bytes
+        // (`DataAfterDone`); `read_body` treats that as a completed body
+        // plus a dirty connection.
+        let (base, accepted) = spawn_keepalive_server(|_| {
+            let mut r = head(200, &[("Transfer-Encoding", "chunked")]);
+            // One write so the garbage coalesces with the terminator and
+            // reaches the reader inside a single `feed`.
+            r.extend_from_slice(b"2\r\nhi\r\n0\r\n\r\nNEXT");
+            (r, true)
+        });
+        let r1 = fetch(&get_request(&format!("{base}/a"))).unwrap();
+        assert_eq!(r1.body, b"hi");
+        assert_eq!(r1.status, 200);
+        let r2 = fetch(&get_request(&format!("{base}/b"))).unwrap();
+        assert_eq!(r2.body, b"hi");
+        // The dirty connection was not reused: two accepts.
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]
