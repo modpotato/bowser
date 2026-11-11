@@ -29,10 +29,13 @@ Reads the wptreport JSON produced by `bowser-wpt --output-json` (run with
 
 Semantics mirror crates/bowser_wpt: a testharness file is green iff its
 status is OK/PASS and every subtest passes. Bad file statuses are anything
-else except SKIP (SKIP is neutral). Bad subtest statuses are anything other
-than PASS -- FAIL, TIMEOUT, NOTRUN, and unknown statuses alike, since any of
-them makes the file non-green. An "expected" key always marks catalog
-coverage, even when the outcome is green.
+else except SKIP and PRECONDITION_FAILED -- both neutral: they say the
+test did not run (mirror of results.rs HarnessStatus::is_skip, the one
+classification point the runner and the wptreport import path share;
+bowser's own export folds them into SKIP). Bad subtest statuses are
+anything other than PASS -- FAIL, TIMEOUT, NOTRUN, and unknown statuses
+alike, since any of them makes the file non-green. An "expected" key always
+marks catalog coverage, even when the outcome is green.
 
 A NEWF file whose message starts with "runner watchdog expired" is flagged
 env=watchdog (runner-side kill, likely timing/environment); env=harness
@@ -43,7 +46,8 @@ catalogued entry whose outcome no longer matches its expectation counts as
 changed-vs-catalog, not as expected-fail.
 
 Exit status: 0 when there are no new failures, 1 when there are, 2 when the
-input cannot be triaged (bad usage, unreadable or malformed report, or a
+input cannot be triaged (bad usage, unreadable or malformed report --
+including a document too deeply nested for the JSON decoder -- or a
 Bowser-native per-test report passed by mistake -- this tool reads the
 wptreport export, not the driver's native `harness_status`/`tests` schema).
 
@@ -93,7 +97,18 @@ def is_green(entry):
 
 
 def is_skip(entry):
-    return _status(entry) == "SKIP"
+    """Both statuses that mean "the test did not run": neutral, never a
+    failure and never an expected-fail.
+
+    Mirror of results.rs HarnessStatus::is_skip, which is the single
+    classification point the live runner and the wptreport import path
+    share. "SKIP" is what bowser's export writes for every
+    TestOutcome::Skipped; "PRECONDITION_FAILED" is what an upstream
+    `wpt run --log-wptreport` can carry where the page declared its
+    preconditions unmet. Both sides agree it is a skip there too: a
+    PRECONDITION_FAILED entry must not surface as a phantom new failure.
+    """
+    return _status(entry) in ("SKIP", "PRECONDITION_FAILED")
 
 
 def is_covered(entry, expected):
@@ -262,6 +277,17 @@ def main(argv=None):
         return 2
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
         print(f"wpt-triage: {path} is not valid JSON: {e}", file=sys.stderr)
+        return 2
+    except RecursionError:
+        # A pathologically nested document (tens of thousands of open
+        # brackets) overflows the JSON decoder's stack. That is an
+        # unreadable report, which the exit contract buckets as "2"; an
+        # unhandled exception here would instead kill the interpreter
+        # with its own exit code 1 -- this tool's "new failures found".
+        print(
+            f"wpt-triage: {path} is too deeply nested to decode as JSON",
+            file=sys.stderr,
+        )
         return 2
 
     if not isinstance(report, dict):

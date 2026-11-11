@@ -56,6 +56,24 @@ def run_main(*argv):
     return rc, out.getvalue(), err.getvalue()
 
 
+def run_main_metadata(entry, metadata):
+    """Run main() on a one-entry report against a one-expectation catalog.
+
+    Returns (rc, stdout, stderr). A scratch directory holds both files, so
+    the test needs no fixture of its own.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        report = Path(tmp, "report.json")
+        report.write_text(json.dumps({"results": [entry]}), encoding="utf-8")
+        ini_dir = Path(tmp, "metadata")
+        ini_dir.mkdir()
+        Path(ini_dir, "a.ini").write_text(
+            "".join(f"[{k}]\nexpected: {v}\n" for k, v in metadata.items()),
+            encoding="utf-8",
+        )
+        return run_main(report, "--metadata-dir", ini_dir)
+
+
 def lines_of(text, prefix):
     """Every output line starting with `prefix`."""
     return [ln for ln in text.splitlines() if ln.startswith(prefix)]
@@ -153,13 +171,63 @@ class GreenTests(unittest.TestCase):
 
 
 class SkipTests(unittest.TestCase):
+    """is_skip mirrors results.rs HarnessStatus::is_skip.
+
+    Both "SKIP" (bowser's export, for every TestOutcome::Skipped) and
+    "PRECONDITION_FAILED" (an upstream `wpt run --log-wptreport` entry
+    whose page declared its preconditions unmet) mean the test did not
+    run: neutral on every side, never a new failure.
+    """
+
     def test_skip_status_is_skip(self):
         self.assertTrue(TRIAGE.is_skip({"status": "SKIP"}))
 
+    def test_precondition_failed_is_skip(self):
+        # The single classification point the Rust runner and the
+        # wptreport import path share (classify_harness_result routes it
+        # to TestOutcome::Skipped); the Python mirror must not turn it
+        # into a phantom NEWF line.
+        self.assertTrue(TRIAGE.is_skip({"status": "PRECONDITION_FAILED"}))
+
     def test_everything_else_is_not_skip(self):
-        for status in ("OK", "PASS", "FAIL", "TIMEOUT", "ERROR", "skip", None, 0):
+        for status in (
+            "OK",
+            "PASS",
+            "FAIL",
+            "TIMEOUT",
+            "ERROR",
+            "SUBTESTS_UNKNOWN",
+            "skip",
+            "precondition_failed",
+            None,
+            0,
+        ):
             with self.subTest(status=status):
                 self.assertFalse(TRIAGE.is_skip({"status": status}))
+
+    def test_a_catalogued_skip_stays_neutral(self):
+        # exp is not None, but the entry is a skip: it must land in the
+        # skip bucket, not expected-fail / fixed / changed. Mirror of
+        # is_expected_failure's "skips ... never match".
+        rc, out, err = run_main_metadata(
+            {"test": "/s.html", "status": "PRECONDITION_FAILED", "subtests": []},
+            {"s.html": "FAIL"},
+        )
+        self.assertIn(rc, (0, 1))
+        self.assertEqual(lines_of(out, "NEWF:"), [])
+        self.assertEqual(lines_of(out, "FIXED:"), [])
+        self.assertEqual(lines_of(out, "CHANGED:"), [])
+        counts = summary_line(out)
+        self.assertEqual(counts["skip"], 1)
+        self.assertEqual(
+            counts["total"],
+            counts["green"]
+            + counts["new-fail"]
+            + counts["expected-fail"]
+            + counts["fixed"]
+            + counts["changed-vs-catalog"]
+            + counts["skip"],
+        )
 
     def test_missing_status_is_not_skip(self):
         self.assertFalse(TRIAGE.is_skip({}))
@@ -605,6 +673,21 @@ class MainEdgeCaseTests(unittest.TestCase):
             rc, _, err = run_main(path)
         self.assertEqual(rc, 2)
         self.assertIn("not valid JSON", err)
+
+    def test_rejects_report_too_deeply_nested_to_decode(self):
+        # 100k nested arrays overflow the JSON decoder's stack. Without the
+        # RecursionError arm the interpreter dies with exit code 1 -- the
+        # code that means "new failures found", which a gate would read as
+        # a clean triage of a crashed run. The exit contract says an
+        # input that cannot be triaged is "2".
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write(
+                tmp, "deep.json", '{"results": ' + "[" * 100000 + "]" * 100000 + "}"
+            )
+            rc, out, err = run_main(path)
+        self.assertEqual(rc, 2)
+        self.assertEqual(out, "")
+        self.assertIn("too deeply nested", err)
 
     def test_rejects_non_object_report(self):
         with tempfile.TemporaryDirectory() as tmp:
