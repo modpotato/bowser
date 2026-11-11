@@ -545,6 +545,9 @@ pub fn remove_context(id: ContextId) {
     crate::bindings_idb::remove_idb_context(id);
     // Mutation-observer hosts (see `bindings_mutation_obs`).
     crate::bindings_mutation_obs::remove_mutation_obs_context(id);
+    // Resize-observer hosts and their armed deliveries (see
+    // `bindings_resize`).
+    crate::bindings_resize::remove_resize_context(id);
     // AbortSignal hosts and their pending timeout signals (see
     // `bindings_abort`).
     crate::bindings_abort::remove_abort_context(id);
@@ -5870,6 +5873,15 @@ fn install_web_apis_inner(
         ContextId(id),
         apis.invoker.clone(),
     )?;
+    // `window.ResizeObserver`: the observation surface delivering one
+    // initial zero-geometry entry per target (see `bindings_resize`).
+    crate::bindings_resize::install_resize(
+        heap,
+        global,
+        ContextId(id),
+        apis.event_loop.clone(),
+        apis.invoker.clone(),
+    )?;
     // `AbortController`/`AbortSignal` constructors (see `bindings_abort`).
     crate::bindings_abort::install_abort(
         heap,
@@ -6224,6 +6236,11 @@ impl<'a> BindingRunner<'a> {
                 // IndexedDB request dispatches ride the same timer heap
                 // under their own id base (see `bindings_idb`).
                 if crate::bindings_idb::try_run_idb_task(self.heap, ctx, task) {
+                    return true;
+                }
+                // Resize-observer deliveries ride the same timer heap
+                // under their own id base (see `bindings_resize`).
+                if crate::bindings_resize::try_run_resize_task(self.heap, ctx, task) {
                     return true;
                 }
                 let cb = self

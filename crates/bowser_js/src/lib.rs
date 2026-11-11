@@ -107,6 +107,10 @@ mod bindings_media;
 /// `MutationObserver` over the DOM crate's record registry
 /// (see `bindings_mutation_obs`).
 mod bindings_mutation_obs;
+/// `ResizeObserver`: observe an element's content-box/border-box size,
+/// delivering entries on the shared timer heap after layout settles
+/// (see `bindings_resize`).
+mod bindings_resize;
 mod bindings_storage;
 /// Storage, history (including the [`JsHistoryOp`] queue drained by the
 /// embedder's tab mirror), and fetch-`Response` extensions.
