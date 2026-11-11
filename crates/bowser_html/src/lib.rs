@@ -15,13 +15,13 @@
 //! [`parse_into`], driving a caller-supplied [`TreeSink`] with no
 //! intermediate tree.
 
+pub mod atom;
 mod entities;
+pub mod forms;
 mod sink;
 mod token;
 mod tokenizer;
 mod tree;
-
-pub mod atom;
 
 pub use sink::{NodeSink, TreeSink};
 pub use tree::{
