@@ -537,6 +537,17 @@ pub fn remove_context(id: ContextId) {
         apis.borrow().fetch_cancel.store(true, Ordering::SeqCst);
     }
     crate::bindings_timers::remove_timers_context(id);
+    // Idle callbacks pending at teardown (see `bindings_idle`).
+    crate::bindings_idle::remove_idle_context(id);
+    // MediaQueryList holders (see `bindings_media`).
+    crate::bindings_media::remove_media_context(id);
+    // IndexedDB hosts and their pending request timers (see `bindings_idb`).
+    crate::bindings_idb::remove_idb_context(id);
+    // Mutation-observer hosts (see `bindings_mutation_obs`).
+    crate::bindings_mutation_obs::remove_mutation_obs_context(id);
+    // AbortSignal hosts and their pending timeout signals (see
+    // `bindings_abort`).
+    crate::bindings_abort::remove_abort_context(id);
     crate::bindings_storage::remove_storage_context(id);
     // Canvas 2D contexts the page created: drop the Rust-side state,
     // the paint-side node bindings, and the registry lists (the
@@ -5045,6 +5056,15 @@ fn install_web_apis_inner(
             event_loop.clone(),
             invoker.clone(),
         )?;
+        // `requestIdleCallback` rides the same loop as a zero-delay
+        // one-shot timer (see `bindings_idle`).
+        crate::bindings_idle::install_idle(
+            heap,
+            global,
+            ContextId(id),
+            event_loop.clone(),
+            invoker.clone(),
+        )?;
     }
 
     // `install_url` bakes the document base URL into the `URL`
@@ -5821,6 +5841,43 @@ fn install_web_apis_inner(
         n_inner_height_get,
         n_readonly_set,
     )?;
+    // `window.matchMedia`: live `MediaQueryList` objects evaluated
+    // against the same viewport `innerWidth`/`innerHeight` report (see
+    // `bindings_media`).
+    crate::bindings_media::install_media(
+        heap,
+        global,
+        ContextId(id),
+        apis.invoker.clone(),
+        (apis.viewport.w, apis.viewport.h),
+    )?;
+    // `window.indexedDB`: an `IDBFactory` whose `open()`/`deleteDatabase()`
+    // return requests that fire `error` events on a later turn (see
+    // `bindings_idb`).
+    crate::bindings_idb::install_idb(
+        heap,
+        global,
+        ContextId(id),
+        apis.event_loop.clone(),
+        apis.invoker.clone(),
+    )?;
+    // `window.MutationObserver`: records accumulate in the DOM crate's
+    // registry; the flush is the embedder's microtask checkpoint (see
+    // `bindings_mutation_obs`).
+    crate::bindings_mutation_obs::install_mutation_observers(
+        heap,
+        global,
+        ContextId(id),
+        apis.invoker.clone(),
+    )?;
+    // `AbortController`/`AbortSignal` constructors (see `bindings_abort`).
+    crate::bindings_abort::install_abort(
+        heap,
+        global,
+        ContextId(id),
+        apis.event_loop.clone(),
+        apis.invoker.clone(),
+    )?;
     // `window` is an EventTarget: `window.addEventListener('scroll', …)`
     // is how pages observe scrolling. These resolve through `target_node`
     // to the document root — the same target the document wrapper's
@@ -5890,9 +5947,30 @@ fn install_web_apis_inner(
     // document root, so this shares the document's `load` bucket (see
     // the `onload` IDL section).
     def_accessor(heap, global, "onload", n_onload_get, n_onload_set)?;
+    // `window.onpopstate`: same shape as `onload` — the IDL handler
+    // bucket on the document root, fired by the embedder's `popstate`
+    // dispatch (see `crate::tab_history` and the window worker's
+    // `drain_pending_history` call sites).
+    def_accessor(
+        heap,
+        global,
+        "onpopstate",
+        n_onpopstate_get,
+        n_onpopstate_set,
+    )?;
     // `Event`/`WheelEvent`/`TouchEvent`/`Touch`/`TouchList`/
     // `MouseEvent`/`PointerEvent` constructors.
     install_event_classes(heap, global, &apis.gc_roots, id)?;
+    // `KeyboardEvent`/`FocusEvent`/`InputEvent`: the remaining UI
+    // Events (§5) constructors, linking to the `Event.prototype` the
+    // line above installed (see `bindings_keyboard_events`).
+    crate::bindings_keyboard_events::install_keyboard_events(heap, global, ContextId(id))?;
+    // `CustomEvent` constructor (+ a fallback `Event` on bare heaps;
+    // the engine's own `Event` above wins here — see `bindings_event`).
+    crate::bindings_event::install_event_ctors(heap, global, ContextId(id))?;
+    // `crypto` global: `getRandomValues`/`randomUUID` + the inert
+    // `crypto.subtle` stub (see `bindings_crypto`).
+    crate::bindings_crypto::install_crypto(heap, global, ContextId(id))?;
     // `DOMRect` constructor: backs `getBoundingClientRect` /
     // `getClientRects` rects and `new DOMRect()`.
     install_dom_rect(heap, global, &apis.gc_roots)?;
@@ -6131,6 +6209,21 @@ impl<'a> BindingRunner<'a> {
                 // Intervals live in the timers module; offer those first.
                 let ctx = self.apis.borrow().context_id();
                 if crate::bindings_timers::try_run_timer_task(self.heap, ctx, task) {
+                    return true;
+                }
+                // Idle callbacks ride the same timer heap under their own
+                // id base (see `bindings_idle`).
+                if crate::bindings_idle::try_run_idle_task(self.heap, ctx, task) {
+                    return true;
+                }
+                // `AbortSignal.timeout` pre-abort timers ride the same
+                // timer heap under their own id base (see `bindings_abort`).
+                if crate::bindings_abort::try_run_abort_task(self.heap, ctx, task) {
+                    return true;
+                }
+                // IndexedDB request dispatches ride the same timer heap
+                // under their own id base (see `bindings_idb`).
+                if crate::bindings_idb::try_run_idb_task(self.heap, ctx, task) {
                     return true;
                 }
                 let cb = self
@@ -6632,6 +6725,10 @@ pub fn pump_page_event_loop(vm: &mut Vm, ctx: u32) -> Vec<String> {
         el.run_until_idle(&mut runner);
         runner.take_errors()
     };
+    // Mutation-observer callbacks that queued records during the
+    // drained tasks: the spec's "notify mutation observers"
+    // checkpoint (see `bindings_mutation_obs`).
+    crate::bindings_mutation_obs::run_pending_mutation_callbacks(vm.heap_mut(), ContextId(ctx));
     errors.append(&mut apis.borrow_mut().task_errors);
     errors
 }
@@ -6667,6 +6764,10 @@ pub fn pump_page_event_loop_with_budget(
         (runner.take_errors(), drained)
     };
     let mut errors = errors;
+    // Mutation-observer flush: same "notify mutation observers"
+    // checkpoint as the full pump, run even when the budget ran out
+    // (queued records must not wait on unrelated pending tasks).
+    crate::bindings_mutation_obs::run_pending_mutation_callbacks(vm.heap_mut(), ContextId(ctx));
     errors.append(&mut apis.borrow_mut().task_errors);
     (errors, drained)
 }
@@ -6694,6 +6795,9 @@ pub fn drain_page_microtasks(vm: &mut Vm, ctx: u32) -> Vec<String> {
         el.drain_microtasks(&mut runner);
         runner.take_errors()
     };
+    // Mutation-observer flush at the between-scripts microtask
+    // checkpoint (see `bindings_mutation_obs`).
+    crate::bindings_mutation_obs::run_pending_mutation_callbacks(vm.heap_mut(), ContextId(ctx));
     errors.append(&mut apis.borrow_mut().task_errors);
     errors
 }
@@ -6894,7 +6998,7 @@ fn create_wrapper(
 /// `NativeError::OutOfMemory` anyway, so distinguishing document-gone
 /// there buys nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WrapError {
+pub(crate) enum WrapError {
     /// GC allocation failed.
     Alloc,
     /// The document was torn down mid-wrap.
@@ -6954,7 +7058,11 @@ fn children_cursor<'a>(doc: &'a Document, node: NodeId) -> impl Iterator<Item = 
 /// eagerly. Afterwards every wrapper reachable from `node` — ancestors
 /// via `parentNode`, descendants via `children` — has synced properties.
 /// All iterative: no recursion on tree depth.
-fn wrap_node(heap: &mut Heap, apis: &mut WebApis, node: NodeId) -> Result<Value, WrapError> {
+pub(crate) fn wrap_node(
+    heap: &mut Heap,
+    apis: &mut WebApis,
+    node: NodeId,
+) -> Result<Value, WrapError> {
     // The document node is never cache-wrapped: its JS identity is the
     // installed document wrapper, and a cache entry for it would be an
     // orphan — reachable only via `wrapper_cache`, swept during borrowed
@@ -9515,6 +9623,25 @@ fn wrap_event_with_proto(
         if let Some(key) = event.key.as_deref() {
             let key_val = Value::Str(heap.alloc_str(key)?);
             def(heap, obj, "key", key_val)?;
+        }
+        // Popstate `state` (HTML §7.11): only defined when the event
+        // carries the serialized state, so every non-popstate event
+        // keeps the base `Event` shape. The embedder's popstate
+        // dispatch populates it; `state_from_json` runs the same
+        // structured-clone stand-in read the `history.state` stub
+        // uses, so `event.state` deep-equals the pushed value.
+        if let Some(state_json) = event.state_json.as_deref() {
+            let state_val = match crate::bindings_storage::state_from_json(
+                heap,
+                &Some(state_json.to_owned()),
+            ) {
+                Ok(v) => v,
+                // Unreachable in practice (the text came from
+                // `state_to_json` in this crate); `null` is the
+                // defensive read, not a poisoned event build.
+                Err(_) => Value::Null,
+            };
+            def(heap, obj, "state", state_val)?;
         }
         def_native(heap, obj, "preventDefault", n_prevent_default)?;
         def_native(heap, obj, "stopPropagation", n_stop_propagation)?;
@@ -12169,6 +12296,18 @@ fn event_of(heap: &mut Heap, apis: &WebApis, v: Value) -> Result<dom::Event, Nat
     match heap.get_property(o, Wtf8::from_str("key")) {
         Some(p) if !p.value.is_undefined() && !p.value.is_null() => {
             event = event.with_key(arg_to_string(&mut *heap, p.value)?);
+        }
+        _ => {}
+    }
+    // `PopStateEvent.state` (HTML §7.11): a plain-object dispatch
+    // argument may carry a serialized-JSON `state` string (the
+    // embedder's popstate dispatch shape — the JSON text recorded at
+    // `pushState`/`replaceState` time). `undefined`/`null` mean "no
+    // state", matching the `key` handling above. The wrapper parses
+    // this into a JS value for the listener's `event.state` read.
+    match heap.get_property(o, Wtf8::from_str("state")) {
+        Some(p) if !p.value.is_undefined() && !p.value.is_null() => {
+            event = event.with_state_json(arg_to_string(&mut *heap, p.value)?);
         }
         _ => {}
     }
@@ -15048,6 +15187,14 @@ fn n_onload_set(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, N
     let (rc, node) = onload_receiver_node(heap, this)?;
     let v = args.first().copied().unwrap_or(Value::Undefined);
     snap_on_handler_set_node(&rc, node, v, "load", None)
+}
+
+fn n_onpopstate_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    snap_on_handler_get(heap, this, "popstate")
+}
+
+fn n_onpopstate_set(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    snap_on_handler_set(heap, this, args, "popstate")
 }
 
 /// The node whose `load` bucket the `onload` IDL attribute reads and

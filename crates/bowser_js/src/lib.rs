@@ -66,9 +66,16 @@ mod compiler;
 /// for it are wired in `bindings.rs`, after the transition hook.
 mod animation;
 mod bindings;
+/// `AbortController`/`AbortSignal` roots: each page context owns
+/// controller/signal objects whose `abort()` fans out to listeners
+/// (see `bindings_abort`).
+mod bindings_abort;
 /// `<canvas>` 2D context bindings: `getContext("2d")` records
 /// commands into the paint-side registry (see `bowser_paint::canvas`).
 mod bindings_canvas;
+/// `crypto.getRandomValues`/`randomUUID`: CSPRNG-backed WebCrypto
+/// surface over `bowser_net::crypto` (see `bindings_crypto`).
+mod bindings_crypto;
 /// `DOMParser.parseFromString`: parses HTML into a detached
 /// document and hands back descriptor objects reading from it (see
 /// `bindings_dom_parse`).
@@ -76,7 +83,34 @@ mod bindings_dom_parse;
 /// `TextEncoder`/`TextDecoder` per the WHATWG Encoding Standard, installed
 /// on the page global next to the URL bindings.
 mod bindings_encoding;
+/// `Event`/`CustomEvent` constructors producing the same wrapped-event
+/// object shape the DOM event machinery already uses
+/// (see `bindings_event`).
+mod bindings_event;
+/// IndexedDB throw-not-implemented stub surface: `indexedDB.open` /
+/// `deleteDatabase` hand back requests that always fail with a
+/// `NotSupportedError`-shaped error event (see `bindings_idb`).
+mod bindings_idb;
+/// `requestIdleCallback`/`cancelIdleCallback`: zero-delay one-shot
+/// timers on the shared timer heap, with an `IdleDeadline` object per
+/// fire (see `bindings_idle`).
+mod bindings_idle;
+/// `KeyboardEvent`/`FocusEvent`/`InputEvent`: the UI Events (§5)
+/// constructor trio completing the engine's event-constructor set
+/// (see `bindings_keyboard_events`).
+mod bindings_keyboard_events;
+/// `window.matchMedia` and the `MediaQueryList` objects it returns:
+/// live `matches`/`media` getters plus legacy and modern listener
+/// surfaces, re-evaluating the query through the css crate's own
+/// media-query parser (see `bindings_media`).
+mod bindings_media;
+/// `MutationObserver` over the DOM crate's record registry
+/// (see `bindings_mutation_obs`).
+mod bindings_mutation_obs;
 mod bindings_storage;
+/// Storage, history (including the [`JsHistoryOp`] queue drained by the
+/// embedder's tab mirror), and fetch-`Response` extensions.
+pub use bindings_storage::{JsHistoryOp, take_pending_history_ops};
 mod bindings_timers;
 mod bindings_url;
 /// Clock-at-read CSS Transitions engine for discrete properties

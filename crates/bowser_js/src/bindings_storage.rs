@@ -12,14 +12,16 @@
 //! * `history`: session history (`pushState` / `replaceState` / `back` /
 //!   `forward` / `go` / `length` / `state`). Navigation updates
 //!   `location.href` and the tab's base URL for coherence, but no document
-//!   is (re)loaded: wiring to the real tab history is future work.
+//!   is (re)loaded here: every mutation is also queued for the embedder
+//!   (see "Pending history ops" below).
 //!   `pushState` / `replaceState` store the state value serialized as JSON
 //!   (a v1 stand-in for structured clone) and enforce the same-origin
 //!   check on the URL argument. A top-level `undefined`/function/symbol
 //!   stores no JSON and reads back as `null`.
 //! * `location.assign(url)` (validates against the tab base URL, pushes a
 //!   stub-history entry) and `location.reload()` (stub no-op).
-//! * `json()`, `arrayBuffer()`, and `headers` on fetch `Response` objects.
+//! * `json()`, `arrayBuffer()`, `text()`, and `headers` on fetch `Response`
+//!   objects, plus `Headers.forEach` / `entries` / `keys` / `values`.
 //!
 //! # How the `Response` methods get there
 //!
@@ -32,20 +34,40 @@
 //! observe a `Response` that already carries `json()` / `arrayBuffer()` /
 //! `headers`. The enricher snapshots the body through the existing
 //! *synchronous* v1 `text()` into a hidden property; `json()` parses that
-//! snapshot with the small std-only parser below, and `arrayBuffer()`
-//! returns the snapshot bytes as a plain `Array` of numbers (there are no
-//! typed arrays in v1 yet).
+//! snapshot with the small std-only parser below, `arrayBuffer()` returns
+//! the same snapshot's UTF-8 bytes as a `Uint8Array` (built with
+//! [`uint8array_from_bytes`](crate::builtin_typedarray::uint8array_from_bytes)),
+//! and `text()` reads the snapshot verbatim (a fallback `text()` is
+//! installed when the wrapper arrived without one).
 //!
 //! `headers` is a real `Headers` wrapper with case-insensitive `get` /
-//! `has`, populated from the fetched response's header fields (read out
-//! of the fetch owner's response table through the hidden response
-//! handle).
+//! `has` plus `forEach` / `entries` / `keys` / `values`, populated from the
+//! fetched response's header fields (read out of the fetch owner's
+//! response table through the hidden response handle).
+//!
+//! # Pending history ops
+//!
+//! The stub history is authoritative for the page, but the embedder's tab
+//! keeps its own [`SessionHistory`](https://docs.rs/bowser_app). Every
+//! `pushState` / `replaceState` / `back` / `forward` / `go` records a
+//! [`JsHistoryOp`] in a per-context queue ([`take_pending_history_ops`]).
+//! The embedder drains that queue after each script task, converges its
+//! tab mirror (`bowser_app::tab_history`) onto the ops, and fires
+//! `popstate` for traversals that actually moved. The queue holds plain
+//! `String`s — no GC handles — so it is safe to keep across a collection.
 //!
 //! # Divergences from the web platform, v1
 //!
 //! * Storage is in-memory only; nothing is persisted to disk.
-//! * `json()` / `arrayBuffer()` are synchronous (like the existing v1
-//!   `text()`), instead of returning promises.
+//! * `json()` / `arrayBuffer()` / `text()` are synchronous (like the
+//!   existing v1 `text()`), instead of returning promises.
+//! * `arrayBuffer()` returns a `Uint8Array` view, not an `ArrayBuffer`
+//!   (there is no `ArrayBuffer`-returning native surface reachable from
+//!   this module); its bytes are the body snapshot's UTF-8 encoding, not
+//!   the raw wire bytes.
+//! * `Headers.entries` / `keys` / `values` return plain `Array`s instead of
+//!   iterator objects (the v1 `URLSearchParams` precedent); the contents
+//!   are still spec-ordered and `forEach` is spec-shaped.
 //! * `history.state` round-trips through JSON instead of structured clone:
 //!   `undefined`/functions/symbols become `null` in arrays and are dropped
 //!   from objects, non-finite numbers become `null`, and cyclic values
@@ -65,7 +87,7 @@ use std::rc::Rc;
 use bowser_url::Url;
 
 use crate::bindings::{ApiError, ContextId, WebApis, web_apis, with_temp_root};
-use crate::gc::{AllocError, Gc, Heap, object_kind};
+use crate::gc::{AllocError, Gc, Heap, PropKey, WellKnown, object_kind};
 use crate::value::{BigInt, NativeError, NativeFn, Object, ObjectKind, Property, Value};
 use crate::wtf8::Wtf8;
 
@@ -85,6 +107,13 @@ const KIND_KEY: &str = "\u{0}bowser:storage:kind";
 const BODY_KEY: &str = "\u{0}bowser:storage:body";
 /// Header-table handle on `Headers` wrappers.
 const HEADERS_KEY: &str = "\u{0}bowser:storage:headers";
+/// Snapshot copy of a `Headers` wrapper's entries, for iteration.
+///
+/// `forEach` / `entries` / `keys` / `values` read this rather than the
+/// per-thread table: a user callback can run arbitrary script (and thus
+/// install another context, or tear this one down), and holding a `STATE`
+/// borrow across a call into script is not allowed.
+const HEADERS_SNAPSHOT_KEY: &str = "\u{0}bowser:storage:headers-snapshot";
 /// Location object, stashed on the history object.
 const LOCATION_KEY: &str = "\u{0}bowser:storage:location";
 /// History object, stashed on the location object.
@@ -117,6 +146,48 @@ struct StubHistory {
     index: usize,
 }
 
+/// One history mutation the JS side already applied to its stub, queued for
+/// the embedder's tab mirror ([`crate::bindings_storage`]'s `bowser_app`
+/// half is `bowser_app::tab_history`).
+///
+/// Named `JsHistoryOp` (not `PendingHistoryOp`) so it cannot be confused
+/// with the app-side enum it is converted into; the shapes match field for
+/// field.
+///
+/// `url` is the entry URL the JS side resolved and serialized (absolute); a
+/// `None` URL means `pushState` / `replaceState` was called without one,
+/// which keeps the current entry's URL. `state_json` is `history.state`
+/// serialized at call time, `None` when the value serializes to nothing (a
+/// top-level `undefined`, function, or symbol) and reads back as `null`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsHistoryOp {
+    /// A queued `pushState`.
+    Push {
+        /// Resolved entry URL, or `None` to keep the current entry's URL.
+        url: Option<String>,
+        /// Serialized `history.state` for the new entry.
+        state_json: Option<String>,
+    },
+    /// A queued `replaceState`.
+    Replace {
+        /// Resolved entry URL, or `None` to keep the current entry's URL.
+        url: Option<String>,
+        /// Serialized `history.state` for the rewritten entry.
+        state_json: Option<String>,
+    },
+    /// A queued traversal. `delta` is the signed step (`back` is `-1`,
+    /// `forward` is `+1`, `go(n)` is `n`) relative to the index the stub was
+    /// on, *not* clamped: a traversal that clamps at an edge still reports
+    /// the requested delta, and `state_json` is the state of the entry the
+    /// page actually landed on.
+    Traverse {
+        /// Signed step: negative goes older, positive goes newer.
+        delta: i32,
+        /// Serialized `history.state` of the entry the page lands on.
+        state_json: Option<String>,
+    },
+}
+
 /// All state is plain data (`String`s, fn pointers, integer handles): no
 /// `Value` handles are retained, so there is nothing for the GC to trace.
 #[derive(Default)]
@@ -127,6 +198,8 @@ struct StorageState {
     session: HashMap<u32, Vec<(String, String)>>,
     /// Stub session history per context.
     history: HashMap<u32, StubHistory>,
+    /// History mutations not yet drained by the embedder, per context.
+    pending_history: HashMap<u32, Vec<JsHistoryOp>>,
     /// Original global `fetch` native per context (wrapped at install).
     orig_fetch: HashMap<u32, NativeFn>,
     /// `Headers` snapshots: (context, handle) -> entries.
@@ -138,6 +211,33 @@ thread_local! {
     static STATE: RefCell<StorageState> = RefCell::new(StorageState::default());
 }
 
+/// Drain the history mutations queued for `ctx`, oldest first.
+///
+/// The embedder (the tab's post-script convergence, `bowser_app::tab_history`)
+/// calls this after every script task that could have touched `history`:
+/// it applies each op to its [`SessionHistory`] mirror and forwards the
+/// resulting `popstate` dispatches to the page. Draining empties the queue
+/// (`std::mem::take`), so a caller that drains every task keeps it bounded.
+pub fn take_pending_history_ops(ctx: u32) -> Vec<JsHistoryOp> {
+    STATE.with(|s| {
+        s.borrow_mut()
+            .pending_history
+            .remove(&ctx)
+            .unwrap_or_default()
+    })
+}
+
+/// Queue one history mutation for `ctx` (embedder-side bookkeeping).
+fn record_history_op(ctx: u32, op: JsHistoryOp) {
+    STATE.with(|s| {
+        s.borrow_mut()
+            .pending_history
+            .entry(ctx)
+            .or_default()
+            .push(op);
+    });
+}
+
 /// Drop per-context storage state (call when the tab closes).
 // Awaiting app page-VM integration: called from `bindings::remove_context`
 // once the app instantiates a page VM.
@@ -147,6 +247,7 @@ pub fn remove_storage_context(ctx: ContextId) {
         let mut st = s.borrow_mut();
         st.session.remove(&ctx.0);
         st.history.remove(&ctx.0);
+        st.pending_history.remove(&ctx.0);
         st.orig_fetch.remove(&ctx.0);
         st.resp_headers.retain(|(c, _), _| *c != ctx.0);
     });
@@ -560,6 +661,18 @@ fn ensure_history(ctx: u32) {
     });
 }
 
+/// `history.state` of the entry the stub currently sits on, serialized. The
+/// queue records this for traversals: the embedder's mirror needs the state
+/// the page lands on, and the stub keeps the JSON but no `Value` handle.
+fn history_current_state_json(ctx: u32) -> Option<String> {
+    STATE.with(|s| {
+        let st = s.borrow();
+        let h = st.history.get(&ctx)?;
+        h.entries.get(h.index)?.state_json.clone()
+    })
+}
+
+/// The current index and entry count (`(0, 1)` before the first use).
 fn history_index_len(ctx: u32) -> (usize, usize) {
     STATE.with(|s| {
         s.borrow()
@@ -655,6 +768,13 @@ fn n_history_back(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value
     ensure_history(ctx);
     let (index, _) = history_index_len(ctx);
     history_go_to(heap, ctx, obj, index.saturating_sub(1))?;
+    record_history_op(
+        ctx,
+        JsHistoryOp::Traverse {
+            delta: -1,
+            state_json: history_current_state_json(ctx),
+        },
+    );
     Ok(Value::Undefined)
 }
 
@@ -668,6 +788,13 @@ fn n_history_forward(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Va
         obj,
         index.saturating_add(1).min(len.saturating_sub(1)),
     )?;
+    record_history_op(
+        ctx,
+        JsHistoryOp::Traverse {
+            delta: 1,
+            state_json: history_current_state_json(ctx),
+        },
+    );
     Ok(Value::Undefined)
 }
 
@@ -696,6 +823,15 @@ fn n_history_go(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, N
     let (index, len) = history_index_len(ctx);
     let target = (index as i64 + delta).clamp(0, len.saturating_sub(1) as i64) as usize;
     history_go_to(heap, ctx, obj, target)?;
+    // The op reports the requested delta (the embedder clamps against its own
+    // mirror, exactly as the stub just did) and the landed-on entry's state.
+    record_history_op(
+        ctx,
+        JsHistoryOp::Traverse {
+            delta: i32::try_from(delta).unwrap_or(if delta < 0 { i32::MIN } else { i32::MAX }),
+            state_json: history_current_state_json(ctx),
+        },
+    );
     Ok(Value::Undefined)
 }
 
@@ -757,6 +893,24 @@ fn history_set_state(
     } else {
         history_replace(ctx, url.as_ref(), state_json.clone());
     }
+    // Queue the mutation for the embedder's tab mirror. The URL is the
+    // resolved, serialized entry URL (absolute); `None` keeps the current
+    // entry's URL, per the spec.
+    let resolved_url = url.as_ref().map(Url::serialize);
+    record_history_op(
+        ctx,
+        if push {
+            JsHistoryOp::Push {
+                url: resolved_url,
+                state_json: state_json.clone(),
+            }
+        } else {
+            JsHistoryOp::Replace {
+                url: resolved_url,
+                state_json: state_json.clone(),
+            }
+        },
+    );
     if let Some(u) = &url {
         // pushState/replaceState update the URL without navigating.
         reflect_url(heap, ctx, history_obj, u)?;
@@ -793,7 +947,10 @@ fn history_replace(ctx: u32, url: Option<&Url>, state_json: Option<String>) {
 /// Restore `history.state` from a stored entry: the JSON round-trip the
 /// module docs promise. `None` (a top-level `undefined`, function, or
 /// symbol) reads back as `null`.
-fn state_from_json(heap: &mut Heap, json: &Option<String>) -> Result<Value, NativeError> {
+pub(crate) fn state_from_json(
+    heap: &mut Heap,
+    json: &Option<String>,
+) -> Result<Value, NativeError> {
     match json {
         None => Ok(Value::Null),
         Some(s) => {
@@ -981,6 +1138,13 @@ fn json_escape_str(s: &Wtf8) -> String {
             u if u < 0x20 || (0xd800..0xe000).contains(&u) => {
                 out.push_str(&format!("\\u{u:04x}"));
             }
+            // U+2028/U+2029 are JSON-legal in strings but JS line
+            // terminators: escape them (ECMA-404 leaves the serializers
+            // free, and ECMAScript's `QuoteJSONString` escapes both) so
+            // serialized state can round-trip through string-literal
+            // embedding (the `popstate` dispatch quotes the JSON document
+            // it stamps on the event).
+            0x2028 | 0x2029 => out.push_str(&format!("\\u{u:04x}")),
             u => out.push(char::from_u32(u as u32).expect("bmp unit decodes")),
         }
         i += 1;
@@ -1111,6 +1275,11 @@ fn n_enrich_response(heap: &mut Heap, _this: Value, args: &[Value]) -> Result<Va
     }
     def_native_here(heap, r, "json", n_resp_json)?;
     def_native_here(heap, r, "arrayBuffer", n_resp_array_buffer)?;
+    // Fallback text(): only when the wrapper arrived without one, so the
+    // ordinary fetch path's own text() (bindings.rs) is never shadowed.
+    if heap.get_property(r, Wtf8::from_str("text")).is_none() {
+        def_native_here(heap, r, "text", n_resp_text_snapshot)?;
+    }
     // Real headers from the fetch owner's response table, looked up by
     // the hidden response handle.
     let ctx = ctx_of(heap, Value::Object(r)).unwrap_or(0);
@@ -1183,28 +1352,49 @@ fn n_resp_json(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, N
     json_to_value(heap, &parsed).map_err(|_| oom())
 }
 
-/// `Response.arrayBuffer()`: v1 has no typed arrays, so the bytes come
-/// back as a plain `Array` of numbers (documented divergence).
+/// The realm's `%Uint8Array.prototype%`, resolved through the intrinsic
+/// constructor table (this module never receives a global handle). `Null`
+/// when builtins are not installed (hand-built heaps in tests): the view is
+/// still structurally a `Uint8Array`, just without the prototype methods.
+fn uint8_prototype(heap: &Heap) -> Value {
+    heap.typed_array_ctors[crate::builtin_reflect_proxy::UINT8_ETYPE]
+        .and_then(|ctor| heap.get_property(ctor, Wtf8::from_str("prototype")))
+        .map(|p| p.value)
+        .filter(|v| matches!(v, Value::Object(_)))
+        .unwrap_or(Value::Null)
+}
+
+/// `Response.arrayBuffer()`: the body snapshot's UTF-8 bytes as a
+/// `Uint8Array` view.
+///
+/// The snapshot is the same string `json()` and `text()` read (taken by the
+/// enricher through the fetch owner's synchronous v1 `text()`), so
+/// `arrayBuffer()` agrees with them byte for byte. The spec resolves with an
+/// `ArrayBuffer`; this module has no `ArrayBuffer`-returning native surface
+/// to hand back, and the brief's sibling bindings (`TextEncoder.encode`)
+/// return views, so a `Uint8Array` it is (see the module docs).
 fn n_resp_array_buffer(
     heap: &mut Heap,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, NativeError> {
     let body = response_body(heap, this, "arrayBuffer")?;
-    let arr = heap
-        .alloc_object(Object::new(ObjectKind::Array))
-        .map_err(|_| oom())?;
-    for (i, b) in body.as_bytes().iter().enumerate() {
-        raw_def(heap, arr, &i.to_string(), Value::Int(i32::from(*b))).map_err(|_| oom())?;
-    }
-    raw_def(
-        heap,
-        arr,
-        "length",
-        Value::Int(i32::try_from(body.len()).unwrap_or(i32::MAX)),
-    )
-    .map_err(|_| oom())?;
-    Ok(Value::Object(arr))
+    let proto = uint8_prototype(heap);
+    crate::builtin_typedarray::uint8array_from_bytes(heap, body.as_bytes(), proto)
+}
+
+/// `Response.text()`: the body snapshot verbatim.
+///
+/// Installed by the enricher only when the wrapper arrived without a
+/// `text()` of its own (the ordinary `fetch` path builds one in
+/// `bindings.rs`), so this never shadows the real method.
+fn n_resp_text_snapshot(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let body = response_body(heap, this, "text")?;
+    heap.alloc_str(&body).map(Value::Str).map_err(|_| oom())
 }
 
 // ---------------------------------------------------------------------------
@@ -1222,7 +1412,7 @@ fn new_headers_object(
         let mut st = s.borrow_mut();
         let h = st.next_header_handle;
         st.next_header_handle = h.wrapping_add(1);
-        st.resp_headers.insert((ctx, h), headers);
+        st.resp_headers.insert((ctx, h), headers.clone());
         h
     });
     let obj = heap
@@ -1230,9 +1420,205 @@ fn new_headers_object(
         .map_err(|_| oom())?;
     def_data(heap, obj, CTX_KEY, Value::Int(ctx as i32))?;
     def_data(heap, obj, HEADERS_KEY, Value::Int(handle as i32))?;
+    // Frozen iteration snapshot: pair arrays in insertion order. Stored on
+    // the wrapper so the iteration methods never hold a `STATE` borrow
+    // across a callback (the snapshot cannot be mutated from script).
+    let snapshot = headers_snapshot_value(heap, &headers)?;
+    with_temp_root(heap, snapshot, |heap| {
+        def_data(heap, obj, HEADERS_SNAPSHOT_KEY, snapshot)
+    })?;
     def_native_here(heap, obj, "get", n_headers_get)?;
     def_native_here(heap, obj, "has", n_headers_has)?;
+    // Iteration: per Fetch, `entries` doubles as `[Symbol.iterator]`; the
+    // module docs cover the plain-Array-result divergence (arrays are
+    // iterable over pair arrays, so destructuring works).
+    def_native_here(heap, obj, "forEach", n_headers_for_each)?;
+    def_native_here(heap, obj, "entries", n_headers_entries)?;
+    def_native_here(heap, obj, "keys", n_headers_keys)?;
+    def_native_here(heap, obj, "values", n_headers_values)?;
+    // Same function object for `values` and `[Symbol.iterator]` (Fetch:
+    // entries is the default). Real well-known symbol key, same
+    // attributes as the NodeList iterator install in bindings.rs.
+    let entries_fn = native_object(heap, n_headers_iter).map_err(|_| oom())?;
+    with_temp_root(heap, entries_fn, |heap| {
+        let iterator_sym = heap.well_known_symbol(WellKnown::Iterator)?;
+        heap.define_property_key(
+            obj,
+            PropKey::Symbol(iterator_sym),
+            Property {
+                value: entries_fn,
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        )
+    })
+    .map_err(|_| oom())?;
     Ok(Value::Object(obj))
+}
+
+/// An `Array`-kind object holding `items` (null prototype, indexed
+/// properties plus `length`), the v1 stand-in for iterator results —
+/// the same shape `bindings_url`'s `URLSearchParams.keys()` uses.
+fn array_of(heap: &mut Heap, items: &[Value]) -> Result<Value, NativeError> {
+    let arr = heap
+        .alloc_object(Object::new(ObjectKind::Array))
+        .map_err(|_| oom())?;
+    with_temp_root(
+        heap,
+        Value::Object(arr),
+        |heap| -> Result<(), NativeError> {
+            for (i, v) in items.iter().enumerate() {
+                def_data(heap, arr, &i.to_string(), *v)?;
+            }
+            def_data(
+                heap,
+                arr,
+                "length",
+                Value::Int(i32::try_from(items.len()).unwrap_or(i32::MAX)),
+            )
+        },
+    )?;
+    Ok(Value::Object(arr))
+}
+
+/// Snapshot value for a `Headers` wrapper: an `Array` of `[name, value]`
+/// `Array`s, in insertion order. Stored on the wrapper so iteration never
+/// has to hold a `STATE` borrow across a script callback.
+fn headers_snapshot_value(
+    heap: &mut Heap,
+    headers: &[(String, String)],
+) -> Result<Value, NativeError> {
+    let pairs = heap
+        .alloc_object(Object::new(ObjectKind::Array))
+        .map_err(|_| oom())?;
+    with_temp_root(
+        heap,
+        Value::Object(pairs),
+        |heap| -> Result<(), NativeError> {
+            for (i, (name, value)) in headers.iter().enumerate() {
+                let name_v = Value::Str(heap.alloc_str(name).map_err(|_| oom())?);
+                let value_v = Value::Str(heap.alloc_str(value).map_err(|_| oom())?);
+                let pair = array_of(heap, &[name_v, value_v])?;
+                def_data(heap, pairs, &i.to_string(), pair)?;
+            }
+            def_data(
+                heap,
+                pairs,
+                "length",
+                Value::Int(i32::try_from(headers.len()).unwrap_or(i32::MAX)),
+            )
+        },
+    )?;
+    Ok(Value::Object(pairs))
+}
+
+/// Validate a `Headers` receiver and return its iteration snapshot: the
+/// `(name, value)` string pairs in insertion order, plus the wrapper object.
+type HeaderPairs = (Gc<Object>, Vec<(Value, Value)>);
+
+fn headers_snapshot(heap: &Heap, this: Value, method: &str) -> Result<HeaderPairs, NativeError> {
+    // Same receiver rules as `get`/`has` (context + header handle).
+    headers_target(heap, this, method)?;
+    let Value::Object(obj) = this else {
+        return Err(err_type(format!("Headers.{method}: invalid receiver")));
+    };
+    let snapshot = match heap
+        .get_property(obj, Wtf8::from_str(HEADERS_SNAPSHOT_KEY))
+        .map(|p| p.value)
+    {
+        Some(Value::Object(o)) => o,
+        _ => return Err(err_type(format!("Headers.{method}: invalid receiver"))),
+    };
+    let len = to_index(
+        heap,
+        heap.get_property(snapshot, Wtf8::from_str("length"))
+            .map(|p| p.value)
+            .unwrap_or(Value::Undefined),
+    );
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let Some(Value::Object(pair)) = heap
+            .get_property(snapshot, Wtf8::from_str(&i.to_string()))
+            .map(|p| p.value)
+        else {
+            continue;
+        };
+        let slot = |idx: &str| {
+            heap.get_property(pair, Wtf8::from_str(idx))
+                .map(|p| p.value)
+                .unwrap_or(Value::Undefined)
+        };
+        out.push((slot("0"), slot("1")));
+    }
+    Ok((obj, out))
+}
+
+/// `Headers.forEach(callback, thisArg)`: `callback(value, name, headers)`
+/// per Fetch §6.2 (value first), in insertion order.
+fn n_headers_for_each(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let (obj, entries) = headers_snapshot(heap, this, "forEach")?;
+    let callback = args.first().copied().unwrap_or(Value::Undefined);
+    if !crate::builtin_object_array::is_callable(heap, callback) {
+        return Err(err_type("Headers.forEach: callback is not callable"));
+    }
+    let this_arg = args.get(1).copied().unwrap_or(Value::Undefined);
+    let headers_val = Value::Object(obj);
+    for (name, value) in entries {
+        crate::builtin_object_array::call_function(
+            heap,
+            callback,
+            this_arg,
+            &[value, name, headers_val],
+        )?;
+    }
+    Ok(Value::Undefined)
+}
+
+/// `Headers.entries()`: `[[name, value], …]` in insertion order. A plain
+/// `Array` rather than an iterator object (see the module docs); arrays are
+/// iterable, so `for (const [k, v] of headers)` works.
+fn n_headers_entries(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let (_, entries) = headers_snapshot(heap, this, "entries")?;
+    let pairs = heap
+        .alloc_object(Object::new(ObjectKind::Array))
+        .map_err(|_| oom())?;
+    with_temp_root(
+        heap,
+        Value::Object(pairs),
+        |heap| -> Result<(), NativeError> {
+            for (i, (name, value)) in entries.iter().enumerate() {
+                let pair = array_of(heap, &[*name, *value])?;
+                def_data(heap, pairs, &i.to_string(), pair)?;
+            }
+            def_data(
+                heap,
+                pairs,
+                "length",
+                Value::Int(i32::try_from(entries.len()).unwrap_or(i32::MAX)),
+            )
+        },
+    )?;
+    Ok(Value::Object(pairs))
+}
+
+/// `Headers.keys()`: header names in insertion order.
+fn n_headers_keys(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let (_, entries) = headers_snapshot(heap, this, "keys")?;
+    let names: Vec<Value> = entries.into_iter().map(|(name, _)| name).collect();
+    array_of(heap, &names)
+}
+
+/// `Headers.values()`: header values in insertion order.
+fn n_headers_values(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let (_, entries) = headers_snapshot(heap, this, "values")?;
+    let values: Vec<Value> = entries.into_iter().map(|(_, value)| value).collect();
+    array_of(heap, &values)
+}
+
+/// `Headers.prototype[Symbol.iterator]`: `entries()`, per Fetch.
+fn n_headers_iter(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    n_headers_entries(heap, this, _args)
 }
 
 fn headers_target(heap: &Heap, this: Value, method: &str) -> Result<(u32, u32), NativeError> {
@@ -1597,11 +1983,43 @@ mod tests {
         BindingRunner, InvokeError, JsInvoker, install_web_apis, poll_fetch_completions,
     };
     use crate::event_loop::{Clock, EventLoop, FakeClock};
+    use crate::value::TypedArrayKind;
     use bowser_dom::Document;
 
     #[derive(Default)]
     struct RecInvoker {
         calls: RefCell<Vec<(Value, Vec<Value>)>>,
+    }
+
+    /// Bytes behind a `Uint8Array`-shaped value (the `arrayBuffer()`
+    /// result). The fixture's hand-built heap has no `%Uint8Array.prototype%`,
+    /// so `length`/index reads do not resolve through accessors; decode
+    /// the view's own span instead.
+    fn uint8_bytes(fx: &Fx, v: Value) -> Vec<u8> {
+        let Value::Object(o) = v else {
+            panic!("not an object: {v:?}");
+        };
+        let ObjectKind::TypedArrayView {
+            buffer,
+            byte_offset,
+            len_elems,
+            etype: TypedArrayKind::Uint8,
+        } = object_kind(o)
+        else {
+            panic!("not a Uint8Array view: {:?}", object_kind(o));
+        };
+        // `alloc_uint8_view` validates the span; these reads cannot
+        // go out of bounds.
+        let full = fx_bytes(fx, buffer);
+        full[byte_offset as usize..(byte_offset + len_elems) as usize].to_vec()
+    }
+
+    /// Byte store of an `ArrayBuffer`, for `uint8_bytes`.
+    fn fx_bytes(fx: &Fx, buf: Gc<Object>) -> Vec<u8> {
+        fx.heap
+            .object_bytes(buf)
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default()
     }
 
     impl JsInvoker for RecInvoker {
@@ -2191,12 +2609,7 @@ mod tests {
         let mut fx = setup("http://example.com/");
         let r = response_with_body(&mut fx, "AB", "arrayBuffer", n_resp_array_buffer);
         let v = call!(fx, r, "arrayBuffer", []).unwrap();
-        let Value::Object(ao) = v else {
-            panic!("arrayBuffer() did not return an object");
-        };
-        assert_eq!(prop(&fx, Value::Object(ao), "length"), Value::Int(2));
-        assert_eq!(prop(&fx, Value::Object(ao), "0"), Value::Int(65));
-        assert_eq!(prop(&fx, Value::Object(ao), "1"), Value::Int(66));
+        assert_eq!(uint8_bytes(&fx, v), b"AB".to_vec());
     }
 
     // -- Headers ------------------------------------------------------------
@@ -2271,10 +2684,7 @@ mod tests {
         assert_eq!(prop(&fx, Value::Object(ao), "0"), Value::Int(1));
         // arrayBuffer() exposes the snapshot bytes.
         let ab = call!(fx, r, "arrayBuffer", []).unwrap();
-        let Value::Object(bo) = ab else {
-            panic!("expected array");
-        };
-        assert_eq!(prop(&fx, Value::Object(bo), "length"), Value::Int(5));
+        assert_eq!(uint8_bytes(&fx, ab), b"[1,2]".to_vec());
         // headers is present (the fixture's handle is not registered in
         // the response table, so no headers resolve here; the end-to-end
         // test below covers the real-headers path).
@@ -2418,10 +2828,7 @@ mod tests {
         let ct = call!(fx, headers, "get", [s(&mut fx, "content-type")]).unwrap();
         assert_eq!(str_of(&fx, ct), "application/json");
         let ab = call!(fx, resp_val, "arrayBuffer", []).unwrap();
-        let Value::Object(ao) = ab else {
-            panic!("expected array");
-        };
-        assert_eq!(prop(&fx, Value::Object(ao), "length"), Value::Int(11));
+        assert_eq!(uint8_bytes(&fx, ab), b"{\"ok\":true}".to_vec());
         // The pre-existing surface is untouched.
         assert_eq!(prop(&fx, resp_val, "status"), Value::Int(200));
         assert_eq!(prop(&fx, resp_val, "ok"), Value::Bool(true));
