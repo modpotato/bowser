@@ -377,6 +377,60 @@ pub(crate) fn set_new_target(v: Option<Value>) -> Option<Value> {
     NEW_TARGET.with(|c| c.replace(v))
 }
 
+/// The realm's `%AggregateError.prototype%` snapshot for the
+/// `AggregateError` constructor's no-`new.target` path.
+///
+/// The seven standard error prototypes live in [`Heap`] fields; the
+/// `AggregateError` one is VM-owned — snapshotted off the freshly
+/// installed global by `install_vm_intrinsics` (no user code has run
+/// between the install and here, so the binding is the tamper-free
+/// intrinsic) and held in [`Intrinsics`] (a traced root) for the
+/// realm's life, the same ownership split as the promise and generator
+/// prototypes. `None` when no VM is active (direct native dispatch on
+/// a bare heap): there is no realm to consult, so the caller's null
+/// fallback applies — mirroring `function_constructor`'s
+/// `heap.function_prototype` fallback shape.
+pub(crate) fn active_aggregate_error_prototype() -> Option<Gc<Object>> {
+    with_active(|interp| interp.intrinsics.aggregate_error_prototype).flatten()
+}
+
+/// Iterate `iterable` through the full engine iterator protocol from a
+/// builtin native — the shared body for `AggregateError`'s `errors`
+/// argument (spec `IterableToList`): arrays keep the index fast path
+/// (bailing to `@@iterator` when a non-default one is installed),
+/// strings iterate UTF-16 code units, and generators, `Set`s, and plain
+/// iterator objects run through `next()`. The index handed to `f` is
+/// the engine's running iterator index (UTF-16 units for strings), so
+/// callers building a dense output list must keep their own counter.
+///
+/// Borrows go through [`with_active`] exactly like [`vm_call`] does; the
+/// fail-closed shapes mirror [`reenter_call`]: without an active VM
+/// there is no protocol machinery to drive, and a `vm_call` closure on
+/// the stack cannot lend the live interpreter borrow — both surface as
+/// `TypeError` instead of aliasing. A JS throw from a `next()` step
+/// preserves the thrown value's identity.
+pub(crate) fn for_each_element(
+    heap: &mut Heap,
+    iterable: Value,
+    mut f: impl FnMut(&mut Heap, usize, Value) -> Result<(), NativeError>,
+) -> Result<(), NativeError> {
+    if ACTIVE.with(|c| c.get()).is_null() {
+        return Err(NativeError::TypeError(
+            "cannot iterate a value outside the VM".into(),
+        ));
+    }
+    if CLOSURE_DEPTH.with(|d| d.get()) {
+        return Err(NativeError::TypeError(
+            "re-entrant iteration from inside a VM accessor".into(),
+        ));
+    }
+    // The derived borrow is used only for this call, so nested re-entry
+    // from user `next()` code (which runs on the bytecode loop, not
+    // through `vm_call`) comes back through this same choke point.
+    with_active(|interp| interp.each_element(heap, iterable, |_, heap, i, v| f(heap, i, v)))
+        .expect("ACTIVE checked non-null above")
+}
+
 /// RAII guard restoring [`ACTIVE`] on drop (used by tests that drive
 /// [`Interp`] without going through [`Interp::call_native`]).
 struct ActiveGuard {
@@ -1374,6 +1428,17 @@ struct TimerRec {
 struct Intrinsics {
     promise_prototype: Gc<Object>,
     generator_prototype: Gc<Object>,
+    /// `%AggregateError.prototype%`: snapshotted off the freshly
+    /// installed `global.AggregateError` at install time (see
+    /// [`active_aggregate_error_prototype`]) — nothing user-authored
+    /// has run between the builtin install and here, so the binding is
+    /// the tamper-free intrinsic. The `AggregateError` prototype cannot
+    /// follow the seven standard error prototypes into their
+    /// [`Heap`] fields (those live behind the builtin-module boundary
+    /// this struct's owner cannot edit), so it is held here exactly
+    /// like the promise and generator prototypes; `None` for a bare
+    /// heap with no `AggregateError` installed.
+    aggregate_error_prototype: Option<Gc<Object>>,
     /// The compiler's hidden intrinsics (`#arr_append`, `#construct`, …), held
     /// off the global object: `load_name` resolves them here before the
     /// global fallback, so user code cannot observe, overwrite, or delete
@@ -2158,6 +2223,9 @@ unsafe impl Trace for Intrinsics {
     fn trace(&self, t: &mut Tracer) {
         t.mark_object(self.promise_prototype);
         t.mark_object(self.generator_prototype);
+        if let Some(g) = self.aggregate_error_prototype {
+            t.mark_object(g);
+        }
         t.mark_object(self.eval_fn);
         for f in self.hidden.values() {
             t.mark_object(*f);
@@ -14444,21 +14512,71 @@ impl Interp {
         }
     }
 
-    /// The `Promise.any` rejection when every element rejected: a plain
-    /// `Error` carrying the collected `errors` array (v1: not a real
-    /// `AggregateError`, which does not exist yet).
+    /// The `Promise.any` rejection when every element rejected (spec
+    /// 27.2.4.1.3): a real `AggregateError` whose `errors` array holds
+    /// the rejection reasons in element-index order (the `all`/`any`
+    /// combinator state already stores each element at its own index,
+    /// which is the spec's "iteration order" for `Promise.any`). The
+    /// array object is the results array itself, shared by reference —
+    /// the object identity the rejection handler observes is the same
+    /// one the engine collected into, matching every other combinator
+    /// (`all` fulfills with its results array directly).
+    ///
+    /// The `message` ("All promises were rejected") is a deliberate
+    /// divergence from spec: the spec's aggregate rejection carries no
+    /// message. Chrome also installs one; keeping the engine's existing
+    /// client-visible message preserves every
+    /// `e.message`-reading consumer (and the engine's own tests)
+    /// unchanged by the type upgrade.
     fn aggregate_rejection(&mut self, heap: &mut Heap, errors: Gc<Object>) -> Value {
-        let err = self.make_error(heap, "Error", "All promises were rejected");
-        if let Value::Object(e) = err {
-            let b = heap.protect(err);
-            let _ = heap.define_property(
-                e,
+        let proto = self
+            .intrinsics
+            .aggregate_error_prototype
+            .or(heap.error_prototype)
+            .map(Value::Object)
+            .unwrap_or(Value::Null);
+        let err = match heap.alloc_object(Object {
+            kind: ObjectKind::Ordinary,
+            prototype: proto,
+            ..Default::default()
+        }) {
+            Ok(o) => o,
+            Err(_) => {
+                self.fatal = Some(Fatal::Oom);
+                return Value::Undefined;
+            }
+        };
+        let base = heap.protect(Value::Object(err));
+        let result = (|| -> Result<(), NativeError> {
+            let msg = heap.alloc_str("All promises were rejected")?;
+            heap.define_property(
+                err,
+                Wtf8::from_str("message"),
+                Property::data(Value::Str(msg)),
+            )?;
+            // Specification attr for `errors`: writable, non-enumerable,
+            // configurable (CreateNonEnumerableDataPropertyOrThrow).
+            heap.define_property(
+                err,
                 Wtf8::from_str("errors"),
-                Property::data(Value::Object(errors)),
-            );
-            heap.release_temp(b);
+                Property {
+                    value: Value::Object(errors),
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            )?;
+            Ok(())
+        })();
+        heap.release_temp(base);
+        if result.is_err() {
+            // Allocation failure mid-build (message string or property
+            // define): no usable error object, so latch the fatal the
+            // way `make_error` does on an allocation failure.
+            self.fatal = Some(Fatal::Oom);
+            return Value::Undefined;
         }
-        err
+        Value::Object(err)
     }
 
     /// `{status, value|reason}` record for `allSettled`.
@@ -16021,9 +16139,28 @@ fn install_vm_intrinsics_inner(
         Ok(hidden)
     })?;
 
+    // -- AggregateError prototype snapshot ---------------------------------
+    // The `AggregateError` constructor installed by
+    // `builtin_error_function::install` on the global cannot stash its
+    // prototype in a `Heap` error-prototype field (those live behind
+    // the builtin-module boundary), so the VM snapshots it here,
+    // before any user code has run: the binding still holds the fresh
+    // intrinsic, making this tamper-equivalent to reading a `Heap`
+    // field. Held in `Intrinsics` (a traced root) for the realm's life.
+    let aggregate_error_prototype = get_own(heap, global, Wtf8::from_str("AggregateError"))
+        .and_then(|f| match f {
+            Value::Object(ctor) => heap.get_property(ctor, Wtf8::from_str("prototype")),
+            _ => None,
+        })
+        .and_then(|p| match p.value {
+            Value::Object(o) => Some(o),
+            _ => None,
+        });
+
     Ok(Intrinsics {
         promise_prototype: promise_proto,
         generator_prototype,
+        aggregate_error_prototype,
         hidden,
         eval_fn,
     })
@@ -17108,6 +17245,7 @@ mod tests {
             Intrinsics {
                 promise_prototype: dummy,
                 generator_prototype: dummy,
+                aggregate_error_prototype: None,
                 hidden: HashMap::new(),
                 eval_fn: dummy,
             },

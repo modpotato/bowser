@@ -1,12 +1,17 @@
 //! `Error` family and `Function` builtins.
 //!
 //! Installs `Error` (plus `EvalError`, `RangeError`, `ReferenceError`,
-//! `SyntaxError`, `TypeError`, `URIError`) and `Function` on the global
-//! object via [`install`]. The seven error prototypes and
-//! `%Function.prototype%` are stashed in [`Heap`] fields (traced as roots),
-//! following the sibling `builtin_object_array` convention: native
-//! constructors look their prototype up on the heap because [`NativeFn`]
-//! receives no callee and no `new.target`.
+//! `SyntaxError`, `TypeError`, `URIError`, the ES2021 `AggregateError`,
+//! and the explicit-resource-management `SuppressedError`) and `Function`
+//! on the global object via [`install`]. The eight `Heap`-field error
+//! prototypes and `%Function.prototype%` follow the sibling
+//! `builtin_object_array` convention: native constructors look their
+//! prototype up on the heap because [`NativeFn`] receives no callee and
+//! no `new.target`. `%AggregateError.prototype%` is the exception — this
+//! module cannot add `Heap` fields, so the VM snapshots it off the fresh
+//! global at install time (see
+//! [`active_aggregate_error_prototype`](crate::vm::active_aggregate_error_prototype)),
+//! which is tamper-equivalent because no user code has run yet.
 //!
 //! `JSON` and `Math` are intentionally *not* here: they already live in
 //! `crate::builtin_string_number`.
@@ -42,7 +47,14 @@
 //!   only when constructed with one, and inherit `name` from their
 //!   prototype; no call-stack is captured.
 //! - **No `new.target` distinction.** `Error("x")` and `new Error("x")`
-//!   both take the construct path.
+//!   both take the construct path. `AggregateError` is the family
+//!   exception: it resolves its instance prototype from
+//!   `new.target.prototype` first (spec
+//!   `OrdinaryCreateFromConstructor`), so `class X extends
+//!   AggregateError` and `Reflect.construct` build on the derived
+//!   prototype — the same shape as `function_constructor`. The plain
+//!   call path still falls back to the realm's
+//!   `%AggregateError.prototype%` snapshot.
 //! - **Install order.** Links to `%Object.prototype%` are made
 //!   opportunistically: if the object worker has not installed yet, the new
 //!   prototypes temporarily chain to `null`.
@@ -58,8 +70,8 @@
 //! error object across the message-string allocation.
 
 use crate::builtin_object_array::{
-    call_function, get_arg, get_length, get_own, get_prop, is_callable, num, to_length,
-    to_string_js, to_string_js_str, walk_proto_chain,
+    call_function, get_arg, get_length, get_own, get_prop, has_prop, is_callable, new_array, num,
+    set_idx, to_length, to_string_js, to_string_js_str, walk_proto_chain,
 };
 use crate::builtin_reflect_proxy::{get_prop_chain, new_native_constructor};
 use crate::builtin_string_number::{define_native, new_native_function};
@@ -67,7 +79,7 @@ use crate::gc::{Gc, Heap};
 use crate::value::{
     AccessorProp, NativeError, NativeFn, Object, ObjectKind, Property, ShapeId, Value,
 };
-use crate::vm::active_new_target;
+use crate::vm::{active_aggregate_error_prototype, active_new_target, for_each_element};
 use crate::wtf8::{Wtf8, Wtf8Buf};
 
 // ---------------------------------------------------------------------------
@@ -212,6 +224,150 @@ error_constructor!(syntax_error_constructor, syntax_error_prototype);
 error_constructor!(type_error_constructor, type_error_prototype);
 error_constructor!(uri_error_constructor, uri_error_prototype);
 
+/// `AggregateError(errors, message?, options?)` (ECMA-262 20.5.7.1, the
+/// ES2021 aggregate error type). The spec's build order is kept
+/// observable: the `errors` iterable is converted first, then the
+/// message is stringified, then the properties install in the order
+/// `message`, `errors`, `cause` (`InstallErrorCause` last, so a
+/// throwing message `ToString` skips the `options` read entirely).
+/// `errors` is a fresh dense `Array` copy of the iterable in iteration
+/// order; `message` lands only when the second argument is present and
+/// not `undefined` (the [`error_construct`] convention); `cause` only
+/// when the third argument is an object with a `HasProperty` `cause`.
+///
+/// The instance's `[[Prototype]]` comes from `new.target.prototype`
+/// when a construction is in flight (see the v1-gaps note above)
+/// else the realm's `%AggregateError.prototype%` snapshot.
+///
+/// # Divergences (documented)
+///
+/// * `message` is installed enumerable — the engine-wide
+///   `Property::data` style shared by every other error kind here —
+///   where the spec's `CreateNonEnumerableDataPropertyOrThrow` makes it
+///   non-enumerable. `errors` and `cause` follow the spec's
+///   non-enumerable attributes.
+/// * Iterating `errors` re-enters the VM through
+///   [`for_each_element`] so strings, generators, `Set`s, and custom
+///   `@@iterator`s work exactly like `for`-`of`. A missing (or
+///   non-iterable) argument throws the engine's standard
+///   `TypeError` ("value is not iterable"), matching `for`-`of`'s
+///   wording.
+/// * Iteration runs *before* the message is stringified, per spec
+///   order, so a message whose `toString` runs user code observes
+///   the iterator's side effects — and a throwing message aborts the
+///   build before `errors`/`cause` install at all.
+fn aggregate_error_constructor(
+    heap: &mut Heap,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    // OrdinaryCreateFromConstructor(newTarget, "%AggregateError.prototype%")
+    // — the same resolution shape as `function_constructor`: a derived
+    // `prototype` wins (subclasses, `Reflect.construct` targets), else
+    // the realm snapshot, else `null` on a heap with no VM.
+    let realm_proto = active_aggregate_error_prototype().map(Value::Object);
+    // `prototype` only counts when it is an object (spec
+    // `GetPrototypeFromConstructor` treats anything else as absent),
+    // mirroring `function_constructor`'s same filter.
+    let derived = match active_new_target() {
+        Some(Value::Object(nt)) => match get_prop_chain(heap, nt, Wtf8::from_str("prototype")) {
+            Some(v @ Value::Object(_)) => Some(v),
+            _ => None,
+        },
+        _ => None,
+    };
+    let proto = derived.or(realm_proto).unwrap_or(Value::Null);
+    let err = heap.alloc_object(ordinary_object(proto))?;
+    // `err` is unreachable from any root until `errors` links it below;
+    // hold it across the whole build: the iteration runs user code
+    // (`next()`, getters) and every installing define may collect.
+    let err_base = heap.protect(Value::Object(err));
+    let result = (|| -> Result<(), NativeError> {
+        // Spec 5.a: `IterableToList(errors)` into a fresh `Array`, in
+        // iteration order — a snapshot copy, so later mutation of the
+        // argument cannot change `errors`.
+        let errors = new_array(heap)?;
+        // `errors` is not yet reachable from any root: hold it across
+        // the iteration and the index writes below. Its base sits above
+        // `err_base`, so the outer release drops it too.
+        let arr_base = heap.protect(Value::Object(errors));
+        let mut next = 0u64;
+        // `each_element` already temp-roots each element across the
+        // callback (the same guarantee the promise combinators rely
+        // on), so `v` needs no extra rooting for the index write.
+        let iter_r = for_each_element(heap, get_arg(args, 0), |heap, _i, v| {
+            set_idx(heap, errors, next, v)?;
+            next = next.saturating_add(1);
+            Ok(())
+        });
+        if let Err(e) = iter_r {
+            heap.release_temp(arr_base);
+            return Err(e);
+        }
+        // Spec: own `message` only when the second argument is present
+        // and not `undefined` — the [`error_construct`] convention for
+        // the whole family here (spec 20.5.8.1 shape). Runs after the
+        // iteration and before the `errors` define, so a throwing
+        // message `ToString` propagates before `errors` lands and the
+        // own-property insertion order is message, errors, cause —
+        // the spec's define sequence.
+        if !matches!(get_arg(args, 1), Value::Undefined) {
+            // `to_string_js_str` may hand back an unrooted heap `Str`
+            // (see `error_construct`): root it across the define, whose
+            // key interning may collect.
+            let msg = to_string_js_str(heap, get_arg(args, 1))?;
+            let msg_base = heap.protect(Value::Str(msg));
+            let define_r =
+                heap.define_property_str(err, "message", Property::data(Value::Str(msg)));
+            heap.release_temp(msg_base);
+            define_r?;
+        }
+        // Spec: `errors` next, with the attribute triple
+        // `CreateNonEnumerableDataPropertyOrThrow` gives it.
+        let define_r = heap.define_property_str(
+            err,
+            "errors",
+            Property {
+                value: Value::Object(errors),
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        );
+        heap.release_temp(arr_base);
+        define_r?;
+        // Spec `InstallErrorCause` last (message-ToString precedes the
+        // `options` read, so a throwing message leaves the error
+        // half-built and skips the cause entirely — the spec's step
+        // order). Only when the third argument is an *object* carrying
+        // a `cause`. `has_prop` is presence-only (data *and* accessor
+        // properties, chain included); the read itself is data-only
+        // like the rest of this engine's builtins (the documented
+        // `JSON.stringify` hook-lookup convention), so an accessor
+        // `cause` installs `undefined` instead of invoking its getter.
+        if let Value::Object(options) = get_arg(args, 2)
+            && has_prop(heap, options, Wtf8::from_str("cause"))
+        {
+            let cause =
+                get_prop(heap, options, Wtf8::from_str("cause")).unwrap_or(Value::Undefined);
+            heap.define_property_str(
+                err,
+                "cause",
+                Property {
+                    value: cause,
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            )?;
+        }
+        Ok(())
+    })();
+    heap.release_temp(err_base);
+    result?;
+    Ok(Value::Object(err))
+}
+
 /// `SuppressedError(error, suppressed, message?)` (explicit resource
 /// management): an error carrying the original `error` and the
 /// `suppressed` disposal error.
@@ -307,6 +463,7 @@ fn install_error(
     ctor: NativeFn,
     parent_proto: Value,
     ctor_parent: Value,
+    length: u32,
 ) -> Result<(Gc<Object>, Gc<Object>), NativeError> {
     let proto = heap.alloc_object(ordinary_object(parent_proto))?;
     // `proto` is not reachable from any root until it is wired to the
@@ -337,7 +494,7 @@ fn install_error(
                 configurable: true,
             },
         )?;
-        let ctor_obj = new_native_constructor(heap, name, ctor, 1)?;
+        let ctor_obj = new_native_constructor(heap, name, ctor, length)?;
         // `set_prototype` only writes the field: no allocation, so the
         // temporary root above still covers `proto` and the constructor
         // is reachable via `global` after `define_global` below.
@@ -848,6 +1005,7 @@ fn install_inner(heap: &mut Heap, global: Gc<Object>) -> Result<(), NativeError>
         error_constructor,
         Value::Null,
         Value::Null,
+        1,
     )?;
     link_to_object_prototype(heap, error_proto);
     // `Error.prototype.toString` (spec 20.5.3.4); the six subtypes inherit
@@ -864,6 +1022,7 @@ fn install_inner(heap: &mut Heap, global: Gc<Object>) -> Result<(), NativeError>
             eval_error_constructor,
             parent,
             error_ctor_val,
+            1,
         )?
         .0,
     );
@@ -875,6 +1034,7 @@ fn install_inner(heap: &mut Heap, global: Gc<Object>) -> Result<(), NativeError>
             range_error_constructor,
             parent,
             error_ctor_val,
+            1,
         )?
         .0,
     );
@@ -886,6 +1046,7 @@ fn install_inner(heap: &mut Heap, global: Gc<Object>) -> Result<(), NativeError>
             reference_error_constructor,
             parent,
             error_ctor_val,
+            1,
         )?
         .0,
     );
@@ -897,6 +1058,7 @@ fn install_inner(heap: &mut Heap, global: Gc<Object>) -> Result<(), NativeError>
             syntax_error_constructor,
             parent,
             error_ctor_val,
+            1,
         )?
         .0,
     );
@@ -908,6 +1070,7 @@ fn install_inner(heap: &mut Heap, global: Gc<Object>) -> Result<(), NativeError>
             type_error_constructor,
             parent,
             error_ctor_val,
+            1,
         )?
         .0,
     );
@@ -919,9 +1082,25 @@ fn install_inner(heap: &mut Heap, global: Gc<Object>) -> Result<(), NativeError>
             uri_error_constructor,
             parent,
             error_ctor_val,
+            1,
         )?
         .0,
     );
+    // `AggregateError` (ES2021). Its prototype has no `Heap` field (see
+    // the module docs): the VM snapshots it off this fresh global right
+    // after the builtin install, so the (proto, ctor) pair is returned
+    // and discarded here — the install wiring below is what makes the
+    // global binding exist. `length` is 2 (`errors`, `message`) per spec
+    // 20.5.7.1 — the one family kind with more than one formal.
+    let _aggregate = install_error(
+        heap,
+        global,
+        "AggregateError",
+        aggregate_error_constructor,
+        parent,
+        error_ctor_val,
+        2,
+    )?;
     heap.suppressed_error_prototype = Some(
         install_error(
             heap,
@@ -930,6 +1109,7 @@ fn install_inner(heap: &mut Heap, global: Gc<Object>) -> Result<(), NativeError>
             suppressed_error_constructor,
             parent,
             error_ctor_val,
+            1,
         )?
         .0,
     );
@@ -1061,6 +1241,7 @@ mod tests {
             "SyntaxError",
             "TypeError",
             "URIError",
+            "AggregateError",
             "Function",
             "JSON",
             "Math",
@@ -1894,13 +2075,17 @@ mod tests {
     // breaking testharness.js's `assert_throws_js`, which walks the
     // constructor's proto chain looking for a function named `"Error"`.
 
-    const ERROR_SUBTYPES: [&str; 7] = [
+    const ERROR_SUBTYPES: [&str; 8] = [
         "EvalError",
         "RangeError",
         "ReferenceError",
         "SyntaxError",
         "TypeError",
         "URIError",
+        // `new AggregateError('x')` is legal too: the string argument is
+        // the `errors` *iterable* (yielding the single element `'x'`),
+        // so the chain assertions below exercise the real constructor.
+        "AggregateError",
         "SuppressedError",
     ];
 
@@ -1977,6 +2162,377 @@ mod tests {
             heap.get(function_ctor).prototype,
             Value::Object(heap.function_prototype.unwrap()),
             "%Function%.__proto__ must be %Function.prototype%"
+        );
+    }
+
+    // -- AggregateError ------------------------------------------------------
+
+    /// Heap-level install wiring: the `AggregateError` binding, its
+    /// prototype's `name`/`message` defaults, and the constructor's
+    /// `[[Prototype]]` link to `%Error%`. (The `errors` iteration itself
+    /// needs a VM and is covered by the eval tests below — direct native
+    /// dispatch on this bare heap has no protocol machinery to drive,
+    /// so the constructor correctly fails closed there.)
+    #[test]
+    fn aggregate_error_shape_and_chain() {
+        let (heap, global) = setup();
+        let (ctor, aggregate_ctor) = global_native(&heap, global, "AggregateError");
+        let _ = aggregate_ctor;
+        // The constructor's own `[[Prototype]]` is `%Error%` (spec
+        // 20.5.7.1), like every other family kind.
+        let error_ctor = global_native(&heap, global, "Error").0;
+        assert_eq!(heap.get(ctor).prototype, Value::Object(error_ctor));
+        // `prototype` wiring: non-writable, non-enumerable, configurable-free.
+        let proto = match heap
+            .get_property(ctor, Wtf8::from_str("prototype"))
+            .expect("AggregateError.prototype missing")
+            .value
+        {
+            Value::Object(p) => p,
+            v => panic!("prototype not an object: {v:?}"),
+        };
+        let prop = heap
+            .get_property(ctor, Wtf8::from_str("prototype"))
+            .expect("just read");
+        assert!(!prop.writable && !prop.enumerable && !prop.configurable);
+        // The prototype's family defaults: `name`/`message`.
+        assert_eq!(
+            as_str(
+                &heap,
+                oa::get_prop(&heap, proto, Wtf8::from_str("name")).unwrap()
+            ),
+            "AggregateError"
+        );
+        assert_eq!(
+            as_str(
+                &heap,
+                oa::get_prop(&heap, proto, Wtf8::from_str("message")).unwrap()
+            ),
+            ""
+        );
+        // Constructor `length` is spec'd 2 (the one family kind with two
+        // formals), unlike the subtypes' 1.
+        assert_eq!(
+            as_num(oa::get_own(&heap, ctor, Wtf8::from_str("length")).unwrap()),
+            2.0
+        );
+        // `constructor` back-link on the prototype (writable, per family).
+        let ctor_prop = heap
+            .get_property(proto, Wtf8::from_str("constructor"))
+            .expect("prototype.constructor missing");
+        assert!(matches!(ctor_prop.value, Value::Object(o) if o == ctor));
+        assert!(ctor_prop.writable && !ctor_prop.enumerable && ctor_prop.configurable);
+    }
+
+    /// The VM-level constructor surface end to end: chain, `name`,
+    /// `toString` inheritance, `length`, the `errors` snapshot shape,
+    /// the inter-argument ordering, and the TypeError arity checks.
+    #[test]
+    fn aggregate_error_vm_surface() {
+        // Chain mounted under Error.prototype; toString inherited.
+        assert_eq!(
+            eval_str("String(new AggregateError([1], 'm'));"),
+            "AggregateError: m"
+        );
+        assert_eq!(eval_str("new AggregateError([]).name;"), "AggregateError");
+        assert_eq!(eval_str("new AggregateError([]).message;"), "");
+        // `AggregateError.prototype` carries the family's `name`/`message`.
+        assert_eq!(eval_str("AggregateError.prototype.name;"), "AggregateError");
+        assert_eq!(eval_str("AggregateError.prototype.message;"), "");
+        // Constructor links.
+        assert_eq!(
+            eval_str("Object.getPrototypeOf(AggregateError) === Error;"),
+            "true"
+        );
+        assert_eq!(
+            eval_str("Object.getPrototypeOf(AggregateError.prototype) === Error.prototype;"),
+            "true"
+        );
+        // Spec 20.5.7.1: length 2 — the one family kind with two formals.
+        assert_eq!(eval_str("AggregateError.length;"), "2");
+        // instanceof through the family chain.
+        assert_eq!(
+            eval_str(
+                "var e = new AggregateError([]); e instanceof AggregateError && e instanceof Error;"
+            ),
+            "true"
+        );
+        // errors is an array snapshot, in iteration order.
+        assert_eq!(
+            eval_str(
+                "var src = ['a', 'b', 'c']; \
+                 var e = new AggregateError(src); \
+                 e.errors.join(',') + '|' + (e.errors === src) + '|' + (e.errors instanceof Array);"
+            ),
+            "a,b,c|false|true"
+        );
+        // Snapshot: mutating the source after construction does not change it.
+        assert_eq!(
+            eval_str(
+                "var src = ['a']; \
+                 var e = new AggregateError(src); \
+                 src.push('b'); \
+                 e.errors.length + ':' + src.length;"
+            ),
+            "1:2"
+        );
+        // Errors iterated before the message is stringified: the message's
+        // `toString` observes the iterator's side effect (spec order 5.a
+        // then 5.h).
+        assert_eq!(
+            eval_str(
+                "var log = []; \
+                 var m = { toString: function() { log.push('msg'); return 'M'; } }; \
+                 var it = { [Symbol.iterator]: function() { log.push('iter'); var n = 0; \
+                     return { next: function() { return n++ < 1 ? {value: 1, done: false} : {done: true}; } }; } }; \
+                 var e = new AggregateError(it, m); \
+                 log.join('>');"
+            ),
+            "iter>msg"
+        );
+    }
+
+    /// Missing/unprovided `errors` throws `TypeError` (spec step 5.a is
+    /// `IterableToList(errors)`; a missing argument is `undefined`, not
+    /// iterable); empty iterables give `errors: []`.
+    #[test]
+    fn aggregate_error_errors_arity() {
+        for src in [
+            "new AggregateError();",
+            "new AggregateError(undefined);",
+            "new AggregateError(null);",
+            "new AggregateError(5);",
+            "new AggregateError({});",
+        ] {
+            assert_eq!(
+                eval_str(&format!(
+                    "var caught = null; try {{ {src} }} catch (e) {{ caught = e; }} \
+                     (caught instanceof TypeError) + ':' + (caught !== null);"
+                )),
+                "true:true",
+                "{src} must throw TypeError"
+            );
+        }
+        // An empty iterable yields the empty array (never a throw).
+        assert_eq!(
+            eval_str(
+                "var e = new AggregateError([]); \
+                 e.errors.length + ':' + (e.errors instanceof Array);"
+            ),
+            "0:true"
+        );
+        // A string is iterable: one element per UTF-16 code unit.
+        assert_eq!(
+            eval_str("var e = new AggregateError('abc'); e.errors.join('+');"),
+            "a+b+c"
+        );
+    }
+
+    /// `InstallErrorCause` shape: `cause` only for a third argument that
+    /// is an object carrying the property.
+    #[test]
+    fn aggregate_error_cause() {
+        // Installed for `{cause: ...}`.
+        assert_eq!(
+            eval_str(
+                "var e = new AggregateError([1], 'm', { cause: 'why' }); \
+                 e.cause + '|' + e.message + '|' + e.errors.length;"
+            ),
+            "why|m|1"
+        );
+        // Not installed when `options` lacks a `cause`.
+        assert_eq!(
+            eval_str("Object.hasOwn(new AggregateError([1], 'm', {}), 'cause');"),
+            "false"
+        );
+        // Not installed when `options` is not an object.
+        assert_eq!(
+            eval_str("Object.hasOwn(new AggregateError([1], 'm', null), 'cause');"),
+            "false"
+        );
+        assert_eq!(
+            eval_str("Object.hasOwn(new AggregateError([1], 'm', 'str'), 'cause');"),
+            "false"
+        );
+        // Not installed when absent.
+        assert_eq!(
+            eval_str("Object.hasOwn(new AggregateError([1], 'm'), 'cause');"),
+            "false"
+        );
+        // Prototype-inherited `cause` counts (`HasProperty`).
+        assert_eq!(
+            eval_str(
+                "var O = function() {}; O.prototype.cause = 'proto'; \
+                 var e = new AggregateError([1], 'm', new O()); e.cause;"
+            ),
+            "proto"
+        );
+        // Non-enumerable, like `errors`.
+        assert_eq!(
+            eval_str(
+                "var d = Object.getOwnPropertyDescriptor(new AggregateError([1], 'm', {cause: 'x'}), 'cause'); \
+                 d.writable + ':' + d.enumerable + ':' + d.configurable;"
+            ),
+            "true:false:true"
+        );
+        // `message` not enumerable either way (documented engine-wide divergence for
+        // `errors`/`cause` is the opposite direction: those stay non-enumerable).
+        assert_eq!(
+            eval_str(
+                "var e = new AggregateError([1], 'm'); \
+                 Object.keys(e).length + ':' + Object.hasOwn(e, 'message');"
+            ),
+            "1:true" // enumerable message only, per engine-wide style
+        );
+    }
+
+    /// The `errors` iteration honors the full engine iterator protocol:
+    /// custom `@@iterator` on an array bails off the index fast path, and
+    /// string/generator/`Set` iterables all work.
+    #[test]
+    fn aggregate_error_iterables() {
+        // Custom `@@iterator` on an array wins over index iteration.
+        assert_eq!(
+            eval_str(
+                "var arr = [1, 2, 3]; \
+                 arr[Symbol.iterator] = function() { var n = 0; return { next: function() { \
+                     return n < 2 ? {value: 'x' + n++, done: false} : {done: true}; } }; }; \
+                 new AggregateError(arr).errors.join(',');"
+            ),
+            "x0,x1"
+        );
+        // `Set` iteration order.
+        assert_eq!(
+            eval_str(
+                "var s = new Set(); s.add('a'); s.add('b'); s.add('a'); \
+                 new AggregateError(s).errors.join(',');"
+            ),
+            "a,b"
+        );
+        // Generator iterables run through `yield`.
+        assert_eq!(
+            eval_str(
+                "function* g() { yield 'p'; yield 'q'; } \
+                 new AggregateError(g()).errors.join(',');"
+            ),
+            "p,q"
+        );
+        // A spread-produced array is just an array.
+        assert_eq!(
+            eval_str("new AggregateError([...'ab']).errors.join(',');"),
+            "a,b"
+        );
+    }
+
+    /// `new.target` plumbing: subclasses and `Reflect.construct` build
+    /// on the derived prototype (the family's documented v1 exception,
+    /// wired through `active_new_target`).
+    #[test]
+    fn aggregate_error_new_target() {
+        assert_eq!(
+            eval_str(
+                "class X extends AggregateError { }; \
+                 var e = new X([1], 'm'); \
+                 (e instanceof X) + ':' + (e instanceof AggregateError) + ':' + \
+                 (Object.getPrototypeOf(e) === X.prototype);"
+            ),
+            "true:true:true"
+        );
+        // The subclass's own `errors`/`message` shape is unchanged.
+        assert_eq!(
+            eval_str(
+                "class X extends AggregateError { }; \
+                 var e = new X([1, 2], 'm'); e.errors.length + ':' + e.message;"
+            ),
+            "2:m"
+        );
+        // `Reflect.construct` with a derived `newTarget`.
+        assert_eq!(
+            eval_str(
+                "class X extends AggregateError { }; \
+                 var e = Reflect.construct(AggregateError, [[1], 'm'], X); \
+                 (e instanceof X) + ':' + (Object.getPrototypeOf(e) === X.prototype);"
+            ),
+            "true:true"
+        );
+        // A typical subclass dialect: subclass must honor the base's errors
+        // argument even when its own constructor adds another property.
+        assert_eq!(
+            eval_str(
+                "class X extends AggregateError { constructor(errors, msg) { \
+                     super(errors, msg); this.extra = '!'; } }; \
+                 var e = new X(['a'], 'm'); e.errors.join() + e.extra + ':' + e.message;"
+            ),
+            "a!:m"
+        );
+    }
+
+    /// The `Promise.any` rejection is a real `AggregateError` whose
+    /// `errors` array is ordered by input element index (not settlement
+    /// order). Promise reactions are microtasks, so unlike the
+    /// completion-value helpers above this drives the `globalThis`
+    /// observation pattern from `tests/vm.rs` (drain, then read back).
+    #[test]
+    fn aggregate_error_promise_any() {
+        fn eval_observed(src: &str) -> String {
+            let mut vm = crate::Vm::new();
+            vm.eval(src)
+                .unwrap_or_else(|e| panic!("eval failed for {src:?}: {e:?}"));
+            vm.drain_microtasks();
+            match vm.get_global("result") {
+                Some(Value::Str(s)) => s.as_wtf8().to_string(),
+                Some(Value::Int(i)) => i.to_string(),
+                other => panic!("expected a `result` observation for {src:?}, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            eval_observed(
+                "Promise.any([Promise.reject('a'), Promise.reject('b')]) \
+                 .then(function() { globalThis.result = 'nope'; }, \
+                       function(e) { globalThis.result = \
+                         (e instanceof AggregateError) + '|' + e.name + '|' + e.errors.join(','); });"
+            ),
+            "true|AggregateError|a,b"
+        );
+        // Rejections arriving in reverse order still land in input order.
+        assert_eq!(
+            eval_observed(
+                "var p1 = Promise.resolve().then(function() { throw 'first'; }); \
+                 var p0 = Promise.resolve(); \
+                 Promise.any([p0.then(function() { throw 'zero'; }), p1]) \
+                 .then(function() { globalThis.result = 'nope'; }, \
+                       function(e) { globalThis.result = e.errors.join(','); });"
+            ),
+            "zero,first"
+        );
+        // Empty iterable: empty errors.
+        assert_eq!(
+            eval_observed(
+                "Promise.any([]) \
+                 .then(function() { globalThis.result = 'nope'; }, \
+                       function(e) { globalThis.result = \
+                         (e instanceof AggregateError) + ':' + e.errors.length; });"
+            ),
+            "true:0"
+        );
+        // The old engine message is still installed (documented divergence:
+        // spec has none, Chrome installs one, the engine's tests pin it).
+        assert_eq!(
+            eval_observed(
+                "Promise.any([]) \
+                 .then(function() { globalThis.result = 'nope'; }, \
+                       function(e) { globalThis.result = e.message; });"
+            ),
+            "All promises were rejected"
+        );
+        // `String(e)` renders through the inherited `Error.prototype.toString`.
+        assert_eq!(
+            eval_observed(
+                "Promise.any([]) \
+                 .then(function() { globalThis.result = 'nope'; }, \
+                       function(e) { globalThis.result = String(e); });"
+            ),
+            "AggregateError: All promises were rejected"
         );
     }
 }
