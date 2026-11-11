@@ -23,6 +23,7 @@ mod matching;
 mod parse;
 mod propatom;
 mod selector;
+pub mod supports;
 mod token;
 mod value;
 
