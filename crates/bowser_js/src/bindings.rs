@@ -5917,6 +5917,9 @@ fn install_web_apis_inner(
     // `document.createNodeIterator`/`createTreeWalker` plus the
     // `TreeWalker`/`NodeIterator` constructors (see `bindings_treewalk`).
     crate::bindings_treewalk::install_treewalk(heap, global, ContextId(id))?;
+    // `FormData`: stateless pairs container + form-walk constructor
+    // (see `bindings_form_data`).
+    crate::bindings_form_data::install_form_data(heap, global)?;
     // `XMLHttpRequest`: the XHR surface with poll-timer completion
     // delivery (see `bindings_xhr`).
     crate::bindings_xhr::install_xhr(

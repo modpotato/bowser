@@ -906,6 +906,17 @@ fn blob_identity_of(heap: &Heap, obj: Gc<Object>) -> Result<(ContextId, u32), Na
     Ok((ContextId(ctx as u32), handle as u32))
 }
 
+/// Blob brand check for sibling modules (`FormData.append`'s Blob
+/// overload dispatches on a real Blob, not any object): reads the
+/// engine-written non-configurable hidden identity pair.
+pub(crate) fn is_blob_value(heap: &Heap, v: Value) -> bool {
+    let Value::Object(o) = v else {
+        return false;
+    };
+    read_hidden_int(heap, o, BLOB_CTX_KEY).is_some()
+        && read_hidden_int(heap, o, BLOB_ID_KEY).is_some()
+}
+
 /// Read a hidden int property, `None` when absent or non-int.
 fn read_hidden_int(heap: &Heap, obj: Gc<Object>, key: &str) -> Option<i32> {
     match heap.get_property(obj, Wtf8::from_str(key)) {

@@ -90,6 +90,9 @@ mod bindings_encoding;
 /// object shape the DOM event machinery already uses
 /// (see `bindings_event`).
 mod bindings_event;
+/// Web `FormData`: name/value pairs, copy-on-construct form walks,
+/// and the full iteration surface (see `bindings_form_data`).
+mod bindings_form_data;
 /// IndexedDB throw-not-implemented stub surface: `indexedDB.open` /
 /// `deleteDatabase` hand back requests that always fail with a
 /// `NotSupportedError`-shaped error event (see `bindings_idb`).
