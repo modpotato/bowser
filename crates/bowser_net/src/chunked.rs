@@ -497,11 +497,9 @@ mod tests {
         let mut out = Vec::new();
         for (i, chunk) in chunks.iter().enumerate() {
             out.extend_from_slice(format!("{:X}", chunk.len()).as_bytes());
-            if i == 0 {
-                if let Some(ext) = ext {
-                    out.push(b';');
-                    out.extend_from_slice(ext.as_bytes());
-                }
+            if i == 0 && let Some(ext) = ext {
+                out.push(b';');
+                out.extend_from_slice(ext.as_bytes());
             }
             out.extend_from_slice(b"\r\n");
             out.extend_from_slice(chunk);
