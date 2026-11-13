@@ -808,6 +808,12 @@ pub(crate) fn to_string_js_str(heap: &mut Heap, v: Value) -> Result<Str, NativeE
             // after the probes above would walk the chain again per name.
             let prim = match to_primitive_string(heap, o) {
                 Ok(p) => p,
+                // v1 fallback when NO usable hook exists on the chain
+                // (pinned: `String({valueOf:()=>'v'})` and
+                // `Object.create(null)`). A genuine JS throw from a
+                // user hook must propagate: `String({toString(){throw 1}})`
+                // throws in Chrome, not `"[object Object]"`.
+                Err(NativeError::JsThrown(v)) => return Err(NativeError::JsThrown(v)),
                 Err(_) => return Ok(heap.alloc_str("[object Object]")?),
             };
             match prim {
@@ -5899,11 +5905,9 @@ mod tests {
             ),
             // Non-callable toString is skipped; valueOf is still tried.
             ("String({ toString: 5, valueOf: () => 'v' })", "v"),
-            // A throwing toString maps to the fallback (v1 behavior).
-            (
-                "String({ toString: () => { throw 1; } })",
-                "[object Object]",
-            ),
+            // A throwing hook propagates the JS throw (spec 7.1.2.1:
+            // ToPrimitive exceptions are not swallowed; Chrome parity).
+            // Pinned separately below — the table asserts normals only.
             // Inherited hooks work through the prototype chain.
             (
                 "var p = { toString: () => 'inh' }; String(Object.create(p))",
@@ -5915,6 +5919,17 @@ mod tests {
             ),
         ] {
             assert_eq!(eval_str(src), want, "{src}");
+        }
+        // A throwing hook must propagate the original thrown value
+        // (spec 7.1.2.1; Chrome parity): the eval rejects with
+        // `uncaught: 1`, NOT `"[object Object]"`.
+        let r = crate::vm::Vm::new().eval("String({ toString: () => { throw 1; } })");
+        match r {
+            Err(crate::vm::VmError::Thrown(msg)) => {
+                assert_eq!(msg, "1", "the original thrown value, stringified");
+            }
+            Err(e) => panic!("expected Thrown, got {e:?}"),
+            Ok(_) => panic!("throwing toString must propagate, not fall back"),
         }
     }
 
