@@ -49,6 +49,8 @@ pub mod anchor;
 
 pub mod mutation_observer;
 
+pub mod range;
+
 mod event;
 
 pub use bowser_html::{
@@ -59,6 +61,7 @@ pub use bowser_html::{
 // downstream crates (e.g. `bowser_css`'s matcher) share the one table.
 pub use bowser_html::atom::{AttrName, Name, NameAtom, TagName};
 pub use event::{Event, PointerData, PointerType, Touch, TouchEvent, TouchList, TouchPhase};
+pub use range::{CompareHow, DomRange, RangeBoundary, RangeError};
 
 use bowser_html::Element as HtmlElement;
 // `TreeSink` is an implementation detail here (only `DomSink` implements
