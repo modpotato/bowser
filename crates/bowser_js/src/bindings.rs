@@ -548,6 +548,16 @@ pub fn remove_context(id: ContextId) {
     // Resize-observer hosts and their armed deliveries (see
     // `bindings_resize`).
     crate::bindings_resize::remove_resize_context(id);
+    // Blob pending-read hosts and their armed read timers (see
+    // `bindings_blob`).
+    crate::bindings_blob::remove_blob_context(id);
+    // Intersection-observer hosts (see `bindings_intersection`).
+    crate::bindings_intersection::remove_intersection_context(id);
+    // TreeWalker/NodeIterator walker tables (see `bindings_treewalk`).
+    crate::bindings_treewalk::remove_treewalk_context(id);
+    // XMLHttpRequest hosts: pending timers are cancelled and completed
+    // responses dropped (see `bindings_xhr`).
+    crate::bindings_xhr::remove_xhr_context(id);
     // AbortSignal hosts and their pending timeout signals (see
     // `bindings_abort`).
     crate::bindings_abort::remove_abort_context(id);
@@ -5882,6 +5892,32 @@ fn install_web_apis_inner(
         apis.event_loop.clone(),
         apis.invoker.clone(),
     )?;
+    // `Blob`/`Blob.prototype.slice`: part collection over ordinary
+    // objects and async text/arrayBuffer reads on the shared timer
+    // heap (see `bindings_blob`).
+    crate::bindings_blob::install_blob(
+        heap,
+        global,
+        ContextId(id),
+        apis.event_loop.clone(),
+        apis.invoker.clone(),
+    )?;
+    // `IntersectionObserver`: the observe/unobserve/disconnect/
+    // takeRecords surface (v1 has no geometry or deliveries — see
+    // `bindings_intersection`).
+    crate::bindings_intersection::install_intersection(heap, global, ContextId(id))?;
+    // `document.createNodeIterator`/`createTreeWalker` plus the
+    // `TreeWalker`/`NodeIterator` constructors (see `bindings_treewalk`).
+    crate::bindings_treewalk::install_treewalk(heap, global, ContextId(id))?;
+    // `XMLHttpRequest`: the XHR surface with poll-timer completion
+    // delivery (see `bindings_xhr`).
+    crate::bindings_xhr::install_xhr(
+        heap,
+        global,
+        ContextId(id),
+        apis.event_loop.clone(),
+        apis.invoker.clone(),
+    )?;
     // `AbortController`/`AbortSignal` constructors (see `bindings_abort`).
     crate::bindings_abort::install_abort(
         heap,
@@ -6241,6 +6277,14 @@ impl<'a> BindingRunner<'a> {
                 // Resize-observer deliveries ride the same timer heap
                 // under their own id base (see `bindings_resize`).
                 if crate::bindings_resize::try_run_resize_task(self.heap, ctx, task) {
+                    return true;
+                }
+                // Blob async-read completions ride the same timer heap
+                // under their own id base (see `bindings_blob`).
+                if crate::bindings_blob::try_run_blob_task(self.heap, ctx, task) {
+                    return true;
+                }
+                if crate::bindings_xhr::try_run_xhr_task(self.heap, ctx, task) {
                     return true;
                 }
                 let cb = self

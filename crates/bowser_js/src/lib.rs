@@ -70,6 +70,9 @@ mod bindings;
 /// controller/signal objects whose `abort()` fans out to listeners
 /// (see `bindings_abort`).
 mod bindings_abort;
+/// `Blob` construction, `slice`/`text`/`arrayBuffer` reads, and
+/// object-URL-adjacent part collection (see `bindings_blob`).
+mod bindings_blob;
 /// `<canvas>` 2D context bindings: `getContext("2d")` records
 /// commands into the paint-side registry (see `bowser_paint::canvas`).
 mod bindings_canvas;
@@ -95,6 +98,10 @@ mod bindings_idb;
 /// timers on the shared timer heap, with an `IdleDeadline` object per
 /// fire (see `bindings_idle`).
 mod bindings_idle;
+/// `IntersectionObserver`: the observe/unobserve/disconnect/
+/// takeRecords surface over the DOM crate's threshold evaluator
+/// (no geometry, no deliveries in v1 — see `bindings_intersection`).
+mod bindings_intersection;
 /// `KeyboardEvent`/`FocusEvent`/`InputEvent`: the UI Events (§5)
 /// constructor trio completing the engine's event-constructor set
 /// (see `bindings_keyboard_events`).
@@ -116,6 +123,16 @@ mod bindings_storage;
 /// embedder's tab mirror), and fetch-`Response` extensions.
 pub use bindings_storage::{JsHistoryOp, take_pending_history_ops};
 mod bindings_timers;
+/// `TreeWalker`/`NodeIterator`/`createNodeIterator`/`createTreeWalker`
+/// traversal over the document arena (see `bindings_treewalk`).
+mod bindings_treewalk;
+/// `XMLHttpRequest`: the classic sync-surface, async-poll engine
+/// binding — open/send/setRequestHeader/getAllResponseHeaders plus
+/// the full readyState event chain, delivered on a background
+/// worker thread through the event loop's task runner (see
+/// `bindings_xhr`).
+mod bindings_xhr;
+
 mod bindings_url;
 /// Clock-at-read CSS Transitions engine for discrete properties
 /// (w80): [`transition::apply_transitions`] is hooked into the parse
