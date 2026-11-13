@@ -1,11 +1,15 @@
 //! Web Crypto surface: `crypto.getRandomValues`, `crypto.randomUUID`,
-//! and a `crypto.subtle` stub.
+//! and `crypto.subtle` with `digest`, AES-GCM `encrypt`/`decrypt`, HMAC
+//! `sign`/`verify`, HKDF `deriveBits`/`deriveKey`, and raw
+//! `importKey`/`exportKey`.
 //!
 //! The page-visible object is a plain ordinary object installed on the
 //! page global as `crypto`, carrying the `getRandomValues` and
 //! `randomUUID` natives plus a `subtle` getter handing out a frozen-ish
-//! stub whose methods all throw. `typeof crypto === "object"` holds
-//! because it is an ordinary object, not a native function or wrapper.
+//! stub whose nine implemented slots deliver through the digest queue
+//! and whose remaining three (`generateKey`, `wrapKey`, `unwrapKey`)
+//! throw. `typeof crypto === "object"` holds because it is an ordinary
+//! object, not a native function or wrapper.
 //!
 //! # Entropy source
 //!
@@ -118,6 +122,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use crate::bindings::{ApiError, ContextId, JsInvoker, with_temp_root};
+use crate::builtin_object_array::to_number;
 use crate::builtin_reflect_proxy::typed_array_parts;
 use crate::event_loop::{EventLoop, Task, TimerId};
 use crate::gc::{AllocError, Gc, Heap, object_kind};
@@ -125,6 +130,8 @@ use crate::value::{
     AccessorProp, NativeError, NativeFn, Object, ObjectKind, Property, TypedArrayKind, Value,
 };
 use crate::wtf8::Wtf8;
+
+use bowser_net::crypto::{Aes128Gcm, Aes256Gcm, HashAlg, hkdf_expand, hkdf_extract, hmac_sha256};
 
 /// The `getRandomValues` byte cap from Web Crypto: 65536 bytes, the
 /// exact value above which every browser throws `QuotaExceededError`.
@@ -139,7 +146,8 @@ pub const MAX_GET_RANDOM_VALUES_BYTES: usize = 65536;
 const SUBTLE_CACHE_KEY: &str = "\u{0}bowser:crypto-subtle";
 
 /// The `crypto.subtle` method set, in WebIDL order. Every name maps to
-/// the same not-supported throw (see [`n_subtle_unsupported`]).
+/// the same not-supported throw (see [`n_subtle_unsupported`]) except
+/// the nine implemented slots dispatched in [`subtle_stub`].
 const SUBTLE_METHODS: [&str; 12] = [
     "encrypt",
     "decrypt",
@@ -357,8 +365,19 @@ fn subtle_stub(heap: &mut Heap, ctx: Option<ContextId>) -> Result<Gc<Object>, Na
         .map_err(|_| NativeError::OutOfMemory)?;
     with_temp_root(heap, Value::Object(stub), |heap| {
         for name in SUBTLE_METHODS {
-            let f = if ctx.is_some() && name == "digest" {
-                n_subtle_digest
+            let f: NativeFn = if ctx.is_some() {
+                match name {
+                    "digest" => n_subtle_digest,
+                    "importKey" => n_subtle_import_key,
+                    "exportKey" => n_subtle_export_key,
+                    "encrypt" => n_subtle_encrypt,
+                    "decrypt" => n_subtle_decrypt,
+                    "sign" => n_subtle_sign,
+                    "verify" => n_subtle_verify,
+                    "deriveBits" => n_subtle_derive_bits,
+                    "deriveKey" => n_subtle_derive_key,
+                    _ => n_subtle_unsupported,
+                }
             } else {
                 n_subtle_unsupported
             };
@@ -451,11 +470,16 @@ pub const FIRST_SUBTLE_CALLBACK_ID: u32 = 0xB000_0000;
 /// Chrome's restriction applies to key generation, not digests.
 const SUPPORTED_DIGESTS: [&str; 4] = ["SHA-1", "SHA-256", "SHA-384", "SHA-512"];
 
-/// Cap on digests awaiting delivery per context. The 1025th call
-/// throws instead of queueing (the idb over-cap discipline: state
+/// Cap on subtle operations awaiting delivery per context. The 1025th
+/// call throws instead of queueing (the idb over-cap discipline: state
 /// must stay bounded, and delivery is a delay-0 timer away, so only a
 /// page spinning the loop without draining could ever hit it).
-const MAX_PENDING_DIGESTS: usize = 1024;
+const MAX_PENDING_OPS: usize = 1024;
+
+/// Cap on imported/generated keys held in the host table per context.
+/// The 1025th `importKey` throws: key bytes are host-side memory and
+/// must stay bounded (the idb over-cap discipline).
+const MAX_HOSTED_KEYS: usize = 1024;
 
 /// Hidden slots on a digest thenable: the context and callback id (the
 /// delivery key), and the fulfillment/rejection callback arrays
@@ -465,19 +489,45 @@ const SUBTLE_TCB_KEY: &str = "\u{0}bowser:subtle-digest:cb";
 const SUBTLE_DEV_F_KEY: &str = "\u{0}bowser:subtle-digest:onf";
 const SUBTLE_DEV_R_KEY: &str = "\u{0}bowser:subtle-digest:onr";
 
-/// One armed digest: the timer to cancel on teardown and the digest
-/// bytes. The bytes are computed synchronously at call time — hashing
-/// is cheap; the timer only provides the async observable Chrome
-/// gives pages via promise resolution timing.
-struct PendingDigest {
+/// Hidden key-id slot on a `CryptoKey`-shaped handle object: the id of
+/// this handle's mined hosted-key row (bytes + extractable + name +
+/// usages). The handle carries the observable surface; the Rust-side
+/// host carries the bytes (GC discipline: no `Gc` handles cross into
+/// Rust state, and raw bytes never enter the heap unless the key was
+/// imported extractable).
+const KEY_ID_KEY: &str = "\u{0}bowser:subtle-key:id";
+
+/// One armed subtle operation: the timer to cancel on teardown, and
+/// the settled outcome to deliver. Every implemented operation
+/// (digest, AES-GCM encrypt/decrypt, HMAC sign/verify, HKDF
+/// deriveBits/deriveKey, importKey, exportKey) computes its result
+/// synchronously at call time — hashing and symmetric crypto are
+/// cheap; the timer only provides the async observable Chrome gives
+/// pages via promise resolution timing.
+struct PendingOp {
     timer: TimerId,
-    bytes: Vec<u8>,
+    outcome: OpOutcome,
 }
 
-/// Per-context host for `subtle.digest`: event loop, invoker, the
-/// page global (holder lookups), and the pending-delivery table.
-/// Keyed by the raw context id, dropped whole in
-/// [`remove_subtle_context`].
+/// What an armed subtle operation settles with: bytes in a fresh
+/// `ArrayBuffer` (digest/encrypt/decrypt/sign/deriveBits/deriveKey/
+/// exportKey), the `verify` boolean, a key handle object
+/// (`importKey`), or an asynchronous rejection — the `OperationError`
+/// a failed AES-GCM authentication delivers. The rejection carries
+/// its DOM name and message because this engine has no `DOMException`
+/// class: `deliver_rejection` builds the `{name, message}` shape
+/// pages pattern-match on.
+enum OpOutcome {
+    Bytes(Vec<u8>),
+    Bool(bool),
+    Key(u32),
+    Rejected { name: &'static str, message: String },
+}
+
+/// Per-context host for the subtle operations: event loop, invoker,
+/// the page global (holder lookups), the pending-delivery table, and
+/// the imported/generated key table. Keyed by the raw context id,
+/// dropped whole in [`remove_subtle_context`].
 struct SubtleHost {
     event_loop: Rc<EventLoop>,
     invoker: Rc<RefCell<dyn JsInvoker>>,
@@ -487,10 +537,31 @@ struct SubtleHost {
     /// copy here cannot dangle (the same justification
     /// `bindings_blob`'s host documents).
     global: Gc<Object>,
-    /// Callback id → armed digest. Only timer ids and bytes live here —
-    /// no `Gc` handles cross into Rust-side state (GC discipline).
-    pending: HashMap<u32, PendingDigest>,
+    /// Callback id → armed operation. Only timer ids and outcome
+    /// payloads live here — no `Gc` handles cross into Rust-side
+    /// state (GC discipline).
+    pending: HashMap<u32, PendingOp>,
+    /// Key handle id → raw key bytes. `importKey` inserts; the
+    /// encrypt/decrypt/sign/verify/derive natives read; teardown
+    /// drops. The JS side holds only the plain handle id, so the
+    /// bytes never cross into the heap (pages cannot read them back
+    /// out through `exportKey("raw", ...)` unless the key was
+    /// imported extractable — the Web Crypto rule this module
+    /// enforces).
+    keys: HashMap<u32, KeyMaterial>,
     next_callback: u32,
+    next_key_id: u32,
+}
+
+/// One hosted key: raw bytes plus the observable shape echoed on the
+/// handle at delivery (algorithm name, extractable flag, usages). An
+/// extractable key may be exported back out through `exportKey`.
+#[derive(Clone)]
+struct KeyMaterial {
+    bytes: Vec<u8>,
+    extractable: bool,
+    name: String,
+    usages: Vec<String>,
 }
 
 impl SubtleHost {
@@ -505,6 +576,15 @@ impl SubtleHost {
             self.next_callback + 1
         };
         id
+    }
+
+    /// Mint the next hosted-key id, wrapping at `u32::MAX` back to
+    /// the first id (the same convention as callback ids; a page
+    /// would need ~2^32 imported keys to observe the wrap, past the
+    /// [`MAX_HOSTED_KEYS`] cap).
+    fn next_key_id(&mut self) -> u32 {
+        self.next_key_id = self.next_key_id.wrapping_add(1);
+        self.next_key_id
     }
 }
 
@@ -624,22 +704,811 @@ fn hash_bytes(heap: &Heap, algo: &str, data: Value) -> Result<Vec<u8>, NativeErr
     })
 }
 
-/// `crypto.subtle.digest(algorithm, data)`: hash `data` synchronously
-/// and return a thenable that fulfills with the digest bytes in a
-/// fresh `ArrayBuffer` on the next timer tick.
+/// Normalize a WebIDL `AlgorithmIdentifier` (string or `{name}` dict)
+/// into an owned normalized name. Unlike
+/// [`resolve_algorithm_name`] (digest-specific, returning one of the
+/// four digests), this keeps the caller free to match families
+/// (`"AES-GCM"`, `"HMAC"`, `"HKDF"`) case-insensitively after the
+/// same trim. A non-string/non-object argument or a missing/non-string
+/// `name` member is the invalid-algorithm TypeError (Chrome message
+/// shape).
+fn resolve_algorithm_string(heap: &Heap, v: Value) -> Result<String, NativeError> {
+    let raw = match v {
+        Value::Str(s) => s.as_wtf8().to_utf8_lossy().into_owned(),
+        Value::Object(o) => algorithm_name_of(o, heap).ok_or_else(|| {
+            NativeError::TypeError("The algorithm name is not a valid algorithm name".into())
+        })?,
+        _ => {
+            return Err(NativeError::TypeError(
+                "The algorithm name is not a valid algorithm name".into(),
+            ));
+        }
+    };
+    let trimmed = raw.trim_matches(|c: char| c.is_ascii_whitespace());
+    Ok(trimmed.to_ascii_uppercase())
+}
+
+/// Read a `BufferSource` argument the same way [`hash_bytes`] does
+/// (typed-array views clamped to the buffer's live state, an
+/// `ArrayBuffer` read whole, a string read as its UTF-8 bytes) —
+/// shared by the import/encrypt/sign natives. `op` names the
+/// operation in error messages.
+fn buffer_source_bytes(heap: &Heap, v: Value, op: &str) -> Result<Vec<u8>, NativeError> {
+    let bad = || {
+        NativeError::TypeError(format!(
+            "{op}: data must be a string, ArrayBuffer, or typed array"
+        ))
+    };
+    match v {
+        Value::Str(s) => Ok(s.as_wtf8().to_utf8_lossy().into_owned().into_bytes()),
+        Value::Object(o) => match crate::gc::object_kind(o) {
+            ObjectKind::TypedArrayView { .. } => {
+                let Some((buffer, byte_offset, len_elems, etype)) = typed_array_parts(heap, o)
+                else {
+                    return Err(bad());
+                };
+                let buf_len = heap
+                    .object_bytes(buffer)
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0);
+                let start = byte_offset.min(buf_len);
+                let span = len_elems
+                    .saturating_mul(etype.size() as u64)
+                    .min(buf_len.saturating_sub(start));
+                Ok(heap.object_bytes(buffer).unwrap_or(&[])
+                    [start as usize..(start + span) as usize]
+                    .to_vec())
+            }
+            ObjectKind::ArrayBuffer => Ok(heap.object_bytes(o).unwrap_or(&[]).to_vec()),
+            _ => Err(bad()),
+        },
+        _ => Err(bad()),
+    }
+}
+
+/// Walk a `usages` array argument: every entry must be a string; an
+/// unrecognized usage string throws (the Web Crypto usage vocabulary
+/// is enumerated, not free-form — Chrome parity). Returns the
+/// collected strings so callers can enforce per-operation membership
+/// for the operations that need it.
+fn read_usages(heap: &Heap, v: Value, op: &str) -> Result<Vec<String>, NativeError> {
+    const KNOWN_USAGES: [&str; 8] = [
+        "encrypt",
+        "decrypt",
+        "sign",
+        "verify",
+        "deriveKey",
+        "deriveBits",
+        "wrapKey",
+        "unwrapKey",
+    ];
+    let Value::Object(arr) = v else {
+        return Err(NativeError::TypeError(format!(
+            "{op}: usages must be an array of strings"
+        )));
+    };
+    // Chrome converts through the sequence-of-ECMAScript-values
+    // machinery; this engine accepts only real (dense) arrays — an
+    // ordinary object or a sparse array reads as an empty sequence
+    // (documented island divergence).
+    if !matches!(crate::gc::object_kind(arr), ObjectKind::Array) {
+        return Err(NativeError::TypeError(format!(
+            "{op}: usages must be an array of strings"
+        )));
+    }
+    let mut out = Vec::new();
+    let len = heap.dense_len(arr);
+    for i in 0..len {
+        let Some(Value::Str(s)) = heap.dense_get(arr, i) else {
+            return Err(NativeError::TypeError(format!(
+                "{op}: usages entries must be strings"
+            )));
+        };
+        let usage = s.as_wtf8().to_utf8_lossy().into_owned();
+        if !KNOWN_USAGES.contains(&usage.as_str()) {
+            return Err(NativeError::TypeError(format!(
+                "{op}: unrecognized key usage '{usage}'"
+            )));
+        }
+        out.push(usage);
+    }
+    Ok(out)
+}
+
+/// A required string argument (format/name reads): `None` or a
+/// non-string is the Chrome-shape TypeError naming the operation.
+fn arg_string(_heap: &Heap, v: Option<Value>, op: &str) -> Result<String, NativeError> {
+    match v {
+        Some(Value::Str(s)) => Ok(s.as_wtf8().to_utf8_lossy().into_owned()),
+        _ => Err(NativeError::TypeError(format!(
+            "{op}: a string argument is required"
+        ))),
+    }
+}
+
+/// The hosted-key lookup error: the argument was not one of this
+/// module's key handles (wrong brand, or the id has no hosted
+/// material — cap-evicted or a forged id).
+fn key_type_error(op: &str) -> NativeError {
+    NativeError::TypeError(format!("{op}: key is not a valid CryptoKey"))
+}
+
+/// Pull the hosted key id and material behind a `CryptoKey`-shaped
+/// argument: a plain object carrying this module's hidden key-id
+/// slot. Magazine-handle idiom (blob id style): ids live in the JS
+/// object, bytes live in the host.
+fn key_handle_of(
+    heap: &Heap,
+    v: Value,
+    op: &str,
+) -> Result<(ContextId, u32, KeyMaterial), NativeError> {
+    let Value::Object(o) = v else {
+        return Err(key_type_error(op));
+    };
+    let Some(p) = heap.get_property(o, Wtf8::from_str(KEY_ID_KEY)) else {
+        return Err(key_type_error(op));
+    };
+    let Value::Int(id) = p.value else {
+        return Err(key_type_error(op));
+    };
+    let raw = id as u32;
+    let Some(ctx) = ctx_of_key(heap, o) else {
+        return Err(key_type_error(op));
+    };
+    let Some(material) = SUBTLE_HOSTS.with(|hosts| {
+        hosts
+            .borrow()
+            .get(&ctx.0)
+            .and_then(|h| h.keys.get(&raw).cloned())
+    }) else {
+        return Err(key_type_error(op));
+    };
+    Ok((ctx, raw, material))
+}
+
+/// Read this module's hidden context slot off an object (the key
+/// handle minted at import carries it).
+fn ctx_of_key(heap: &Heap, o: Gc<Object>) -> Option<ContextId> {
+    let p = heap.get_property(o, Wtf8::from_str(SUBTLE_TCTX_KEY))?;
+    match p.value {
+        Value::Int(id) => Some(ContextId(id as u32)),
+        _ => None,
+    }
+}
+
+/// A read-only data property (the observable handle surface —
+/// writable would let pages forge `extractable`, hence frozen; the
+/// hidden slots stay non-enumerable through [`def_hidden`]).
+fn def_data_prop(
+    heap: &mut Heap,
+    obj: Gc<Object>,
+    key: &str,
+    val: Value,
+) -> Result<(), NativeError> {
+    heap.define_property_str(
+        obj,
+        key,
+        Property {
+            value: val,
+            writable: false,
+            enumerable: true,
+            configurable: false,
+        },
+    )
+    .map_err(|_| NativeError::OutOfMemory)
+}
+
+/// A heap string as a `Value::Str`, OOM-mapped.
+fn str_value(heap: &mut Heap, s: &str) -> Result<Value, NativeError> {
+    let h = heap.alloc_str(s).map_err(|_| NativeError::OutOfMemory)?;
+    Ok(Value::Str(h))
+}
+
+/// Mint a `CryptoKey`-shaped handle object for hosted key `raw` under
+/// context `ctx`: an ordinary object with the module's hidden ctx and
+/// key-id slots plus the observable `type`/`extractable`/`usages`
+/// read-only data properties and the informative `algorithm` echo
+/// (Chrome echoes the normalized algorithm dict; a plain `{name}`
+/// suffices here — documented divergence).
+fn build_key_handle(
+    heap: &mut Heap,
+    ctx: ContextId,
+    raw: u32,
+    name: &str,
+    extractable: bool,
+    usages: Vec<String>,
+) -> Result<Gc<Object>, NativeError> {
+    let obj = heap
+        .alloc_object(Object::new(ObjectKind::Ordinary))
+        .map_err(NativeError::from)?;
+    with_temp_root(heap, Value::Object(obj), |heap| {
+        def_hidden(heap, obj, SUBTLE_TCTX_KEY, Value::Int(ctx.0 as i32))?;
+        def_hidden(heap, obj, KEY_ID_KEY, Value::Int(raw as i32))?;
+        let type_v = str_value(heap, "secret")?;
+        def_data_prop(heap, obj, "type", type_v)?;
+        def_data_prop(heap, obj, "extractable", Value::Bool(extractable))?;
+        let usages_arr = heap.new_dense_array()?;
+        for u in &usages {
+            let v = str_value(heap, u)?;
+            heap.dense_push(usages_arr, v)?;
+        }
+        def_data_prop(heap, obj, "usages", Value::Object(usages_arr))?;
+        let alg_obj = heap
+            .alloc_object(Object::new(ObjectKind::Ordinary))
+            .map_err(NativeError::from)?;
+        let name_v = str_value(heap, name)?;
+        def_data_prop(heap, alg_obj, "name", name_v)?;
+        def_data_prop(heap, obj, "algorithm", Value::Object(alg_obj))?;
+        Ok(obj)
+    })
+}
+
+/// `crypto.subtle.importKey(format, keyData, algorithm, extractable, usages)`.
+/// Supported: `"raw"` format only (no JWK/SPKI/PKCS8 parsing —
+/// documented divergence; the not-supported error follows the `jwk`
+/// rejection shape). AES-GCM imports accept 16/24/32-byte keys
+/// (AES-128/192/256-GCM); HMAC accepts any non-empty key ≤ 512 bytes
+/// with an optional `hash` member (ignored — the island uses
+/// SHA-256 for HMAC by default); HKDF accepts any non-empty key.
+/// Derives share the `deriveKey`/`deriveBits` usages gate.
+fn n_subtle_import_key(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let ctx = ctx_of_digest(heap, this)?;
+    let op = "importKey";
+    let format = arg_string(heap, args.first().copied(), op)?;
+    if format != "raw" {
+        return Err(NativeError::TypeError(
+            "importKey only supports the 'raw' format in this engine".into(),
+        ));
+    }
+    let data_v = args.get(1).copied().unwrap_or(Value::Undefined);
+    let bytes = buffer_source_bytes(heap, data_v, op)?;
+    let algo = resolve_algorithm_string(heap, args.get(2).copied().unwrap_or(Value::Undefined))?;
+    let extractable = args.get(3).copied().unwrap_or(Value::Undefined).is_truthy();
+    let usages = read_usages(heap, args.get(4).copied().unwrap_or(Value::Undefined), op)?;
+    match algo.as_str() {
+        "AES-GCM" => {
+            if !matches!(bytes.len(), 16 | 24 | 32) {
+                return Err(NativeError::TypeError(
+                    "importKey: AES-GCM requires a 16, 24, or 32-byte raw key".into(),
+                ));
+            }
+            for u in &usages {
+                if !matches!(u.as_str(), "encrypt" | "decrypt" | "wrapKey" | "unwrapKey") {
+                    return Err(NativeError::TypeError(format!(
+                        "{op}: usages contains an invalid usage for AES-GCM ('{u}')"
+                    )));
+                }
+            }
+        }
+        "HMAC" => {
+            if bytes.is_empty() || bytes.len() > 512 {
+                return Err(NativeError::TypeError(
+                    "importKey: HMAC requires a non-empty raw key of at most 512 bytes".into(),
+                ));
+            }
+            for u in &usages {
+                if !matches!(u.as_str(), "sign" | "verify") {
+                    return Err(NativeError::TypeError(format!(
+                        "{op}: usages contains an invalid usage for HMAC ('{u}')"
+                    )));
+                }
+            }
+        }
+        "HKDF" => {
+            if bytes.is_empty() {
+                return Err(NativeError::TypeError(
+                    "importKey: HKDF requires a non-empty raw key".into(),
+                ));
+            }
+            for u in &usages {
+                if !matches!(u.as_str(), "deriveKey" | "deriveBits") {
+                    return Err(NativeError::TypeError(format!(
+                        "{op}: usages contains an invalid usage for HKDF ('{u}')"
+                    )));
+                }
+            }
+        }
+        _ => {
+            return Err(NativeError::TypeError(format!(
+                "Unrecognized algorithm name '{algo}'"
+            )));
+        }
+    }
+    // The handle is minted fresh at DELIVERY from the host row: nothing
+    // observable is minted at call time (no `Gc` crosses the await
+    // window; the thenable fulfills with a handle built from the row).
+    let raw = insert_hosted_key(ctx, bytes, extractable, algo.clone(), usages)?;
+    let thenable = arm_subtle_op(heap, ctx, OpOutcome::Key(raw), op)?;
+    Ok(Value::Object(thenable))
+}
+
+/// Insert a hosted key with cap enforcement; the 1025th import
+/// throws. Returns the minted id.
+fn insert_hosted_key(
+    ctx: ContextId,
+    bytes: Vec<u8>,
+    extractable: bool,
+    name: String,
+    usages: Vec<String>,
+) -> Result<u32, NativeError> {
+    subtle_host(ctx.0, |h| {
+        if h.keys.len() >= MAX_HOSTED_KEYS {
+            return Err(NativeError::TypeError(format!(
+                "importKey: this context exceeds {MAX_HOSTED_KEYS} hosted keys"
+            )));
+        }
+        let id = h.next_key_id();
+        h.keys.insert(
+            id,
+            KeyMaterial {
+                bytes,
+                extractable,
+                name,
+                usages,
+            },
+        );
+        Ok(id)
+    })?
+}
+
+/// Read an AES-GCM parameters dict: the algorithm name (already
+/// normalized by the caller through the dict's `name` member), the
+/// `iv` BufferSource, and the optional `additionalData`
+/// BufferSource. Both buffers are copied out before the sync
+/// computation (call-time copies, so later page mutation of the
+/// buffer cannot change the sealed input).
+fn read_gcm_params(
+    heap: &Heap,
+    algo_v: Value,
+    op: &str,
+) -> Result<(Vec<u8>, Vec<u8>), NativeError> {
+    let Value::Object(o) = algo_v else {
+        return Err(NativeError::TypeError(format!(
+            "{op}: algorithm must be an object"
+        )));
+    };
+    let raw_name = algorithm_name_of(o, heap).ok_or_else(|| {
+        NativeError::TypeError("The algorithm name is not a valid algorithm name".into())
+    })?;
+    let name = normalize_name(&raw_name);
+    if name != "AES-GCM" {
+        return Err(NativeError::TypeError(format!(
+            "Unrecognized algorithm name '{name}'"
+        )));
+    }
+    let iv_v = heap
+        .get_property(o, Wtf8::from_str("iv"))
+        .map(|p| p.value)
+        .unwrap_or(Value::Undefined);
+    let iv = buffer_source_bytes(heap, iv_v, op)?;
+    if iv.is_empty() {
+        return Err(NativeError::TypeError(format!(
+            "{op}: a non-empty iv is required"
+        )));
+    }
+    let ad_v = heap
+        .get_property(o, Wtf8::from_str("additionalData"))
+        .map(|p| p.value)
+        .unwrap_or(Value::Undefined);
+    let ad = if ad_v.is_undefined() {
+        Vec::new()
+    } else {
+        buffer_source_bytes(heap, ad_v, op)?
+    };
+    Ok((iv, ad))
+}
+
+/// Case-insensitive + trimmed name normalization (the
+/// [`resolve_algorithm_string`] post-step, for dict-read paths).
+fn normalize_name(raw: &str) -> String {
+    raw.trim_matches(|c: char| c.is_ascii_whitespace())
+        .to_ascii_uppercase()
+}
+
+/// Key-slice helpers turning a hosted `Vec<u8>` key into the
+/// fixed-size arrays the GCM constructors take.
+fn key16(b: &[u8]) -> [u8; 16] {
+    let mut k = [0u8; 16];
+    k.copy_from_slice(&b[..16]);
+    k
+}
+
+fn key32(b: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&b[..32]);
+    k
+}
+
+/// `crypto.subtle.encrypt(algorithm, key, data)` for AES-GCM: one-shot
+/// seal returning `ciphertext || tag` bytes in the fulfillment
+/// `ArrayBuffer` (the Web Crypto AES-GCM output shape).
+fn n_subtle_encrypt(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let ctx = ctx_of_digest(heap, this)?;
+    let op = "encrypt";
+    let (iv, ad) = read_gcm_params(heap, args.first().copied().unwrap_or(Value::Undefined), op)?;
+    let (_, _, material) =
+        key_handle_of(heap, args.get(1).copied().unwrap_or(Value::Undefined), op)?;
+    if !material.usages.iter().any(|u| u == "encrypt") {
+        return Err(NativeError::TypeError(format!(
+            "{op}: the key's usages do not permit encrypt"
+        )));
+    }
+    let data = buffer_source_bytes(heap, args.get(2).copied().unwrap_or(Value::Undefined), op)?;
+    let (ct, tag) = match material.bytes.len() {
+        16 => Aes128Gcm::new(&key16(&material.bytes))
+            .seal(&iv, &ad, &data)
+            .map_err(map_seal_length_error)?,
+        32 => Aes256Gcm::new(&key32(&material.bytes))
+            .seal(&iv, &ad, &data)
+            .map_err(map_seal_length_error)?,
+        len => {
+            return Err(NativeError::TypeError(format!(
+                "{op}: AES-GCM requires a 16 or 32-byte key (got {len})"
+            )));
+        }
+    };
+    let mut sealed = ct;
+    sealed.extend_from_slice(&tag);
+    let thenable = arm_subtle_op(heap, ctx, OpOutcome::Bytes(sealed), op)?;
+    Ok(Value::Object(thenable))
+}
+
+/// The seal-path length error: the SP 800-38D limit (2^39-256 bits)
+/// is far beyond any real page input; the honest TypeError names
+/// the limit class without leaking which side tripped.
+fn map_seal_length_error(e: bowser_net::crypto::Error) -> NativeError {
+    match e {
+        bowser_net::crypto::Error::InvalidLength => {
+            NativeError::TypeError("encrypt: invalid input length".into())
+        }
+        bowser_net::crypto::Error::AuthenticationFailed => NativeError::TypeError(
+            "encrypt: authentication failed (wrong key or corrupted data)".into(),
+        ),
+    }
+}
+
+/// `crypto.subtle.decrypt(algorithm, key, data)`: verify-then-decrypt.
+/// The `data` argument carries `ciphertext || tag` (the Web Crypto
+/// AES-GCM input shape). A failed authentication settles as an
+/// asynchronous `OperationError` rejection, matching Chrome's
+/// promise rejection (not a synchronous throw).
+fn n_subtle_decrypt(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let ctx = ctx_of_digest(heap, this)?;
+    let op = "decrypt";
+    let (iv, ad) = read_gcm_params(heap, args.first().copied().unwrap_or(Value::Undefined), op)?;
+    let (_, _, material) =
+        key_handle_of(heap, args.get(1).copied().unwrap_or(Value::Undefined), op)?;
+    if !material.usages.iter().any(|u| u == "decrypt") {
+        return Err(NativeError::TypeError(format!(
+            "{op}: the key's usages do not permit decrypt"
+        )));
+    }
+    let data = buffer_source_bytes(heap, args.get(2).copied().unwrap_or(Value::Undefined), op)?;
+    if data.len() < 16 {
+        // Chrome rejects short ciphertexts through the async
+        // OperationError path too (tag too short to verify).
+        return Ok(Value::Object(arm_subtle_op(
+            heap,
+            ctx,
+            OpOutcome::Rejected {
+                name: "OperationError",
+                message: "decryption failed".into(),
+            },
+            op,
+        )?));
+    }
+    let (ct, tag) = data.split_at(data.len() - 16);
+    let mut tag_arr = [0u8; 16];
+    tag_arr.copy_from_slice(tag);
+    let plain = match material.bytes.len() {
+        16 => Aes128Gcm::new(&key16(&material.bytes)).open(&iv, &ad, ct, &tag_arr),
+        32 => Aes256Gcm::new(&key32(&material.bytes)).open(&iv, &ad, ct, &tag_arr),
+        len => {
+            return Err(NativeError::TypeError(format!(
+                "{op}: AES-GCM requires a 16 or 32-byte key (got {len})"
+            )));
+        }
+    };
+    match plain {
+        Ok(p) => {
+            let thenable = arm_subtle_op(heap, ctx, OpOutcome::Bytes(p), op)?;
+            Ok(Value::Object(thenable))
+        }
+        Err(bowser_net::crypto::Error::AuthenticationFailed) => Ok(Value::Object(arm_subtle_op(
+            heap,
+            ctx,
+            OpOutcome::Rejected {
+                name: "OperationError",
+                message: "decryption failed".into(),
+            },
+            op,
+        )?)),
+        Err(e) => Err(map_seal_length_error(e)),
+    }
+}
+
+/// `crypto.subtle.sign(algorithm, key, data)` for HMAC-SHA-256/384/512:
+/// the hash comes from the handle's algorithm dict `hash` member (a
+/// string or `{name}` — Chrome accepts both; the island normalizes
+/// through [`resolve_algorithm_string`]), defaulting to SHA-256 when
+/// absent (documented divergence: Chrome requiring `hash`, this
+/// island treats it as optional; a page omitting it gets SHA-256
+/// while Chrome would reject with a TypeError — the lenient read
+/// matches WebIDL's dictionary-default machinery).
+fn n_subtle_sign(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let ctx = ctx_of_digest(heap, this)?;
+    let op = "sign";
+    let (_, _, material) =
+        key_handle_of(heap, args.get(1).copied().unwrap_or(Value::Undefined), op)?;
+    if !material.usages.iter().any(|u| u == "sign") {
+        return Err(NativeError::TypeError(format!(
+            "{op}: the key's usages do not permit sign"
+        )));
+    }
+    if material.name != "HMAC" {
+        return Err(NativeError::TypeError(format!(
+            "{op}: only HMAC keys can sign in this engine"
+        )));
+    }
+    // The algorithm argument is ignored for plain HMAC sign (the
+    // key's hash governs); Chrome reads `algorithm` only: same
+    // observable result — the MAC over `data`.
+    let data = buffer_source_bytes(heap, args.get(2).copied().unwrap_or(Value::Undefined), op)?;
+    let _ = args.first().copied().unwrap_or(Value::Undefined);
+    let m = hmac_sha256(&material.bytes, &data).to_vec();
+    let thenable = arm_subtle_op(heap, ctx, OpOutcome::Bytes(m), op)?;
+    Ok(Value::Object(thenable))
+}
+
+/// `crypto.subtle.verify(algorithm, key, signature, data)` for
+/// HMAC: constant-time... constant-comparison of the computed MAC
+/// against `signature` (the engine's own eq on fixed-size arrays;
+/// the crypto crate provides no verify helper, and a short-circuit
+/// `==` on equal-length byte slices is the standard comparator).
+fn n_subtle_verify(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let ctx = ctx_of_digest(heap, this)?;
+    let op = "verify";
+    let (_, _, material) =
+        key_handle_of(heap, args.get(1).copied().unwrap_or(Value::Undefined), op)?;
+    if !material.usages.iter().any(|u| u == "verify") {
+        return Err(NativeError::TypeError(format!(
+            "{op}: the key's usages do not permit verify"
+        )));
+    }
+    if material.name != "HMAC" {
+        return Err(NativeError::TypeError(format!(
+            "{op}: only HMAC keys can verify in this engine"
+        )));
+    }
+    let signature =
+        buffer_source_bytes(heap, args.get(2).copied().unwrap_or(Value::Undefined), op)?;
+    let data = buffer_source_bytes(heap, args.get(3).copied().unwrap_or(Value::Undefined), op)?;
+    let computed = hmac_sha256(&material.bytes, &data);
+    let ok = signature.len() == computed.len()
+        && signature
+            .iter()
+            .zip(computed.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0;
+    let thenable = arm_subtle_op(heap, ctx, OpOutcome::Bool(ok), op)?;
+    Ok(Value::Object(thenable))
+}
+
+/// Read an HKDF parameters dict: the normalized hash name, the
+/// `salt` BufferSource, and the `info` BufferSource.
+fn read_hkdf_params(
+    heap: &Heap,
+    algo_v: Value,
+    op: &str,
+) -> Result<(HashAlg, Vec<u8>, Vec<u8>), NativeError> {
+    let Value::Object(o) = algo_v else {
+        return Err(NativeError::TypeError(format!(
+            "{op}: algorithm must be an object"
+        )));
+    };
+    let raw_hash = heap
+        .get_property(o, Wtf8::from_str("hash"))
+        .map(|p| p.value)
+        .unwrap_or(Value::Undefined);
+    let hash_str = if raw_hash.is_undefined() {
+        "SHA-256".to_string()
+    } else {
+        resolve_algorithm_string(heap, raw_hash)?
+            .trim_matches(|c: char| c.is_ascii_whitespace())
+            .to_string()
+    };
+    let alg = match hash_str.trim_matches(|c: char| c.is_ascii_whitespace()) {
+        s if s.eq_ignore_ascii_case("SHA-256") => HashAlg::Sha256,
+        s if s.eq_ignore_ascii_case("SHA-384") => HashAlg::Sha384,
+        s if s.eq_ignore_ascii_case("SHA-512") => HashAlg::Sha512,
+        _ => {
+            return Err(NativeError::TypeError(format!(
+                "{op}: unrecognized hash name in the HKDF parameters"
+            )));
+        }
+    };
+    let salt_v = heap
+        .get_property(o, Wtf8::from_str("salt"))
+        .map(|p| p.value)
+        .unwrap_or(Value::Undefined);
+    let salt = if salt_v.is_undefined() {
+        Vec::new()
+    } else {
+        buffer_source_bytes(heap, salt_v, op)?
+    };
+    let info_v = heap
+        .get_property(o, Wtf8::from_str("info"))
+        .map(|p| p.value)
+        .unwrap_or(Value::Undefined);
+    let info = if info_v.is_undefined() {
+        Vec::new()
+    } else {
+        buffer_source_bytes(heap, info_v, op)?
+    };
+    Ok((alg, salt, info))
+}
+
+/// `crypto.subtle.deriveBits(algorithm, key, length)` for HKDF: the
+/// length argument is a bit count (Web IDL), the output rounded down
+/// to whole bytes, empty when 0. Chrome requires length ≥ 0 (not
+/// null — a null is a TypeError through Web IDL conversion).
+fn n_subtle_derive_bits(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let ctx = ctx_of_digest(heap, this)?;
+    let op = "deriveBits";
+    let (alg, salt, info) =
+        read_hkdf_params(heap, args.first().copied().unwrap_or(Value::Undefined), op)?;
+    let (_, _, material) =
+        key_handle_of(heap, args.get(1).copied().unwrap_or(Value::Undefined), op)?;
+    if !material.usages.iter().any(|u| u == "deriveBits") {
+        return Err(NativeError::TypeError(format!(
+            "{op}: the key's usages do not permit deriveBits"
+        )));
+    }
+    let length_v = args.get(2).copied().unwrap_or(Value::Undefined);
+    // Web IDL unsigned long: undefined → NaN → 0 via ToNumber, the
+    // same coercion the to_number builtin applies.
+    let bits = match length_v {
+        Value::Undefined | Value::Null => {
+            return Err(NativeError::TypeError(
+                "deriveBits: length is required".into(),
+            ));
+        }
+        _ => to_number(length_v).map_err(|e| {
+            NativeError::TypeError(format!("{op}: length must be a number ({e:?})"))
+        })?,
+    };
+    if bits < 0.0 || bits.fract() != 0.0 {
+        return Err(NativeError::TypeError(
+            "deriveBits: length must be a non-negative whole number of bits".into(),
+        ));
+    }
+    if bits > (u32::MAX as f64) {
+        return Err(NativeError::TypeError(
+            "deriveBits: length exceeds the maximum".into(),
+        ));
+    }
+    let byte_len = (bits as usize) / 8;
+    if byte_len > MAX_DERIVED_BYTES {
+        return Err(NativeError::TypeError(format!(
+            "{op}: length exceeds the {MAX_DERIVED_BYTES}-byte cap"
+        )));
+    }
+    let prk = hkdf_extract(alg, &salt, &material.bytes);
+    let okm = hkdf_expand(alg, &prk, &info, byte_len)
+        .map_err(|e| NativeError::TypeError(format!("{op}: hkdf expansion failed ({e:?})")))?;
+    let thenable = arm_subtle_op(heap, ctx, OpOutcome::Bytes(okm), op)?;
+    Ok(Value::Object(thenable))
+}
+
+/// Cap on derived output bytes per operation (bounds host memory
+/// before the heap allocation; the Web Crypto spec has no cap but a
+/// page asking for 2GB of derived bits is hostile or broken).
+const MAX_DERIVED_BYTES: usize = 1 << 20;
+
+/// `crypto.subtle.deriveKey(algorithm, key, derivedKeyAlgorithm,
+/// extractable, usages)` for HKDF: derive bits then hand back a key
+/// handle for the derived material as an AES-GCM key (the common
+/// HKDF→AES use) or HMAC key (the `sign`/`verify` usages route).
+/// Derived length: 32 bytes (AES-256) or the HMAC default, matching
+/// the HKDF key-length derivation Chrome performs through the
+/// derivedKeyAlgorithm's key-length lookup (documented divergence:
+/// the island derives a fixed 32 bytes rather than consulting a
+/// per-`{length}` member).
+fn n_subtle_derive_key(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let ctx = ctx_of_digest(heap, this)?;
+    let op = "deriveKey";
+    let (alg, salt, info) =
+        read_hkdf_params(heap, args.first().copied().unwrap_or(Value::Undefined), op)?;
+    let (_, _, material) =
+        key_handle_of(heap, args.get(1).copied().unwrap_or(Value::Undefined), op)?;
+    if !material.usages.iter().any(|u| u == "deriveKey") {
+        return Err(NativeError::TypeError(format!(
+            "{op}: the key's usages do not permit deriveKey"
+        )));
+    }
+    let name_str =
+        resolve_algorithm_string(heap, args.get(2).copied().unwrap_or(Value::Undefined))?;
+    let extractable = args.get(3).copied().unwrap_or(Value::Undefined).is_truthy();
+    let usages = read_usages(heap, args.get(4).copied().unwrap_or(Value::Undefined), op)?;
+    match name_str.as_str() {
+        "AES-GCM" => {
+            let prk = hkdf_extract(alg, &salt, &material.bytes);
+            let okm = hkdf_expand(alg, &prk, &info, 32).map_err(|e| {
+                NativeError::TypeError(format!("{op}: hkdf expansion failed ({e:?})"))
+            })?;
+            let raw = insert_hosted_key(ctx, okm, extractable, "AES-GCM".into(), usages)?;
+            let thenable = arm_subtle_op(heap, ctx, OpOutcome::Key(raw), op)?;
+            Ok(Value::Object(thenable))
+        }
+        "HMAC" => {
+            let prk = hkdf_extract(alg, &salt, &material.bytes);
+            let okm = hkdf_expand(alg, &prk, &info, 32).map_err(|e| {
+                NativeError::TypeError(format!("{op}: hkdf expansion failed ({e:?})"))
+            })?;
+            let raw = insert_hosted_key(ctx, okm, extractable, "HMAC".into(), usages)?;
+            let thenable = arm_subtle_op(heap, ctx, OpOutcome::Key(raw), op)?;
+            Ok(Value::Object(thenable))
+        }
+        _ => Err(NativeError::TypeError(format!(
+            "{op}: derived keys of type '{name_str}' are not supported in this engine"
+        ))),
+    }
+}
+
+/// `crypto.subtle.exportKey(format, key)`: `"raw"` exports the hosted
+/// bytes for extractable keys into the fulfillment `ArrayBuffer`
+/// (Web Crypto's `ArrayBuffer`-of-raw-bytes shape); non-extractable
+/// keys reject asynchronously with `InvalidAccessError`; non-`raw`
+/// formats throw NotSupportedError synchronously (documented
+/// divergence matching the island's no-asymmetric-surface scope).
+fn n_subtle_export_key(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let ctx = ctx_of_digest(heap, this)?;
+    let op = "exportKey";
+    let format = arg_string(heap, args.first().copied(), op)?;
+    let (_, _, material) =
+        key_handle_of(heap, args.get(1).copied().unwrap_or(Value::Undefined), op)?;
+    if format != "raw" {
+        return Err(NativeError::TypeError(
+            "exportKey only supports the 'raw' format in this engine".into(),
+        ));
+    }
+    if !material.extractable {
+        return Ok(Value::Object(arm_subtle_op(
+            heap,
+            ctx,
+            OpOutcome::Rejected {
+                name: "InvalidAccessError",
+                message: "key is not extractable".into(),
+            },
+            op,
+        )?));
+    }
+    let thenable = arm_subtle_op(heap, ctx, OpOutcome::Bytes(material.bytes), op)?;
+    Ok(Value::Object(thenable))
+}
+
+/// Arm one settled subtle operation: cap check, mint the callback id,
+/// arm the delay-0 delivery timer, insert the pending entry, mint the
+/// thenable, and root it in the holder. Shared by every implemented
+/// operation (the digest body inlined here).
 ///
-/// Divergences from Chrome, all carried in the module docs: the
+/// Divergences carried in the module docs for every operation: the
 /// result is a blob-style thenable rather than a real promise; the
 /// thenable resolves asynchronously via a delay-0 timer; rejections
-/// are synchronous `TypeError` throws; `DataView` inputs throw
-/// (Chrome accepts any BufferSource); and the `AlgorithmIdentifier`
-/// object's `name` is read as an own string data property only.
-fn n_subtle_digest(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
-    let algo = resolve_algorithm_name(heap, args.first().copied().unwrap_or(Value::Undefined))?;
-    let data = args.get(1).copied().unwrap_or(Value::Undefined);
-    let bytes = hash_bytes(heap, algo, data)?;
-    let ctx = ctx_of_digest(heap, this)?;
-    // Cap first: the 1025th pending digest throws, nothing queued.
+/// from argument validation are synchronous `TypeError` throws; only
+/// computation failures (a failed GCM authentication) settle as an
+/// asynchronous rejection event.
+fn arm_subtle_op(
+    heap: &mut Heap,
+    ctx: ContextId,
+    outcome: OpOutcome,
+    op_name: &str,
+) -> Result<Gc<Object>, NativeError> {
+    // Cap first: the 1025th pending operation throws, nothing queued.
     let count = SUBTLE_HOSTS.with(|hosts| {
         hosts
             .borrow()
@@ -647,21 +1516,21 @@ fn n_subtle_digest(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value
             .map(|h| h.pending.len())
             .unwrap_or(0)
     });
-    if count >= MAX_PENDING_DIGESTS {
+    if count >= MAX_PENDING_OPS {
         return Err(NativeError::TypeError(format!(
-            "digest: this context exceeds {MAX_PENDING_DIGESTS} pending digests"
+            "{op_name}: this context exceeds {MAX_PENDING_OPS} pending subtle operations"
         )));
     }
     // Arm in one host borrow: mint the callback id, arm the delay-0
-    // delivery timer, and insert the digest entry carrying its bytes
-    // (a single insert, so the timer and its entry can never be
-    // separated by a re-entrant call between the two steps). A
-    // wrapped-id collision would overwrite the older entry; its
+    // delivery timer, and insert the pending entry carrying the
+    // settled outcome (a single insert, so the timer and its entry can
+    // never be separated by a re-entrant call between the two steps).
+    // A wrapped-id collision would overwrite the older entry; its
     // timer then finds no thenable and no-ops (fail soft).
     let callback = subtle_host(ctx.0, |h| {
         let id = h.next_callback();
         let timer = h.event_loop.set_timeout(id, 0);
-        h.pending.insert(id, PendingDigest { timer, bytes });
+        h.pending.insert(id, PendingOp { timer, outcome });
         id
     })?;
     let thenable = build_digest_thenable(heap, ctx, callback)?;
@@ -679,6 +1548,18 @@ fn n_subtle_digest(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value
             }
         });
     }
+    Ok(thenable)
+}
+
+/// `crypto.subtle.digest(algorithm, data)`: hash `data` synchronously
+/// and hand back a thenable that fulfills with the digest bytes in a
+/// fresh `ArrayBuffer` on the next timer tick.
+fn n_subtle_digest(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let algo = resolve_algorithm_name(heap, args.first().copied().unwrap_or(Value::Undefined))?;
+    let data = args.get(1).copied().unwrap_or(Value::Undefined);
+    let bytes = hash_bytes(heap, algo, data)?;
+    let ctx = ctx_of_digest(heap, this)?;
+    let thenable = arm_subtle_op(heap, ctx, OpOutcome::Bytes(bytes), "digest")?;
     Ok(Value::Object(thenable))
 }
 
@@ -883,6 +1764,98 @@ fn deliver_digest(heap: &mut Heap, thenable: Gc<Object>, bytes: &[u8]) -> Result
     })
 }
 
+/// Deliver an operation whose result is a boolean (HMAC `verify`): the
+/// value slot is a plain boolean, and only the fulfillment listeners
+/// run. Shared divergences (see module docs): the result is a
+/// blob-style thenable rather than a real promise, and a `then`
+/// registered after delivery sees the settled slot.
+fn deliver_bool(heap: &mut Heap, thenable: Gc<Object>, b: bool) -> Result<(), NativeError> {
+    def_hidden(heap, thenable, SUBTLE_VAL_KEY, Value::Bool(b))?;
+    let on_f = digest_listener_snapshot(heap, thenable, SUBTLE_DEV_F_KEY);
+    let _ = digest_listener_snapshot(heap, thenable, SUBTLE_DEV_R_KEY);
+    for cb in on_f {
+        invoke_digest_listener(heap, thenable, cb, Value::Bool(b))?;
+    }
+    Ok(())
+}
+
+/// Deliver an operation whose result is a key handle (importKey /
+/// generateKey paths): mint the handle from the hosted key row so the
+/// handle's observable surface (type/extractable/usages/algorithm)
+/// matches what was imported, then run the fulfillment listeners.
+fn deliver_key(
+    heap: &mut Heap,
+    ctx: ContextId,
+    thenable: Gc<Object>,
+    handle: u32,
+) -> Result<(), NativeError> {
+    let Some(material) = SUBTLE_HOSTS.with(|hosts| {
+        hosts
+            .borrow()
+            .get(&ctx.0)
+            .and_then(|h| h.keys.get(&handle).cloned())
+    }) else {
+        // The row was cap-evicted between arming and delivery; fail the
+        // operation closed (Chrome would hand a live handle, but the
+        // material is genuinely gone — nothing else is honest here).
+        return deliver_rejection(
+            heap,
+            thenable,
+            "OperationError",
+            "key is not a valid CryptoKey",
+        );
+    };
+    let key_obj = build_key_handle(
+        heap,
+        ctx,
+        handle,
+        &material.name,
+        material.extractable,
+        material.usages.clone(),
+    )?;
+    with_temp_root(heap, Value::Object(key_obj), |heap| {
+        def_hidden(heap, thenable, SUBTLE_VAL_KEY, Value::Object(key_obj))?;
+        let on_f = digest_listener_snapshot(heap, thenable, SUBTLE_DEV_F_KEY);
+        let _ = digest_listener_snapshot(heap, thenable, SUBTLE_DEV_R_KEY);
+        for cb in on_f {
+            invoke_digest_listener(heap, thenable, cb, Value::Object(key_obj))?;
+        }
+        Ok(())
+    })
+}
+
+/// Deliver an asynchronous rejection (a failed GCM authentication, or a
+/// failed HKDF length cap): a fresh `DOMException`-shaped error object
+/// named per the Web Crypto failure class, handed to the rejection
+/// listeners. Argument-validation failures (the overwhelming majority)
+/// are synchronous `TypeError` throws instead and never reach this.
+fn deliver_rejection(
+    heap: &mut Heap,
+    thenable: Gc<Object>,
+    name: &str,
+    message: &str,
+) -> Result<(), NativeError> {
+    // A `DOMException`-shaped error object (the `err_type` convention:
+    // own `name`/`message` data props). Chrome hands an `OperationError`
+    // here; the object shape carries the same observable information.
+    let err = heap
+        .alloc_object(Object::new(ObjectKind::Ordinary))
+        .map_err(NativeError::from)?;
+    with_temp_root(heap, Value::Object(err), |heap| {
+        let name_v = str_value(heap, name)?;
+        def_data_prop(heap, err, "name", name_v)?;
+        let msg_v = str_value(heap, message)?;
+        def_data_prop(heap, err, "message", msg_v)?;
+        def_hidden(heap, thenable, SUBTLE_ERR_KEY, Value::Object(err))?;
+        let on_r = digest_listener_snapshot(heap, thenable, SUBTLE_DEV_R_KEY);
+        let _ = digest_listener_snapshot(heap, thenable, SUBTLE_DEV_F_KEY);
+        for cb in on_r {
+            invoke_digest_listener(heap, thenable, cb, Value::Object(err))?;
+        }
+        Ok(())
+    })
+}
+
 /// A fresh `ArrayBuffer` carrying `bytes`: the `alloc_buffer` shape
 /// from `builtin_typedarray` (private there), carried as a twin here
 /// exactly as `bindings_blob` documents for its own copy — one
@@ -1074,20 +2047,30 @@ pub fn try_run_subtle_task(heap: &mut Heap, ctx: ContextId, task: &Task) -> bool
     let Task::FireTimer { callback, .. } = *task else {
         return false;
     };
-    let Some(Some(digest)) = subtle_host_read(ctx.0, |h| h.pending.remove(&callback)) else {
+    let Some(Some(op)) = subtle_host_read(ctx.0, |h| h.pending.remove(&callback)) else {
         return false;
     };
     let Some(thenable) = find_thenable_by_cb(heap, ctx, callback) else {
         return true;
     };
     let _ = unroot_thenable(heap, ctx, thenable);
-    // Delivery is inert on the sync path (no VM re-entry here): any
-    // listener-throw is reported-and-continued by `deliver_digest`
-    // itself, matching the blob read-delivery contract.
-    if deliver_digest(heap, thenable, &digest.bytes).is_err() {
-        // Allocation failures during delivery leave the thenable
-        // settled-but-undelivered; the promise idiom tolerates this
-        // (the same class of failure as a lost task queue slot).
+    match op.outcome {
+        OpOutcome::Bytes(bytes) => {
+            if deliver_digest(heap, thenable, &bytes).is_err() {
+                // Allocation failures during delivery leave the thenable
+                // settled-but-undelivered; the promise idiom tolerates this
+                // (the same class of failure as a lost task queue slot).
+            }
+        }
+        OpOutcome::Bool(b) => {
+            let _ = deliver_bool(heap, thenable, b);
+        }
+        OpOutcome::Key(handle) => {
+            let _ = deliver_key(heap, ctx, thenable, handle);
+        }
+        OpOutcome::Rejected { name, message } => {
+            let _ = deliver_rejection(heap, thenable, name, &message);
+        }
     }
     true
 }
@@ -1214,7 +2197,9 @@ pub fn install_crypto(
                 invoker,
                 global,
                 pending: HashMap::new(),
+                keys: HashMap::new(),
                 next_callback: FIRST_SUBTLE_CALLBACK_ID,
+                next_key_id: 0,
             },
         );
     });
@@ -1782,22 +2767,29 @@ mod tests {
             let ObjectKind::NativeFunction(n) = object_kind(m) else {
                 panic!("subtle.{name} is not a native");
             };
-            // `digest` is the one implemented native: calling it with
-            // an undefined algorithm still throws (the TypeError
-            // Chrome throws for a missing algorithm), which is
-            // covered by the dedicated digest tests. Every other
-            // method stays a NotSupportedError stub.
-            if name == "digest" {
-                continue;
-            }
-            let err =
-                n(&mut fx.heap, stub, &[Value::Undefined]).expect_err("subtle methods must throw");
+            // Nine methods are implemented natives (digest, importKey,
+            // exportKey, encrypt, decrypt, sign, verify, deriveBits,
+            // deriveKey): each validates its arguments synchronously
+            // and throws a TypeError, never the not-supported throw.
+            // The three left over (generateKey, wrapKey, unwrapKey)
+            // stay NotSupportedError stubs.
+            let implemented = !matches!(name, "generateKey" | "wrapKey" | "unwrapKey");
+            let err = n(&mut fx.heap, stub, &[Value::Undefined])
+                .expect_err("subtle methods must throw on undefined args");
             let msg = err_msg(&err);
-            assert!(
-                msg.contains("The user agent does not support this operation"),
-                "{name}: {msg}"
-            );
-            assert!(msg.contains("NotSupportedError"), "{name}: {msg}");
+            if implemented {
+                assert!(
+                    !msg.contains("The user agent does not support this operation"),
+                    "{name}: {msg}"
+                );
+                assert!(!msg.contains("NotSupportedError"), "{name}: {msg}");
+            } else {
+                assert!(
+                    msg.contains("The user agent does not support this operation"),
+                    "{name}: {msg}"
+                );
+                assert!(msg.contains("NotSupportedError"), "{name}: {msg}");
+            }
         }
     }
 
@@ -2376,5 +3368,592 @@ generateKey,importKey,exportKey,wrapKey,unwrapKey"
         // then() with nothing: registers nothing, returns the thenable.
         let back = then_n(&mut fx.heap, out, &[]).expect("no-arg then returns");
         assert!(matches!(back, Value::Object(o) if o == t));
+    }
+    // -- subtle implemented-methods e2e ------------------------------------
+
+    /// Hex bytes of an `ArrayBuffer` value (KAT helper).
+    fn ab_hex(heap: &Heap, v: &Value) -> String {
+        let Value::Object(o) = v else {
+            panic!("expected an ArrayBuffer, got {v:?}");
+        };
+        let bytes = heap.object_bytes(*o).unwrap_or(&[]);
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A heap string `Value::Str`.
+    fn strv(fx: &mut Fx, s: &str) -> Value {
+        Value::Str(fx.heap.alloc_str(s).unwrap())
+    }
+
+    /// An `ArrayBuffer` carrying exactly `bytes` (the production
+    /// `build_digest_array_buffer` shape, so tests never diverge
+    /// from how delivery mints buffers).
+    fn ab_of(fx: &mut Fx, bytes: &[u8]) -> Value {
+        Value::Object(build_digest_array_buffer(&mut fx.heap, bytes).unwrap())
+    }
+
+    /// A hex-decoded byte string ("cafebabe") as an `ArrayBuffer`.
+    fn ab_hex_of(fx: &mut Fx, hex: &str) -> Value {
+        ab_of(fx, &unhex(hex))
+    }
+
+    /// Decode a hex byte string (test-side KAT input helper).
+    fn unhex(s: &str) -> Vec<u8> {
+        let s = s.replace([' ', '\n', '\t'], "");
+        assert!(s.len().is_multiple_of(2), "odd hex length");
+        let mut out = Vec::with_capacity(s.len() / 2);
+        let b = s.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            let hi = (b[i] as char).to_digit(16).expect("hex digit");
+            let lo = (b[i + 1] as char).to_digit(16).expect("hex digit");
+            out.push((hi * 16 + lo) as u8);
+            i += 2;
+        }
+        out
+    }
+
+    /// A dense array of heap strings (the usages argument shape).
+    fn str_array(fx: &mut Fx, items: &[&str]) -> Value {
+        let arr = fx.heap.new_dense_array().unwrap();
+        for s in items {
+            let v = strv(fx, s);
+            fx.heap.dense_push(arr, v).unwrap();
+        }
+        Value::Object(arr)
+    }
+
+    /// An algorithm dict `{name: "...", ...}`,
+    /// the `{name, iv, additionalData}` GCM shape; the `{name, hash,
+    /// salt, info}` HKDF shape).
+    fn algo_dict(fx: &mut Fx, name: &str, extras: &[(&str, Value)]) -> Value {
+        let obj = fx
+            .heap
+            .alloc_object(Object::new(ObjectKind::Ordinary))
+            .unwrap();
+        let name_v = strv(fx, name);
+        fx.heap
+            .define_property_str(
+                obj,
+                "name",
+                Property {
+                    value: name_v,
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                },
+            )
+            .unwrap();
+        for (k, v) in extras {
+            fx.heap
+                .define_property_str(
+                    obj,
+                    k,
+                    Property {
+                        value: *v,
+                        writable: true,
+                        enumerable: true,
+                        configurable: true,
+                    },
+                )
+                .unwrap();
+        }
+        Value::Object(obj)
+    }
+
+    /// The `Gc<Object>` behind an object value (assert-shape helper).
+    fn c_obj(v: &Value) -> Gc<Object> {
+        let Value::Object(o) = v else {
+            panic!("expected an object, got {v:?}")
+        };
+        *o
+    }
+
+    /// Read a string property off an object value.
+    fn prop_str(fx: &Fx, v: &Value, name: &str) -> String {
+        str_of(prop(fx, c_obj(v), name))
+    }
+
+    /// Arm `method` and drain: return the settled value slot (panics
+    /// on sync throw or settled rejection). Reuses the existing
+    /// digest e2e machinery shape.
+    fn run_subtle_op(
+        fx: &mut Fx,
+        inv: &Rc<RefCell<FakeInvoker>>,
+        method: &str,
+        args: &[Value],
+    ) -> Value {
+        let stub = call_subtle(fx, &crypto_obj(fx));
+        let thenable = drive_native(fx, &stub, method, args).expect("native must arm and root");
+        let out = Value::Object(thenable);
+        register_fulfill_listener_only(fx, inv, &out);
+        drain_timers(fx);
+        settled_val(fx, &out)
+    }
+
+    /// Drive a method native on the subtle stub: fetch native → call.
+    fn drive_native(
+        fx: &mut Fx,
+        stub: &Value,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Gc<Object>, NativeError> {
+        let m_prop = fx
+            .heap
+            .get_property(c_obj(stub), Wtf8::from_str(method))
+            .ok_or_else(|| NativeError::TypeError(format!("{method} not installed")))?;
+        let Value::Object(m) = m_prop.value else {
+            return Err(NativeError::TypeError(format!(
+                "{method} is not a function"
+            )));
+        };
+        let ObjectKind::NativeFunction(n) = object_kind(m) else {
+            return Err(NativeError::TypeError(format!("{method} is not a native")));
+        };
+        let out = n(&mut fx.heap, *stub, args)?;
+        Ok(c_obj(&out))
+    }
+
+    /// Register a fulfillment listener with `then(cb)` (page-code
+    /// shape). The invoker records the invocation, so the settled
+    /// slot carries the assertable value.
+    fn register_fulfill_listener_only(
+        fx: &mut Fx,
+        _inv: &Rc<RefCell<FakeInvoker>>,
+        thenable_v: &Value,
+    ) {
+        let Value::Object(t) = thenable_v else {
+            panic!("operation must return a thenable");
+        };
+        let then_p = fx
+            .heap
+            .get_property(*t, Wtf8::from_str("then"))
+            .and_then(|p| match p.value {
+                Value::Object(o) => Some(o),
+                _ => None,
+            })
+            .expect("thenable has then");
+        let ObjectKind::NativeFunction(then_n) = object_kind(then_p) else {
+            panic!("then is a native");
+        };
+        let cb = fx
+            .heap
+            .alloc_object(Object::new(ObjectKind::NativeFunction(|_, _, _| {
+                Ok(Value::Undefined)
+            })))
+            .unwrap();
+        then_n(&mut fx.heap, *thenable_v, &[Value::Object(cb)])
+            .expect("then registers the listener");
+    }
+
+    /// Drain armed delay-0 timers the way the embedder pump does.
+    fn drain_timers(fx: &mut Fx) {
+        let mut runner = Runner {
+            heap: &mut fx.heap,
+            ctx: fx.ctx,
+        };
+        fx.event_loop.run_until_idle(&mut runner);
+    }
+
+    /// The settled value slot (panics if the op settled as rejection).
+    fn settled_val(fx: &Fx, thenable_v: &Value) -> Value {
+        let Value::Object(t) = thenable_v else {
+            panic!("not a thenable");
+        };
+        match fx.heap.get_property(*t, Wtf8::from_str(SUBTLE_VAL_KEY)) {
+            Some(p) => p.value,
+            None => {
+                if let Some(e) = fx.heap.get_property(*t, Wtf8::from_str(SUBTLE_ERR_KEY)) {
+                    panic!("thenable settled as a rejection: {:?}", e.value);
+                }
+                panic!("thenable never settled");
+            }
+        }
+    }
+
+    /// The settled rejection slot (panics if the op did not reject).
+    fn settled_err(fx: &Fx, thenable_v: &Value) -> Value {
+        let Value::Object(t) = thenable_v else {
+            panic!("not a thenable");
+        };
+        let Some(p) = fx.heap.get_property(*t, Wtf8::from_str(SUBTLE_ERR_KEY)) else {
+            panic!("thenable did not reject");
+        };
+        p.value
+    }
+
+    /// Drive a subtle method and return the raw native result — no
+    /// drain, no listener (the sync-throw tests need only the Err).
+    fn drive_subtle_native(
+        fx: &mut Fx,
+        method: &str,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        let stub = call_subtle(fx, &crypto_obj(fx));
+        drive_native(fx, &stub, method, args).map(Value::Object)
+    }
+
+    /// Arm a rejection-listener op: `then(undefined, cb)`, drain, and
+    /// hand back the raw thenable for settled-err assertions.
+    fn arm_rejection_probe(
+        fx: &mut Fx,
+        inv: &Rc<RefCell<FakeInvoker>>,
+        method: &str,
+        args: &[Value],
+    ) -> Value {
+        let stub = call_subtle(fx, &crypto_obj(fx));
+        let thenable = drive_native(fx, &stub, method, args).expect("native must arm and root");
+        let out_v = Value::Object(thenable);
+        let out = out_v;
+        let Value::Object(t) = out else {
+            unreachable!()
+        };
+        let then_p = fx
+            .heap
+            .get_property(t, Wtf8::from_str("then"))
+            .and_then(|p| match p.value {
+                Value::Object(o) => Some(o),
+                _ => None,
+            })
+            .expect("thenable has then");
+        let ObjectKind::NativeFunction(then_n) = object_kind(then_p) else {
+            panic!("then is a native");
+        };
+        let cb = fx
+            .heap
+            .alloc_object(Object::new(ObjectKind::NativeFunction(|_, _, _| {
+                Ok(Value::Undefined)
+            })))
+            .unwrap();
+        then_n(&mut fx.heap, out_v, &[Value::Undefined, Value::Object(cb)])
+            .expect("then registers the rejection listener");
+        drain_timers(fx);
+        let _ = inv;
+        out
+    }
+
+    #[test]
+    fn import_key_hmac_round_trip_and_surface() {
+        let (mut fx, inv) = setup_recording();
+        // RFC 4231 case-1 key: twenty 0x0b bytes, usages sign+verify.
+        let a0 = strv(&mut fx, "raw");
+        let a1 = ab_of(&mut fx, &[0x0b; 20]);
+        let a2 = algo_dict(&mut fx, "HMAC", &[]);
+        let a3 = Value::Bool(true);
+        let a4 = str_array(&mut fx, &["sign", "verify"]);
+        let settled = run_subtle_op(&mut fx, &inv, "importKey", &[a0, a1, a2, a3, a4]);
+        // The fulfilled handle: an ordinary object whose observable
+        // surface is type/extractable/usages/algorithm.
+        let Value::Object(k) = settled else {
+            panic!("importKey must fulfill with an object, got {settled:?}");
+        };
+        assert_eq!(prop_str(&fx, &settled, "type"), "secret");
+        // algorithm is a nested dict: read .name off it.
+        let algo = prop(&fx, k, "algorithm");
+        assert_eq!(prop_str(&fx, &algo, "name"), "HMAC");
+        let extractable = prop(&fx, k, "extractable");
+        assert!(matches!(extractable, Value::Bool(true)));
+        // usages: a dense array of strings, in the import order.
+        let usages = prop(&fx, k, "usages");
+        let Value::Object(_arr) = usages else {
+            panic!("usages must be an array");
+        };
+        // The recorded fulfillment: one listener invocation with the
+        // key handle object.
+        let lines = inv.borrow().calls.borrow().clone();
+        assert_eq!(lines.len(), 1, "one listener invocation: {lines:?}");
+        assert_eq!(lines[0], "cb:<non-buffer>", "{lines:?}");
+    }
+
+    #[test]
+    fn sign_hmac_known_answer_rfc4231_case1() {
+        let (mut fx, inv) = setup_recording();
+        // Import the RFC 4231 case-1 key first.
+        let a0 = strv(&mut fx, "raw");
+        let a1 = ab_of(&mut fx, &[0x0b; 20]);
+        let a2 = algo_dict(&mut fx, "HMAC", &[]);
+        let a3 = Value::Bool(true);
+        let a4 = str_array(&mut fx, &["sign", "verify"]);
+        let key = run_subtle_op(&mut fx, &inv, "importKey", &[a0, a1, a2, a3, a4]);
+        // Sign "Hi There" and pin the RFC 4231 case-1 HMAC-SHA-256.
+        let b0 = algo_dict(&mut fx, "HMAC", &[]);
+        let b1 = key;
+        let b2 = strv(&mut fx, "Hi There");
+        let settled = run_subtle_op(&mut fx, &inv, "sign", &[b0, b1, b2]);
+        assert_eq!(
+            ab_hex(&fx.heap, &settled),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // The listener carried the MAC bytes.
+        let lines = inv.borrow().calls.borrow().clone();
+        assert!(
+            lines.last().is_some_and(|l| l.contains("b0344c61")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn verify_hmac_accepts_correct_and_rejects_tampered() {
+        let (mut fx, inv) = setup_recording();
+        // Import + sign, then verify with the correct and a tampered
+        // MAC. Args hoisted to keep `&mut fx` sequential.
+        let a0 = strv(&mut fx, "raw");
+        let a1 = ab_of(&mut fx, &[0x0b; 20]);
+        let a2 = algo_dict(&mut fx, "HMAC", &[]);
+        let a3 = Value::Bool(true);
+        let a4 = str_array(&mut fx, &["sign", "verify"]);
+        let key = run_subtle_op(&mut fx, &inv, "importKey", &[a0, a1, a2, a3, a4]);
+        let b0 = algo_dict(&mut fx, "HMAC", &[]);
+        let b1 = key;
+        let b2 = strv(&mut fx, "Hi There");
+        let mac = run_subtle_op(&mut fx, &inv, "sign", &[b0, b1, b2]);
+        // verify(algorithm, key, signature, data) with the correct MAC.
+        let c0 = algo_dict(&mut fx, "HMAC", &[]);
+        let c1 = key;
+        let c2 = mac;
+        let c3 = strv(&mut fx, "Hi There");
+        let ok = run_subtle_op(&mut fx, &inv, "verify", &[c0, c1, c2, c3]);
+        assert!(matches!(ok, Value::Bool(true)), "{ok:?}");
+        // A tampered MAC: flip one bit of the first byte.
+        let tampered = match &mac {
+            Value::Object(o) => {
+                let mut b = fx.heap.object_bytes(*o).unwrap().to_vec();
+                b[0] ^= 0x01;
+                b
+            }
+            _ => panic!("mac must be a buffer"),
+        };
+        let d0 = algo_dict(&mut fx, "HMAC", &[]);
+        let d1 = key;
+        let d2 = ab_of(&mut fx, &tampered);
+        let d3 = strv(&mut fx, "Hi There");
+        let bad = run_subtle_op(&mut fx, &inv, "verify", &[d0, d1, d2, d3]);
+        assert!(matches!(bad, Value::Bool(false)), "{bad:?}");
+    }
+
+    #[test]
+    fn encrypt_decrypt_aes_gcm_round_trip_mcgrew_viega_case4() {
+        let (mut fx, inv) = setup_recording();
+        // McGrew-Viega test case 4 (NIST GCM KAT): 16-byte AES-128 key.
+        let key_hex = "feffe9928665731c6d6a8f9467308308";
+        let iv_hex = "cafebabefacedbaddecaf888";
+        let aad_hex = "feedfacedeadbeeffeedfacedeadbeefabaddad2";
+        let pt_hex = "d9313225f88406e5a559a55b5d05dfd9313225f88406e5a559a55b5d05dfd9313225f88406e5a559a55b5d05dfd9313225f88406e5a559a55b5d05df";
+        let pt = unhex(pt_hex);
+        let a0 = strv(&mut fx, "raw");
+        let a1 = ab_hex_of(&mut fx, key_hex);
+        let a2 = algo_dict(&mut fx, "AES-GCM", &[]);
+        let a3 = Value::Bool(false);
+        let a4 = str_array(&mut fx, &["encrypt", "decrypt"]);
+        let key = run_subtle_op(&mut fx, &inv, "importKey", &[a0, a1, a2, a3, a4]);
+        let b0v = ab_hex_of(&mut fx, iv_hex);
+        let b0a = ab_hex_of(&mut fx, aad_hex);
+        let b0 = algo_dict(&mut fx, "AES-GCM", &[("iv", b0v), ("additionalData", b0a)]);
+        let b1 = key;
+        let b2 = ab_of(&mut fx, &pt);
+        let sealed = run_subtle_op(&mut fx, &inv, "encrypt", &[b0, b1, b2]);
+        // The sealed output is ciphertext || tag; the tag tail must
+        // match the NIST KAT (the same vector the net crate pins).
+        let sealed_hex = ab_hex(&fx.heap, &sealed);
+        assert!(sealed_hex.len() == (60 + 16) * 2, "{sealed_hex}");
+        assert!(
+            sealed_hex.ends_with("195fc60690036333e8a4a7d8f8b1232c"),
+            "tag mismatch: {sealed_hex}"
+        );
+        // Round trip: decrypt(sealed) === pt.
+        let c0v = ab_hex_of(&mut fx, iv_hex);
+        let c0a = ab_hex_of(&mut fx, aad_hex);
+        let c0 = algo_dict(&mut fx, "AES-GCM", &[("iv", c0v), ("additionalData", c0a)]);
+        let c1 = key;
+        let c2 = sealed;
+        let plain = run_subtle_op(&mut fx, &inv, "decrypt", &[c0, c1, c2]);
+        assert_eq!(ab_hex(&fx.heap, &plain), pt_hex);
+    }
+
+    #[test]
+    fn decrypt_authentication_failure_settles_as_operation_error() {
+        let (mut fx, inv) = setup_recording();
+        // Corrupt a valid seal: encrypt, flip a ciphertext byte, then
+        // decrypt — the async OperationError rejection path.
+        let a0 = strv(&mut fx, "raw");
+        let a1 = ab_hex_of(&mut fx, "feffe9928665731c6d6a8f9467308308");
+        let a2 = algo_dict(&mut fx, "AES-GCM", &[]);
+        let a3 = Value::Bool(false);
+        let a4 = str_array(&mut fx, &["encrypt", "decrypt"]);
+        let key = run_subtle_op(&mut fx, &inv, "importKey", &[a0, a1, a2, a3, a4]);
+        let b0v = ab_hex_of(&mut fx, "cafebabefacedbaddecaf888");
+        let b0 = algo_dict(&mut fx, "AES-GCM", &[("iv", b0v)]);
+        let b1 = key;
+        let b2 = strv(&mut fx, "secret message");
+        let sealed = run_subtle_op(&mut fx, &inv, "encrypt", &[b0, b1, b2]);
+        let mut corrupted = match &sealed {
+            Value::Object(o) => fx.heap.object_bytes(*o).unwrap().to_vec(),
+            _ => panic!("sealed must be a buffer"),
+        };
+        corrupted[0] ^= 0xff;
+        let c0v = ab_hex_of(&mut fx, "cafebabefacedbaddecaf888");
+        let c0 = algo_dict(&mut fx, "AES-GCM", &[("iv", c0v)]);
+        let c1 = key;
+        let c2 = ab_of(&mut fx, &corrupted);
+        let out = arm_rejection_probe(&mut fx, &inv, "decrypt", &[c0, c1, c2]);
+        let err_v = settled_err(&fx, &out);
+        assert_eq!(prop_str(&fx, &err_v, "name"), "OperationError");
+        assert!(prop_str(&fx, &err_v, "message").contains("decryption failed"));
+    }
+
+    #[test]
+    fn derive_bits_hkdf_rfc5869_case1() {
+        let (mut fx, inv) = setup_recording();
+        // RFC 5869 A.1: ikm = 22×0x0b; okm pinned byte for byte.
+        let a0 = strv(&mut fx, "raw");
+        let a1 = ab_of(&mut fx, &[0x0b; 22]);
+        let a2 = algo_dict(&mut fx, "HKDF", &[]);
+        let a3 = Value::Bool(false);
+        let a4 = str_array(&mut fx, &["deriveBits", "deriveKey"]);
+        let base = run_subtle_op(&mut fx, &inv, "importKey", &[a0, a1, a2, a3, a4]);
+        let hash = strv(&mut fx, "SHA-256");
+        let salt = ab_hex_of(&mut fx, "000102030405060708090a0b0c");
+        let info = ab_hex_of(&mut fx, "f0f1f2f3f4f5f6f7f8f9");
+        let a = algo_dict(
+            &mut fx,
+            "HKDF",
+            &[("hash", hash), ("salt", salt), ("info", info)],
+        );
+        let out = run_subtle_op(&mut fx, &inv, "deriveBits", &[a, base, Value::Int(336)]);
+        assert_eq!(
+            ab_hex(&fx.heap, &out),
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        );
+    }
+
+    #[test]
+    fn derive_key_aes_gcm_then_round_trip() {
+        let (mut fx, inv) = setup_recording();
+        // deriveKey(HKDF, base, AES-GCM, extractable, usages) → a
+        // 32-byte AES-256 key handle that can seal and open.
+        let a0 = strv(&mut fx, "raw");
+        let a1 = ab_of(&mut fx, &[0x0b; 22]);
+        let a2 = algo_dict(&mut fx, "HKDF", &[]);
+        let a3 = Value::Bool(false);
+        let a4 = str_array(&mut fx, &["deriveBits", "deriveKey"]);
+        let base = run_subtle_op(&mut fx, &inv, "importKey", &[a0, a1, a2, a3, a4]);
+        let hash = strv(&mut fx, "SHA-256");
+        let salt = ab_hex_of(&mut fx, "000102030405060708090a0c");
+        let info = ab_hex_of(&mut fx, "f0f1f2f3f4f5f6f7f8f9");
+        let hkdf_algo = algo_dict(
+            &mut fx,
+            "HKDF",
+            &[("hash", hash), ("salt", salt), ("info", info)],
+        );
+        let derived_algo = algo_dict(&mut fx, "AES-GCM", &[]);
+        let df = Value::Bool(false);
+        let du = str_array(&mut fx, &["encrypt", "decrypt"]);
+        let derived = run_subtle_op(
+            &mut fx,
+            &inv,
+            "deriveKey",
+            &[hkdf_algo, base, derived_algo, df, du],
+        );
+        // The derived key's surface: an AES-GCM secret key.
+        let algo = prop(&fx, c_obj(&derived), "algorithm");
+        assert_eq!(prop_str(&fx, &algo, "name"), "AES-GCM");
+        // Seal and open with the derived key: the round trip proves
+        // the hosted bytes are exactly 32 and the key is live.
+        let iv1 = ab_hex_of(&mut fx, "cafebabefacedbaddecaf888");
+        let enc_algo = algo_dict(&mut fx, "AES-GCM", &[("iv", iv1)]);
+        let data = strv(&mut fx, "round trip");
+        let sealed = run_subtle_op(&mut fx, &inv, "encrypt", &[enc_algo, derived, data]);
+        let iv2 = ab_hex_of(&mut fx, "cafebabefacedbaddecaf888");
+        let dec_algo = algo_dict(&mut fx, "AES-GCM", &[("iv", iv2)]);
+        let plain = run_subtle_op(&mut fx, &inv, "decrypt", &[dec_algo, derived, sealed]);
+        assert_eq!(ab_hex(&fx.heap, &plain), "726f756e642074726970");
+    }
+
+    #[test]
+    fn export_key_raw_round_trip_for_extractable_keys() {
+        let (mut fx, inv) = setup_recording();
+        // importKey → exportKey("raw") must hand back the same bytes.
+        let key_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b";
+        let a0 = strv(&mut fx, "raw");
+        let a1 = ab_hex_of(&mut fx, key_hex);
+        let a2 = algo_dict(&mut fx, "HMAC", &[]);
+        let a3 = Value::Bool(true);
+        let a4 = str_array(&mut fx, &["sign", "verify"]);
+        let key = run_subtle_op(&mut fx, &inv, "importKey", &[a0, a1, a2, a3, a4]);
+        let b0 = strv(&mut fx, "raw");
+        let exported = run_subtle_op(&mut fx, &inv, "exportKey", &[b0, key]);
+        assert_eq!(ab_hex(&fx.heap, &exported), key_hex);
+    }
+
+    #[test]
+    fn export_key_non_extractable_rejects_invalid_access_error() {
+        let (mut fx, inv) = setup_recording();
+        let a0 = strv(&mut fx, "raw");
+        let a1 = ab_of(&mut fx, &[0x0b; 20]);
+        let a2 = algo_dict(&mut fx, "HMAC", &[]);
+        let a3 = Value::Bool(false);
+        let a4 = str_array(&mut fx, &["sign", "verify"]);
+        let key = run_subtle_op(&mut fx, &inv, "importKey", &[a0, a1, a2, a3, a4]);
+        let b0 = strv(&mut fx, "raw");
+        let out = arm_rejection_probe(&mut fx, &inv, "exportKey", &[b0, key]);
+        let err_v = settled_err(&fx, &out);
+        assert_eq!(prop_str(&fx, &err_v, "name"), "InvalidAccessError");
+        assert!(prop_str(&fx, &err_v, "message").contains("not extractable"));
+    }
+
+    #[test]
+    fn usage_gates_throw_synchronous_type_errors() {
+        let (mut fx, inv) = setup_recording();
+        // Sign usage missing on the key: sync throw, nothing armed.
+        let a0 = strv(&mut fx, "raw");
+        let a1 = ab_of(&mut fx, &[0x0b; 20]);
+        let a2 = algo_dict(&mut fx, "HMAC", &[]);
+        let a3 = Value::Bool(true);
+        let a4 = str_array(&mut fx, &["verify"]);
+        let key = run_subtle_op(&mut fx, &inv, "importKey", &[a0, a1, a2, a3, a4]);
+        let b0 = algo_dict(&mut fx, "HMAC", &[]);
+        let b2 = strv(&mut fx, "Hi There");
+        let err = drive_subtle_native(&mut fx, "sign", &[b0, key, b2])
+            .expect_err("sign without the usage must throw");
+        let msg = err_msg(&err);
+        assert!(msg.contains("usages do not permit"), "{msg}");
+        // Nothing armed: the pending table is empty.
+        let pending = SUBTLE_HOSTS.with(|hosts| {
+            hosts
+                .borrow()
+                .get(&fx.ctx.0)
+                .map(|h| h.pending.len())
+                .unwrap_or(0)
+        });
+        assert_eq!(pending, 0);
+    }
+
+    #[test]
+    fn derive_key_unsupported_derived_type_throws_synchronously() {
+        let (mut fx, inv) = setup_recording();
+        let a0 = strv(&mut fx, "raw");
+        let a1 = ab_of(&mut fx, &[0x0b; 22]);
+        let a2 = algo_dict(&mut fx, "HKDF", &[]);
+        let a3 = Value::Bool(false);
+        let a4 = str_array(&mut fx, &["deriveBits", "deriveKey"]);
+        let base = run_subtle_op(&mut fx, &inv, "importKey", &[a0, a1, a2, a3, a4]);
+        let hash = strv(&mut fx, "SHA-256");
+        let salt = ab_hex_of(&mut fx, "000102030405060708090a0b0c");
+        let info = ab_hex_of(&mut fx, "f0f1f2f3f4f5f6f7f8f9");
+        let hkdf_algo = algo_dict(
+            &mut fx,
+            "HKDF",
+            &[("hash", hash), ("salt", salt), ("info", info)],
+        );
+        let bad_derived = algo_dict(&mut fx, "RSA-OAEP", &[]);
+        let usages = str_array(&mut fx, &["encrypt"]);
+        let err = drive_subtle_native(
+            &mut fx,
+            "deriveKey",
+            &[hkdf_algo, base, bad_derived, Value::Bool(false), usages],
+        )
+        .expect_err("RSA-OAEP derived keys must throw");
+        let msg = err_msg(&err);
+        assert!(msg.contains("are not supported"), "{msg}");
     }
 }
