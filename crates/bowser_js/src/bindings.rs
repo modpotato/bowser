@@ -561,6 +561,8 @@ pub fn remove_context(id: ContextId) {
     // AbortSignal hosts and their pending timeout signals (see
     // `bindings_abort`).
     crate::bindings_abort::remove_abort_context(id);
+    // Pending `crypto.subtle.digest` deliveries (see `bindings_crypto`).
+    crate::bindings_crypto::remove_subtle_context(id);
     crate::bindings_storage::remove_storage_context(id);
     // Canvas 2D contexts the page created: drop the Rust-side state,
     // the paint-side node bindings, and the registry lists (the
@@ -5084,7 +5086,13 @@ fn install_web_apis_inner(
     // constructor; keep a copy before the move into `WebApis::new`.
     let base_url_for_ctor = base_url.clone();
     let mut apis = WebApis::new(
-        id, gc_roots, document, base_url, event_loop, invoker, user_agent,
+        id,
+        gc_roots,
+        document,
+        base_url,
+        event_loop.clone(),
+        invoker.clone(),
+        user_agent,
     );
 
     // Shared EventTarget behavior for every element wrapper.
@@ -6018,7 +6026,7 @@ fn install_web_apis_inner(
     crate::bindings_event::install_event_ctors(heap, global, ContextId(id))?;
     // `crypto` global: `getRandomValues`/`randomUUID` + the inert
     // `crypto.subtle` stub (see `bindings_crypto`).
-    crate::bindings_crypto::install_crypto(heap, global, ContextId(id))?;
+    crate::bindings_crypto::install_crypto(heap, global, ContextId(id), event_loop, invoker)?;
     // `DOMRect` constructor: backs `getBoundingClientRect` /
     // `getClientRects` rects and `new DOMRect()`.
     install_dom_rect(heap, global, &apis.gc_roots)?;
@@ -6282,6 +6290,11 @@ impl<'a> BindingRunner<'a> {
                 // Blob async-read completions ride the same timer heap
                 // under their own id base (see `bindings_blob`).
                 if crate::bindings_blob::try_run_blob_task(self.heap, ctx, task) {
+                    return true;
+                }
+                // `crypto.subtle.digest` deliveries ride the same timer
+                // heap under their own id base (see `bindings_crypto`).
+                if crate::bindings_crypto::try_run_subtle_task(self.heap, ctx, task) {
                     return true;
                 }
                 if crate::bindings_xhr::try_run_xhr_task(self.heap, ctx, task) {

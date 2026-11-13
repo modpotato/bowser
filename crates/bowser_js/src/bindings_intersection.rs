@@ -152,14 +152,15 @@ use crate::wtf8::Wtf8;
 /// First callback id handed out by this module's armer. High enough to
 /// sit above every other module's base (`bindings_idle`'s
 /// `0x4000_0000`, `bindings_abort`'s `0x5000_0000`, `bindings_idb`'s
-/// `0x6000_0000`, `bindings_resize`'s `0x7000_0000`): each module's
+/// `0x6000_0000`, `bindings_resize`'s `0x7000_0000`, `bindings_blob`'s
+/// `0x8000_0000`, `bindings_xhr`'s `0x9000_0000`): each module's
 /// dense-from-base counter arrives at the embedder as
 /// `Task::FireTimer { callback }` and is offered to every module's
 /// table, so disjoint bases keep one table from swallowing another's
 /// task (the `bindings_timers` id-space convention). **v1 arms no
 /// timers**, so the constant is declared for the wiring seam only —
-/// the next bindings island after this one must take `0x9000_0000`.
-pub const FIRST_INTERSECTION_CALLBACK_ID: u32 = 0x8000_0000;
+/// the next bindings island after this one must take `0xB000_0000`.
+pub const FIRST_INTERSECTION_CALLBACK_ID: u32 = 0xA000_0000;
 
 /// Hidden global property holding the object that roots every
 /// observer's JS-side half for the context's lifetime: one wrapper per
@@ -2061,7 +2062,7 @@ mod tests {
     fn callback_ids_sit_in_the_module_range() {
         // The id-space base is declared for the wiring seam; pin it so
         // the next island cannot silently collide.
-        assert_eq!(FIRST_INTERSECTION_CALLBACK_ID, 0x8000_0000);
+        assert_eq!(FIRST_INTERSECTION_CALLBACK_ID, 0xA000_0000);
         const _: () = assert!(FIRST_INTERSECTION_CALLBACK_ID > 0x7000_0000);
     }
 }

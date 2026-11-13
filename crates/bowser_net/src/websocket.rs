@@ -25,10 +25,10 @@
 //! Deliberate decisions, documented so callers are not surprised:
 //!
 //! * **SHA-1 is implemented here, not in `crypto`.** `Sec-WebSocket-Accept`
-//!   needs SHA-1 (RFC 6455 §4.2.2) and nothing else in the engine does.
-//!   SHA-1 is not a primitive we want to hand out as a general-purpose
-//!   hash, so the ~60-line implementation stays private to this module
-//!   instead of becoming a `crypto` export that invites misuse. The input
+//!   needs SHA-1 (RFC 6455 §4.2.2). The `crypto.subtle.digest` binding is
+//!   the one in-engine consumer that needs it as a callable primitive, so
+//!   the ~60-line implementation is `pub` here (bowser's only SHA-1 — no
+//!   second fork) instead of living in `crypto` unexported. The input
 //!   is a public 16-byte nonce, not key material, so there is nothing to
 //!   zeroize.
 //! * **Base64 is implemented here, not imported.** `bowser_url` exports
@@ -191,10 +191,11 @@ fn base64_encode(bytes: &[u8]) -> String {
 
 /// SHA-1 of `msg`, as used by the `Sec-WebSocket-Accept` computation.
 ///
-/// Private on purpose: see the module docs. Straight FIPS 180-4: big-endian
-/// message schedule, 80 rounds, five 32-bit words, `0x80` padding byte and
-/// a 64-bit big-endian bit length.
-fn sha1(msg: &[u8]) -> [u8; 20] {
+/// Pub since it is bowser's only SHA-1 (the `crypto.subtle.digest`
+/// binding reuses it rather than forking a second implementation).
+/// Straight FIPS 180-4: big-endian message schedule, 80 rounds, five
+/// 32-bit words, `0x80` padding byte and a 64-bit big-endian bit length.
+pub fn sha1(msg: &[u8]) -> [u8; 20] {
     let mut h: [u32; 5] = [
         0x6745_2301,
         0xEFCD_AB89,
