@@ -114,9 +114,17 @@ mod bindings_keyboard_events;
 /// surfaces, re-evaluating the query through the css crate's own
 /// media-query parser (see `bindings_media`).
 mod bindings_media;
+/// `MessageChannel`/`MessagePort`: port pairs with structured-clone
+/// message payloads, timer-queue delivery, and a deep-clone copy per
+/// message (see `bindings_messagechannel`).
+mod bindings_messagechannel;
 /// `MutationObserver` over the DOM crate's record registry
 /// (see `bindings_mutation_obs`).
 mod bindings_mutation_obs;
+/// `Range` plus a v1 single-range `Selection`: the full DOM range
+/// surface over the `bowser_dom` range core, with `document.createRange`
+/// and `window.getSelection` hooks (see `bindings_range`).
+mod bindings_range;
 /// `ResizeObserver`: observe an element's content-box/border-box size,
 /// delivering entries on the shared timer heap after layout settles
 /// (see `bindings_resize`).

@@ -555,6 +555,8 @@ pub fn remove_context(id: ContextId) {
     crate::bindings_intersection::remove_intersection_context(id);
     // TreeWalker/NodeIterator walker tables (see `bindings_treewalk`).
     crate::bindings_treewalk::remove_treewalk_context(id);
+    // Range store per context (see `bindings_range`).
+    crate::bindings_range::remove_range_context(id);
     // XMLHttpRequest hosts: pending timers are cancelled and completed
     // responses dropped (see `bindings_xhr`).
     crate::bindings_xhr::remove_xhr_context(id);
@@ -563,6 +565,7 @@ pub fn remove_context(id: ContextId) {
     crate::bindings_abort::remove_abort_context(id);
     // Pending `crypto.subtle.digest` deliveries (see `bindings_crypto`).
     crate::bindings_crypto::remove_subtle_context(id);
+    crate::bindings_messagechannel::remove_messagechannel_context(id);
     crate::bindings_storage::remove_storage_context(id);
     // Canvas 2D contexts the page created: drop the Rust-side state,
     // the paint-side node bindings, and the registry lists (the
@@ -5634,6 +5637,13 @@ fn install_web_apis_inner(
                 "createDocumentFragment",
                 n_create_document_fragment,
             )?;
+            // `document.createRange` (see `bindings_range`).
+            def_native(
+                heap,
+                doc_obj,
+                "createRange",
+                crate::bindings_range::n_document_create_range,
+            )?;
             apis.gc_roots.borrow_mut().document_wrapper = Some(doc_obj);
             // `head`, `body`, `documentElement`, `title` as data properties;
             // refreshed by `after_dom_mutation` on every binding-mediated
@@ -5920,6 +5930,26 @@ fn install_web_apis_inner(
     // `FormData`: stateless pairs container + form-walk constructor
     // (see `bindings_form_data`).
     crate::bindings_form_data::install_form_data(heap, global)?;
+    // `MessageChannel`/`MessagePort`: paired ports with deep-clone
+    // message payloads and timer-queue delivery (see
+    // `bindings_messagechannel`).
+    crate::bindings_messagechannel::install_messagechannel(
+        heap,
+        global,
+        ContextId(id),
+        apis.event_loop.clone(),
+        apis.invoker.clone(),
+    )?;
+    // `Range` plus a v1 single-range `Selection` (see
+    // `bindings_range`).
+    crate::bindings_range::install_range(heap, global, ContextId(id))?;
+    // `window.getSelection` (see `bindings_range`).
+    def_native(
+        heap,
+        global,
+        "getSelection",
+        crate::bindings_range::n_get_selection,
+    )?;
     // `XMLHttpRequest`: the XHR surface with poll-timer completion
     // delivery (see `bindings_xhr`).
     crate::bindings_xhr::install_xhr(
@@ -6298,6 +6328,12 @@ impl<'a> BindingRunner<'a> {
                 // `crypto.subtle.digest` deliveries ride the same timer
                 // heap under their own id base (see `bindings_crypto`).
                 if crate::bindings_crypto::try_run_subtle_task(self.heap, ctx, task) {
+                    return true;
+                }
+                // `MessagePort` deliveries ride the same timer heap
+                // under their own id base (see
+                // `bindings_messagechannel`).
+                if crate::bindings_messagechannel::try_run_message_task(self.heap, ctx, task) {
                     return true;
                 }
                 if crate::bindings_xhr::try_run_xhr_task(self.heap, ctx, task) {
@@ -12876,6 +12912,20 @@ fn n_create_document_fragment(
 // ---------------------------------------------------------------------------
 // Element attribute and tree natives
 // ---------------------------------------------------------------------------
+
+/// Ancestor resync for mutations made behind the bindings' back: the
+/// [`after_dom_mutation`] walk, exposed for sibling bindings modules that
+/// splice the arena directly through `bowser_dom` (the `Range` content
+/// algorithms — see `crate::bindings_range`). Every touched ancestor
+/// re-syncs its `children` snapshot and retires stale `textContent` data
+/// properties, so the next wrapper read sees the new tree.
+pub(crate) fn after_dom_mutation_all(
+    heap: &mut Heap,
+    apis: &mut WebApis,
+    touched: &[NodeId],
+) -> Result<(), NativeError> {
+    after_dom_mutation(heap, apis, touched)
+}
 
 /// Whether `node` is an HTML `<img>` element: the only element the
 /// `HTMLImageElement` `src`/`complete` accessors below apply to.
