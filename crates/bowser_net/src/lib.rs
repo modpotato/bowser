@@ -11,6 +11,7 @@ pub mod fetch;
 pub mod hpack;
 pub mod http1;
 pub mod http2;
+pub mod http_cache;
 mod pool;
 pub mod psl;
 pub mod tls;
