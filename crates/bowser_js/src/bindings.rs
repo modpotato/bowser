@@ -567,6 +567,9 @@ pub fn remove_context(id: ContextId) {
     // Pending `crypto.subtle.digest` deliveries (see `bindings_crypto`).
     crate::bindings_crypto::remove_subtle_context(id);
     crate::bindings_messagechannel::remove_messagechannel_context(id);
+    // User Timing marks/measures recorded by `performance.*` (see
+    // `bindings_performance`).
+    crate::bindings_performance::remove_performance_context(id);
     crate::bindings_storage::remove_storage_context(id);
     // Canvas 2D contexts the page created: drop the Rust-side state,
     // the paint-side node bindings, and the registry lists (the
@@ -5944,6 +5947,9 @@ fn install_web_apis_inner(
     // `Range` plus a v1 single-range `Selection` (see
     // `bindings_range`).
     crate::bindings_range::install_range(heap, global, ContextId(id))?;
+    // User Timing: `performance.mark`/`measure`/`getEntries*` and
+    // friends (see `bindings_performance`).
+    crate::bindings_performance::install_performance(heap, global, ContextId(id))?;
     // `window.getSelection` (see `bindings_range`).
     def_native(
         heap,

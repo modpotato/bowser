@@ -121,6 +121,8 @@ mod bindings_messagechannel;
 /// `MutationObserver` over the DOM crate's record registry
 /// (see `bindings_mutation_obs`).
 mod bindings_mutation_obs;
+/// User Timing: `performance.mark`/`measure`/`getEntries*`.
+mod bindings_performance;
 /// `Range` plus a v1 single-range `Selection`: the full DOM range
 /// surface over the `bowser_dom` range core, with `document.createRange`
 /// and `window.getSelection` hooks (see `bindings_range`).
