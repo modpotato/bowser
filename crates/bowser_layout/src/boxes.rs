@@ -3673,12 +3673,10 @@ mod tests {
         );
         let (doc, _) = Document::parse_html(html.as_bytes());
         let by_id = |name: &str| {
-            let id = doc
-                .get_elements_by_tag_name("canvas")
+            doc.get_elements_by_tag_name("canvas")
                 .iter()
                 .find(|n| doc.get_attribute(*n, "id").is_some_and(|v| v == name))
-                .expect("canvas element");
-            id
+                .expect("canvas element")
         };
         // Both attributes absent: unknown (300x150 CSS default).
         let a = canvas_intrinsic(&doc, by_id("a"));

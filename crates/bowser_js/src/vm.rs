@@ -1733,8 +1733,7 @@ impl<T> FrameVecPool<T> {
             return None;
         }
         let start = need.next_power_of_two().trailing_zeros() as usize;
-        for b in start..FRAME_POOL_BUCKETS {
-            let bucket = &mut self.buckets[b];
+        for bucket in self.buckets[start..].iter_mut() {
             if let Some(i) = bucket.iter().rposition(|v| v.capacity() >= need) {
                 let v = bucket.swap_remove(i);
                 debug_assert!(v.is_empty(), "pooled frame vec was not cleared");

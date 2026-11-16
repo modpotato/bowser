@@ -330,8 +330,8 @@ mod aesni {
                 keys.enc[0],
             )
         };
-        for i in 1..rounds {
-            s = _mm_aesenc_si128(s, keys.enc[i]);
+        for k in keys.enc.iter().take(rounds).skip(1) {
+            s = _mm_aesenc_si128(s, *k);
         }
         s = _mm_aesenclast_si128(s, keys.enc[rounds]);
         // SAFETY: unaligned 16-byte store exactly spans `block`.
@@ -352,8 +352,8 @@ mod aesni {
                 keys.dec[0],
             )
         };
-        for i in 1..rounds {
-            s = _mm_aesdec_si128(s, keys.dec[i]);
+        for k in keys.dec.iter().take(rounds).skip(1) {
+            s = _mm_aesdec_si128(s, *k);
         }
         s = _mm_aesdeclast_si128(s, keys.dec[rounds]);
         // SAFETY: unaligned 16-byte store exactly spans `block`.

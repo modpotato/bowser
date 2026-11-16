@@ -3195,8 +3195,8 @@ fn transpose_vwm_subtree(
                 n.rect.h = w;
             }
         }
-        for k in 0..nkids {
-            stack.push((forest.nodes[i].children[k], true));
+        for &child in forest.nodes[i].children.iter().take(nkids) {
+            stack.push((child, true));
         }
     }
 }
@@ -5720,8 +5720,7 @@ fn apply_pending_shifts(forest: &mut Forest, root: usize) {
             };
             (ax, ay, ncx, ncy)
         };
-        for k in 0..nkids {
-            let c = forest.nodes[i].children[k];
+        for &c in forest.nodes[i].children.iter().take(nkids) {
             stack.push((c, nx, ny, ncx, ncy));
         }
     }

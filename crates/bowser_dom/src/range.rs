@@ -904,10 +904,7 @@ impl DomRange {
         }
         // The node ends at or before the range starts.
         let node_end = RangeBoundary::new(parent, index + 1);
-        if compare_boundary_points(doc, node_end, self.start) != Ordering::Greater {
-            return false;
-        }
-        true
+        compare_boundary_points(doc, node_end, self.start) == Ordering::Greater
     }
 
     /// The range's text content (DOM `Range.toString`): the concatenation of

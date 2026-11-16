@@ -1121,8 +1121,10 @@ impl Compiler {
             return Ok(idx);
         }
         let mut prev = 0u16;
-        for k in decl_fn + 1..=cur {
-            if let Some(&idx) = self.fns[k].upvalue_names.get(name) {
+        let first = decl_fn + 1;
+        for (off, f) in self.fns[first..=cur].iter_mut().enumerate() {
+            let k = first + off;
+            if let Some(&idx) = f.upvalue_names.get(name) {
                 prev = idx;
                 continue;
             }
@@ -1131,12 +1133,12 @@ impl Compiler {
             } else {
                 UpvalueDesc::Upvalue(prev)
             };
-            if self.fns[k].upvalues.len() > u16::MAX as usize {
+            if f.upvalues.len() > u16::MAX as usize {
                 return Err(CompileError::TooManyLocals);
             }
-            let idx = self.fns[k].upvalues.len() as u16;
-            self.fns[k].upvalues.push(desc);
-            self.fns[k].upvalue_names.insert(name.to_string(), idx);
+            let idx = f.upvalues.len() as u16;
+            f.upvalues.push(desc);
+            f.upvalue_names.insert(name.to_string(), idx);
             prev = idx;
         }
         Ok(prev)
