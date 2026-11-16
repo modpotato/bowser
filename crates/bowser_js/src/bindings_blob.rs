@@ -917,6 +917,49 @@ pub(crate) fn is_blob_value(heap: &Heap, v: Value) -> bool {
         && read_hidden_int(heap, o, BLOB_ID_KEY).is_some()
 }
 
+/// Payload bytes plus the blob's `type` leg, or the error that
+/// stopped the read.
+type BlobBody = Result<(Vec<u8>, Option<String>), NativeError>;
+
+/// The payload bytes and processed `type` of a real Blob, for
+/// sibling modules that accept a Blob where the platform must
+/// serialize it (`fetch`'s `init.body`). `None` for a non-Blob
+/// value (the caller decides how to report that); the `type` leg
+/// is `None` when the instance carries none or it is empty.
+///
+/// This is the one sanctioned cross-module read into the host
+/// table: bytes are cloned out (the fetch pool thread owns the
+/// clone after submit; no `Gc` handle crosses the thread), and
+/// the type is read off the instance's hidden slot, not
+/// re-derived, so a doctored `type` getter cannot lie to the wire.
+pub(crate) fn fetch_body_bytes_of(heap: &Heap, v: Value) -> Option<BlobBody> {
+    if !is_blob_value(heap, v) {
+        return None;
+    }
+    let Value::Object(o) = v else {
+        return None;
+    };
+    let (ctx, handle) = blob_of(heap, o, "fetch body").ok()?;
+    let bytes = match host(ctx.0, |h| h.blobs.get(&handle).cloned()) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return Some(Err(err_type("fetch: Blob bytes are no longer reachable")));
+        }
+        Err(e) => return Some(Err(e)),
+    };
+    let ty = match heap.get_property(o, Wtf8::from_str(BLOB_TYPE_KEY)) {
+        Some(p) => match p.value {
+            Value::Str(s) => {
+                let t = s.as_wtf8().to_string();
+                if t.is_empty() { None } else { Some(t) }
+            }
+            _ => None,
+        },
+        None => None,
+    };
+    Some(Ok((bytes, ty)))
+}
+
 /// Read a hidden int property, `None` when absent or non-int.
 fn read_hidden_int(heap: &Heap, obj: Gc<Object>, key: &str) -> Option<i32> {
     match heap.get_property(obj, Wtf8::from_str(key)) {

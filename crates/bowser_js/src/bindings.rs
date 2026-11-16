@@ -86,6 +86,7 @@ use bowser_net::cookies::CookieJar;
 use bowser_net::fetch as net_fetch;
 use bowser_url::Url;
 
+use crate::bindings_abort::{FETCH_WATCH_KEY, SIG_ABORTED_KEY, SIG_REASON_KEY};
 use crate::gc::{AllocError, Heap};
 
 // The web-API implementation below is installed by [`install_web_apis`]
@@ -107,7 +108,7 @@ use crate::builtin_object_array::{
 };
 use crate::builtin_string_number::define_native_key;
 use crate::event_loop::{EventLoop, Task, TaskRunner, TimerId};
-use crate::gc::{Gc, PropKey, Trace, Tracer, WellKnown, object_kind};
+use crate::gc::{Gc, PropKey, Trace, Tracer, WellKnown, dense_is_active, object_kind};
 use crate::value::{AccessorProp, NativeError, NativeFn, Object, ObjectKind, Property};
 use crate::vm::Vm;
 use crate::wtf8::Wtf8;
@@ -17673,21 +17674,686 @@ fn fetch_pool() -> &'static FetchPool {
 // fetch
 // ---------------------------------------------------------------------------
 
+// --- fetch-init: helpers (part 1) ------------------------------------------
+// Splice target: crates/bowser_js/src/bindings.rs, above `fn n_fetch`.
+// Hidden property a `fetch()` call stamps on the init `AbortSignal`,
+// naming the in-flight job whose promise an abort rejects.
+/// The signal's hidden list of in-flight fetch job ids (a dense array;
+/// one signal may guard several fetches — the spec runs the abort
+/// algorithm per fetch, not per signal). The watch settles every job
+/// still present and clears the list; stale ids are no-ops by the
+/// remove-first settle discipline.
+const FETCH_JOBS_KEY: &str = "\u{0}bowser:fetch-jobs";
+/// Default rejection reason when an aborted signal carries none (the
+/// signal was forged, or `aborted` was set without a reason). Matches
+/// the default controller abort reason's message.
+const FETCH_ABORT_MSG: &str = "signal is aborted without reason";
+
+/// RFC 9110 `tchar`: byte-level, so non-ASCII fails immediately. The
+/// net crate's `is_token` is `pub(crate)`-private; this is the local
+/// twin every JS-side HTTP name validator carries (the XHR module's
+/// precedent, kept in lockstep by shared tests).
+fn is_tchar_byte(b: u8) -> bool {
+    matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+        | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z')
+}
+
+/// Is `s` a valid HTTP header name (RFC 9110 token)?
+fn is_header_name(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_tchar_byte)
+}
+
+/// Is `s` a valid HTTP field value? No control bytes except HTAB; no
+/// bare CR or LF (an NEL/line-separator content byte still passes —
+/// the net layer serializes losslessly).
+fn is_header_value(s: &str) -> bool {
+    // WebIDL ByteString: every code point is U+0000..U+00FF. The
+    // WTF-8 byte pass alone lets `"\u{0100}"` (C4 80) through as
+    // two raw bytes; Chrome rejects it at dictionary conversion.
+    s.chars().all(|c| c as u32 <= 0xFF)
+        && s.bytes()
+            .all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
+}
+
+/// WebIDL ByteString coercion for the fetch island: like
+/// [`arg_to_string`] but `TypeError` when the string holds lone
+/// surrogates — they have no byte serialization, and the lossy
+/// DOMString boundary would otherwise silently ship U+FFFD where
+/// Chrome throws at dictionary conversion. The gate runs AFTER
+/// ToPrimitive (an object value stringifies first, then the resulting
+/// bytes are checked — so `{toString: () => lone}` throws exactly
+/// like the literal spelling instead of shipping the lossy render).
+/// Only wire-bound strings (method, header names and values) gate
+/// here; URLs and bodies stay USVString-lossy per spec.
+fn is_forbidden_request_header(name: &str) -> bool {
+    // The Fetch spec's forbidden request-header names plus the
+    // browser-implied prefixes. XHR in this repo filters the same
+    // set (`bindings_xhr::is_forbidden_request_header`); the net
+    // layer only strips five managed names, so the JS boundary is
+    // where these must go. Ignored, not thrown, per browser parity.
+    const FORBIDDEN: [&str; 20] = [
+        "accept-charset",
+        "accept-encoding",
+        "access-control-request-headers",
+        "access-control-request-method",
+        "connection",
+        "content-length",
+        "cookie",
+        "cookie2",
+        "date",
+        "dnt",
+        "expect",
+        "host",
+        "keep-alive",
+        "origin",
+        "referer",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "via",
+    ];
+    let lower = name.to_ascii_lowercase();
+    FORBIDDEN.contains(&lower.as_str()) || lower.starts_with("proxy-") || lower.starts_with("sec-")
+}
+
+fn byte_string_arg(heap: &mut Heap, v: Value) -> Result<String, NativeError> {
+    // ToPrimitive THROUGH the non-lossy Wtf8Buf path: `arg_to_string`
+    // itself renders lone surrogates as U+FFFD (DOMString semantics),
+    // so the gate must see the pre-lossy bytes. `to_string_js` returns
+    // the raw WTF-8 (lone surrogates intact) and is ToPrimitive-faithful
+    // (`@@toPrimitive`/`toString`/`valueOf`).
+    let w = crate::builtin_object_array::to_string_js(heap, v)?;
+    if w.is_well_formed() {
+        return Ok(w.to_string());
+    }
+    Err(err_type(
+        "fetch: strings with lone surrogates cannot be sent on the wire",
+    ))
+}
+
+/// Read the init `headers` value into `(name, value)` pairs.
+///
+/// Three shapes per the Fetch spec's record / sequence union:
+/// * a storage `Headers` instance — read through its frozen snapshot
+///   array (hidden `HEADERS_SNAPSHOT_KEY`, pairs of `[name, value]`);
+/// * a dense array — a *sequence* of `[name, value]` pairs; each
+///   element must be a 2-element array-like of string-coercible
+///   values, else `TypeError` (a record read of an array would send
+///   `"0": ...` garbage headers — digits are valid header names); a
+///   plain array also has no `Headers` snapshot, so it reaches the
+///   sequence branch by elimination;
+/// * a plain record object — every own enumerable string key with a
+///   `ToString`-coerced value.
+///
+/// Duplicates combine with `", "` in insertion order (both paths), the
+/// first spelling kept for the wire (the net layer serializes
+/// verbatim).
+///
+/// Returns pairs in insertion order; name/value validation happens
+/// downstream in `n_fetch` so it runs identically for every shape.
+fn parse_init_headers(heap: &mut Heap, init: Value) -> Result<Vec<(String, String)>, NativeError> {
+    let Value::Object(obj) = init else {
+        return Err(err_type(
+            "fetch: init.headers must be an object or Headers instance",
+        ));
+    };
+    // Headers instance: the frozen snapshot wins (it is the storage
+    // module's canonical pair list; iterating the object's own keys
+    // would see only the methods).
+    if let Some(p) = heap.get_property(obj, Wtf8::from_str("\u{0}bowser:storage:headers-snapshot"))
+        && let Value::Object(pairs) = p.value
+    {
+        return read_snapshot_pairs(heap, pairs);
+    }
+    // Sequence of pairs: a dense array of `[name, value]` elements.
+    // The array branch must run BEFORE the record read — its index
+    // keys are "0","1",…, digits pass the name check, and a record
+    // pass would send `"0": [object Object]` garbage headers.
+    if object_kind(obj) == ObjectKind::Array {
+        return read_sequence_pairs(heap, obj);
+    }
+    // Plain record: own enumerable keys in order. WebIDL record
+    // conversion GETs each value, so an own accessor runs its getter
+    // (a data-only read silently skipped those); inherited keys are
+    // not part of a record. A throwing getter propagates.
+    let keys = crate::builtin_object_array::own_enumerable_keys(heap, obj);
+    let mut out: Vec<(String, String)> = Vec::new();
+    for key in keys {
+        if !key.as_wtf8().is_well_formed() {
+            return Err(err_type(
+                "fetch: strings with lone surrogates cannot be sent on the wire",
+            ));
+        }
+        let name = key.as_wtf8().to_string();
+        let value_v = match heap.get_property(obj, key.as_wtf8()) {
+            Some(p) => p.value,
+            None => match heap.get_accessor(obj, key.as_wtf8()) {
+                Some(a) => {
+                    let receiver = Value::Object(obj);
+                    let base = heap.protect(receiver);
+                    let r = crate::builtin_object_array::call_function(heap, a.get, receiver, &[]);
+                    heap.release_temp(base);
+                    r?
+                }
+                None => continue,
+            },
+        };
+        let value = byte_string_arg(heap, value_v)?;
+        push_header_pair(&mut out, name, value);
+    }
+    Ok(out)
+}
+
+/// Combine a `(name, value)` pair into `out`, merging same-name
+/// (ASCII-case-insensitive) entries with `", "` per Fetch. Keeps the
+/// first spelling on the wire.
+///
+/// The linear scan is correct but quadratic: a 65,536-pair sequence with
+/// distinct names (legal, cap boundary) would take minutes. A lowercase
+/// index map keeps the pair walk O(n) while preserving order and the
+/// first-spelling rule.
+fn push_header_pair(out: &mut Vec<(String, String)>, name: String, value: String) {
+    push_header_pair_indexed(out, None, name, value);
+}
+
+/// [`push_header_pair`] with an optional case-folded index reused across
+/// a whole sequence read. `index` maps lowercase name -> position in
+/// `out`; `None` falls back to the linear scan for single-shot callers.
+fn push_header_pair_indexed(
+    out: &mut Vec<(String, String)>,
+    index: Option<&mut std::collections::HashMap<String, usize>>,
+    name: String,
+    value: String,
+) {
+    match index {
+        Some(map) => {
+            let key = name.to_ascii_lowercase();
+            if let Some(&slot) = map.get(&key) {
+                let existing = &mut out[slot];
+                existing.1.push_str(", ");
+                existing.1.push_str(&value);
+                return;
+            }
+            map.insert(key, out.len());
+            out.push((name, value));
+        }
+        None => {
+            if let Some(existing) = out.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                existing.1.push_str(", ");
+                existing.1.push_str(&value);
+                return;
+            }
+            out.push((name, value));
+        }
+    }
+}
+
+/// Read the storage module's frozen snapshot pair array.
+///
+/// The snapshot slot is a hidden key but it is a writable/configurable data
+/// property on `Headers` instances, so a page can forge one on a plain object
+/// with an arbitrary `length`. Cap the walk at the same MAX_HEADER_PAIRS as
+/// the sequence path: a forged `length` of 2^31 must not spin billions of
+/// `Wtf8::from_str(&i.to_string())` allocations on the JS thread.
+fn read_snapshot_pairs(
+    heap: &Heap,
+    pairs: Gc<Object>,
+) -> Result<Vec<(String, String)>, NativeError> {
+    const MAX_HEADER_PAIRS: u32 = 65_536;
+    let len = match heap.get_property(pairs, Wtf8::from_str("length")) {
+        Some(p) => match p.value {
+            Value::Int(i) if i >= 0 => (i as u32).min(MAX_HEADER_PAIRS + 1) as usize,
+            _ => 0,
+        },
+        None => 0,
+    };
+    // A forged or corrupt snapshot must fail closed rather than be
+    // silently clipped: the sequence path throws above the cap too.
+    if len > MAX_HEADER_PAIRS as usize {
+        return Err(err_type(
+            "fetch: init.headers sequence contains too many pairs",
+        ));
+    }
+    let mut out = Vec::new();
+    let mut out_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for i in 0..len {
+        let Some(p) = heap.get_property(pairs, Wtf8::from_str(&i.to_string())) else {
+            continue;
+        };
+        let Value::Object(pair) = p.value else {
+            continue;
+        };
+        let name = match heap.get_property(pair, Wtf8::from_str("0")) {
+            Some(p) => match p.value {
+                Value::Str(s) => s.as_wtf8().to_string(),
+                _ => continue,
+            },
+            None => continue,
+        };
+        let value = match heap.get_property(pair, Wtf8::from_str("1")) {
+            Some(p) => match p.value {
+                Value::Str(s) => s.as_wtf8().to_string(),
+                _ => continue,
+            },
+            None => continue,
+        };
+        push_header_pair_indexed(&mut out, Some(&mut out_index), name, value);
+    }
+    Ok(out)
+}
+
+/// Read the Fetch sequence form: `headers` as an array of
+/// `[name, value]` pair arrays. Per WebIDL sequence conversion each
+/// element must itself be a sequence of at least length 2; a
+/// short/non-array element is a `TypeError` (not silently skipped:
+/// Chrome throws for the same shape). Values coerce via `ToString`
+/// like the record path, and the same `push_header_pair` combine
+/// rule applies, so duplicate names combine on the wire (Chrome
+/// parity).
+///
+/// Reads go through `Heap::get_property` (the `read_snapshot_pairs`
+/// pattern), NOT the dense fast path: the VM materializes array
+/// literals (`NewArray` runs `materialize_dense` before a page ever
+/// sees the array), so a dense-only reader returns an empty list for
+/// every literal-built header list and the headers silently vanish.
+/// `get_property` synthesizes index reads on dense arrays and reads
+/// ordinary index properties off materialized ones, so both shapes
+/// read identically here.
+fn read_sequence_pairs(
+    heap: &mut Heap,
+    arr: Gc<Object>,
+) -> Result<Vec<(String, String)>, NativeError> {
+    const MALFORMED: &str = "fetch: init.headers sequence element is not a [name, value] pair";
+    const MAX_HEADER_PAIRS: u32 = 65_536;
+    let len = index_read_len(heap, arr);
+    if len > MAX_HEADER_PAIRS {
+        return Err(err_type(
+            "fetch: init.headers sequence contains too many pairs",
+        ));
+    }
+    // Fail closed on inconsistent materialized shapes: an index past the
+    // reported length means the length was doctored (or its write was
+    // silently rejected by the array exotic's skipped-failure path -
+    // gc.rs define_property_key documents that drop). Chrome rejects the
+    // resulting holes; we must never ship a clipped list. Walk only a
+    // bounded window past `len` so a valid length stays O(len).
+    if !dense_is_active(heap.get(arr)) {
+        let top = len.saturating_add(MAX_HEADER_PAIRS + 1);
+        for i in len..top {
+            if index_read(heap, arr, &i.to_string()).is_some() {
+                return Err(err_type(MALFORMED));
+            }
+        }
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut out_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for i in 0..len {
+        // A hole (or a `length` past the real elements - sabotage)
+        // reads `None`: WebIDL sees `undefined`, not a sequence, so
+        // the whole conversion throws rather than skips.
+        let Some(elem) = index_read(heap, arr, &i.to_string()) else {
+            return Err(err_type(MALFORMED));
+        };
+        let Value::Object(pair) = elem else {
+            return Err(err_type(MALFORMED));
+        };
+        if object_kind(pair) != ObjectKind::Array {
+            return Err(err_type(MALFORMED));
+        }
+        let Some(name_v) = index_read(heap, pair, "0") else {
+            return Err(err_type(MALFORMED));
+        };
+        let Some(value_v) = index_read(heap, pair, "1") else {
+            return Err(err_type(MALFORMED));
+        };
+        // A third element makes this a malformed pair: abort the
+        // whole conversion instead of silently ignoring the extra
+        // value (QA P0 — exact WebIDL sequence<sequence<ByteString>>).
+        // Read the declared length, not just index "2": a doctored
+        // `length: 3` over two real elements is malformed too.
+        if index_read_len(heap, pair) != 2 {
+            return Err(err_type(MALFORMED));
+        }
+        let name = byte_string_arg(heap, name_v)?;
+        let value = byte_string_arg(heap, value_v)?;
+        push_header_pair_indexed(&mut out, Some(&mut out_index), name, value);
+    }
+    Ok(out)
+}
+
+/// Read `obj[key]` through the property machinery (dense synthesis
+/// and materialized index props alike - the reader
+/// `read_snapshot_pairs` relies on). No prototype walk: an own
+/// property or nothing.
+fn index_read(heap: &Heap, obj: Gc<Object>, key: &str) -> Option<Value> {
+    heap.get_property(obj, Wtf8::from_str(key)).map(|p| p.value)
+}
+
+/// `obj.length` as an exact non-negative integer, or zero for an invalid
+/// shape (the header-sequence walk rejects its holes individually).
+fn index_read_len(heap: &Heap, arr: Gc<Object>) -> u32 {
+    match index_read(heap, arr, "length") {
+        Some(Value::Int(i)) if i >= 0 => i as u32,
+        Some(Value::Float(f)) if f >= 0.0 && f.fract() == 0.0 && f <= u32::MAX as f64 => f as u32,
+        _ => 0,
+    }
+}
+
+/// Body bytes plus the blob's `type` leg (for the default
+/// content-type decision), or `None` for no body at all.
+type InitBody = Option<(Vec<u8>, Option<String>)>;
+
+/// Read the init `body` value into bytes per the brief's v1 policy:
+/// `Str` → UTF-8 bytes; typed-array view / `ArrayBuffer` → raw bytes;
+/// `Blob` → bytes from the blob host table (via the
+/// `bindings_blob` seam); `FormData` → not supported (explicit
+/// `TypeError`, Chrome-divergent but honest); absent / `null` /
+/// `undefined` → no body. Also returns the blob's `type` for the
+/// default content-type decision (when the init sets none).
+fn parse_init_body(heap: &mut Heap, body_arg: Value) -> Result<InitBody, NativeError> {
+    match body_arg {
+        Value::Undefined | Value::Null => Ok(None),
+        Value::Str(s) => Ok(Some((
+            s.as_wtf8().to_utf8_lossy().into_owned().into_bytes(),
+            None,
+        ))),
+        Value::Object(o) => {
+            match object_kind(o) {
+                ObjectKind::ArrayBuffer | ObjectKind::TypedArrayView { .. } => {
+                    // Live-window reader: a detached buffer throws, a
+                    // shrunk-under-the-view buffer clamps (never a read
+                    // into freed bytes), length-tracking views read the
+                    // whole live tail.
+                    let bytes = typed_array_bytes_of(heap, body_arg)?;
+                    Ok(Some((bytes, None)))
+                }
+                _ => {
+                    // Blob: extract through the sibling module's seam.
+                    if crate::bindings_blob::is_blob_value(heap, Value::Object(o)) {
+                        let Some(r) =
+                            crate::bindings_blob::fetch_body_bytes_of(heap, Value::Object(o))
+                        else {
+                            return Err(err_type("fetch: Blob bytes are no longer reachable"));
+                        };
+                        let (bytes, ty) = r?;
+                        return Ok(Some((bytes, ty)));
+                    }
+                    // FormData: explicit unsupported (documented).
+                    if heap
+                        .get_property(o, Wtf8::from_str("\u{0}bowser:form-data:entries"))
+                        .is_some()
+                    {
+                        return Err(err_type(
+                            "fetch: FormData body is not supported (use a string, ArrayBuffer, or Blob)",
+                        ));
+                    }
+                    Err(err_type(
+                        "fetch: body must be a string, ArrayBuffer, typed-array view, or Blob",
+                    ))
+                }
+            }
+        }
+        _ => Err(err_type(
+            "fetch: body must be a string, ArrayBuffer, typed-array view, or Blob",
+        )),
+    }
+}
+
+/// Body bytes of a typed-array view or `ArrayBuffer` value. The
+/// geometric window is resolved against the buffer's *current* state,
+/// never the view's construction-time snapshot (the
+/// `IsTypedArrayOutOfBounds` discipline): a fixed view over a shrunk
+/// resizable buffer clamps to the live span (out-of-bounds reads as
+/// empty, exactly as the view's own length does), a length-tracking
+/// view reads the whole live tail (the tag's `len_elems` snapshot goes
+/// stale on resize), and a detached buffer throws — Chrome's
+/// `TypeError: The provided ArrayBuffer is detached`, never a silent
+/// empty body.
+///
+/// Slicing is total on purpose. When `byte_offset > buf_len` the span
+/// is already 0, but `&b[start..end]` with `start == end > len`
+/// *panics* ("range start index 1000 out of range") and aborts the
+/// embedding process — the resizable-buffer path a review caught; the
+/// crypto module keeps its `span > 0` guard around the same shape
+/// for exactly this reason. `slice::get` makes the empty case an
+/// ordinary empty body instead.
+fn typed_array_bytes_of(heap: &Heap, v: Value) -> Result<Vec<u8>, NativeError> {
+    let Value::Object(o) = v else {
+        return Err(err_type(
+            "fetch: body must be a typed-array view or ArrayBuffer",
+        ));
+    };
+    match object_kind(o) {
+        ObjectKind::ArrayBuffer => {
+            let bytes = heap
+                .object_bytes(o)
+                .ok_or_else(|| err_type("fetch: The provided ArrayBuffer is detached"))?;
+            Ok(bytes.to_vec())
+        }
+        ObjectKind::TypedArrayView { .. } => {
+            let Some((buffer, byte_offset, len_elems, etype)) =
+                crate::builtin_reflect_proxy::typed_array_parts(heap, o)
+            else {
+                return Err(err_type(
+                    "fetch: body typed-array view is not attached to a buffer",
+                ));
+            };
+            let bytes = heap
+                .object_bytes(buffer)
+                .ok_or_else(|| err_type("fetch: The provided ArrayBuffer is detached"))?;
+            let avail = (bytes.len() as u64).saturating_sub(byte_offset);
+            let span = if heap.get(o).view_length_tracking() {
+                // Length-tracking: the window is the whole live tail,
+                // recomputed per read; the snapshot went stale the
+                // moment `resize` swapped the store.
+                avail
+            } else {
+                len_elems.saturating_mul(etype.size() as u64).min(avail)
+            };
+            let start = byte_offset as usize;
+            let end = start + span as usize;
+            Ok(bytes
+                .get(start..end)
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default())
+        }
+        _ => Err(err_type(
+            "fetch: body must be a typed-array view or ArrayBuffer",
+        )),
+    }
+}
+
+/// `fetch(input, init?)` — the Fetch standard's argument processing.
+///
+/// v1 surface: `input` remains a URL string (a `Request` object init is
+/// future work); `init` adds `method`, `headers`, `body`, and `signal`.
+///
+/// Validation order (a documented divergence from Chrome): the init
+/// dictionary members are read first (`method`, `headers`, `body`,
+/// `signal`, in that order — WebIDL dictionary conversion), then the
+/// URL is parsed, then the already-aborted check runs. Chrome's spec
+/// parses the `input` URL BEFORE processing init members (only the
+/// ByteString conversions happen earlier, at argument binding), so
+/// `fetch("::::", {method: "BAD"})` throws for the URL there; here it
+/// throws for the method. The signal-last ordering — an invalid
+/// method does not suppress the already-aborted rejection — matches
+/// Chrome; early-only gates that inspect the args synchronously are
+/// what a single-pass parser naturally produces.
+///
+/// * `method`: `ToString`, must be a token; `CONNECT`/`TRACK`/`TRACE`
+///   are forbidden (`TypeError`, the engine's NetworkError stand-in).
+/// * `headers`: a storage `Headers` instance (read via its frozen
+///   snapshot) or a plain record object; duplicates combine with
+///   `", "`; names validated as tokens, values as field-values.
+/// * `body`: `Str` / `ArrayBuffer` / typed-array view / `Blob`.
+///   `GET`/`HEAD` with a body throws `TypeError` (Chrome and the spec
+///   throw for a non-null body on a no-body method; a silent drop was
+///   a v1 divergence, removed). `FormData` throws `TypeError` (v1
+///   unsupported, message printed plainly). A detached `ArrayBuffer`
+///   or view throws (Chrome's "The provided ArrayBuffer is
+///   detached").
+/// * `signal`: an already-aborted signal rejects the returned promise
+///   immediately with the stored reason (or the default string); a
+///   live signal gets a watch listener that rejects the promise on
+///   abort. Foreign receiver args and non-signal objects throw
+///   `TypeError`.
+///
+/// `Content-Type` defaulting: a `Str` body defaults
+/// `text/plain;charset=UTF-8` when no init header sets it; a `Blob`
+/// body defaults to its `type` when non-empty. Other bodies carry no
+/// default.
+///
+/// Abort plumbing: the job id is appended to the signal's hidden
+/// `FETCH_JOBS_KEY` dense array (one signal may guard several
+/// in-flight fetches), and the watch native is pushed into the
+/// signal's listener array. The watch settles every job still
+/// present and clears the list; `complete_fetch` removes the job from
+/// the map first, so an abort after completion is a no-op
+/// (double-settle hazard handled by removal on both sides).
 fn n_fetch(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
     let rc = apis_rc(heap, this)?;
     // v1: URL string only. A `Request` object init is future work.
     let url_str = match args.first() {
-        Some(v) => arg_to_string(&mut *heap, *v)?,
+        Some(v) => arg_to_string(heap, *v)?,
         None => return Err(err_type("fetch: 1 argument required")),
     };
+
+    let init_arg = args.get(1).copied().unwrap_or(Value::Undefined);
+    // init present-but-not-object: TypeError (spec: dictionary member
+    // conversion of a non-object). undefined/null in init position
+    // mean "no init" (spec: missing dictionary is an empty one).
+    let has_init = !matches!(init_arg, Value::Undefined | Value::Null);
+    if has_init && !matches!(init_arg, Value::Object(_)) {
+        return Err(err_type("fetch: init must be an object"));
+    }
+
     let base = rc.borrow().base_url.clone();
+
+    let (method, headers, body) = if !has_init {
+        ("GET".to_string(), Vec::new(), None)
+    } else {
+        let Value::Object(init) = init_arg else {
+            unreachable!("has_init implies object");
+        };
+
+        // method
+        let method_raw = match dict_get(heap, init, "method")? {
+            Some(v) => byte_string_arg(heap, v)?,
+            None => "GET".to_string(),
+        };
+        if !is_header_name(&method_raw) {
+            return Err(err_type(format!(
+                "fetch: '{}' is not a valid HTTP method",
+                method_raw
+            )));
+        }
+        let method = method_raw.to_ascii_uppercase();
+        if matches!(method.as_str(), "CONNECT" | "TRACK" | "TRACE") {
+            return Err(err_type(format!(
+                "fetch: request method '{}' is forbidden",
+                method
+            )));
+        }
+
+        // headers
+        let mut headers: Vec<(String, String)> = match dict_get(heap, init, "headers")? {
+            None | Some(Value::Undefined) => Vec::new(),
+            Some(v) => parse_init_headers(heap, v)?,
+        };
+        // Forbidden request headers are silently ignored, as in
+        // Chrome and this repo's XHR binding; the net layer only
+        // strips managed names, so filtering here is what keeps
+        // `Origin`/`Sec-*`/`Cookie`/... off the wire.
+        headers.retain(|(name, _)| !is_forbidden_request_header(name));
+        for (name, value) in &headers {
+            if !is_header_name(name) {
+                return Err(err_type(format!("fetch: invalid header name '{}'", name)));
+            }
+            if !is_header_value(value) {
+                return Err(err_type(format!(
+                    "fetch: invalid header value for '{}'",
+                    name
+                )));
+            }
+        }
+
+        // body
+        let body_arg = dict_get(heap, init, "body")?.unwrap_or(Value::Undefined);
+        let body = if matches!(body_arg, Value::Undefined | Value::Null) {
+            None
+        } else {
+            let (bytes, origin) = match parse_init_body(heap, body_arg)? {
+                Some((bytes, blob_ty)) => (bytes, blob_ty),
+                None => unreachable!("parse_init_body returns Some for non-null"),
+            };
+            // GET/HEAD cannot carry a body: Chrome throws TypeError
+            // for a non-null body on a no-body method (fetch spec:
+            // "Request with GET/HEAD method cannot have body"). A
+            // silent drop was a v1 divergence, removed.
+            if matches!(method.as_str(), "GET" | "HEAD") {
+                return Err(err_type(format!(
+                    "fetch: Request with {method} method cannot have body"
+                )));
+            }
+            // Default content-type (only when the init headers set
+            // none): a `Str` body — empty or not — gets
+            // text/plain;charset=UTF-8 (the Fetch spec extracts the
+            // type from any non-null USVString body, regardless of
+            // bytes; an empty-string body still sends the header in
+            // Chrome); a Blob contributes its own type when non-empty.
+            let has_ct = headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("content-type"));
+            if !has_ct {
+                match &body_arg {
+                    Value::Str(_) => headers.push((
+                        "Content-Type".to_string(),
+                        "text/plain;charset=UTF-8".to_string(),
+                    )),
+                    _ => {
+                        if let Some(ty) = origin.filter(|t| !t.is_empty()) {
+                            headers.push(("Content-Type".to_string(), ty));
+                        }
+                    }
+                }
+            }
+            Some(bytes)
+        };
+
+        (method, headers, body)
+    };
+
+    // signal: read AFTER method/headers/body (Chrome's order — an
+    // already-aborted signal does not suppress validation errors, and
+    // an invalid method does not swallow a missing-signal TypeError:
+    // the signal is simply the last member read).
+    let signal: Option<Gc<Object>> = if has_init {
+        let Value::Object(init) = init_arg else {
+            unreachable!("has_init implies object");
+        };
+        match dict_get(heap, init, "signal")? {
+            None | Some(Value::Undefined) => None,
+            Some(Value::Object(o)) if is_abort_signal_value(heap, o) => Some(o),
+            Some(_) => {
+                return Err(err_type("fetch: init.signal is not an AbortSignal"));
+            }
+        }
+    } else {
+        None
+    };
+
+    // URL parse AFTER the init members (Chrome's order: dictionary
+    // conversion happens before the request line is built, so an
+    // invalid URL beats an aborted signal but not a bad method).
     let url = bowser_url::parse(&url_str, Some(&base))
         .map_err(|e| err_type(format!("fetch: invalid URL: {e}")))?;
+
     let request = net_fetch::Request {
-        method: "GET".to_string(),
+        method: method.clone(),
         url,
-        headers: Vec::new(),
-        body: None,
+        headers,
+        body,
     };
 
     let (promise_val, promise_handle, job, tx, cancel) = {
@@ -17705,13 +18371,38 @@ fn n_fetch(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, Native
         (pv, handle, job, g.fetch_tx.clone(), g.fetch_cancel.clone())
     };
 
-    // The blocking network I/O runs on the process-wide fetch pool —
-    // never the JS thread, and never a fresh OS thread per call. The
-    // outcome crosses back via the channel; see the threading contract
-    // in the module docs.
-    // Generic `fetch()`: no jar, no credentials flag — its
-    // `Response` path is not CORS-gated here, and its credentials
-    // mode is a separate concern from the font-load gate.
+    // Sync-aborted: no task goes to the pool; the promise rejects with
+    // the signal's stored reason (or the default string).
+    if let Some(signal) = &signal
+        && read_bool_of(heap, *signal, SIG_ABORTED_KEY)
+    {
+        let reason = signal_reason_of(heap, *signal).unwrap_or_else(|| {
+            heap.alloc_str(FETCH_ABORT_MSG)
+                .map(Value::Str)
+                .unwrap_or(Value::Undefined)
+        });
+        let callbacks = {
+            let mut g = rc.borrow_mut();
+            g.fetch_promises.remove(&job);
+            settle_promise(&mut g, promise_handle, Err(reason))
+        };
+        for (cb, arg) in callbacks {
+            let invoker = rc.borrow().invoker.clone();
+            // `borrow()`: a reaction re-enters the invoker (the
+            // `n_then` settled-path discipline).
+            let _ = invoker.borrow().call(heap, cb, Value::Undefined, &[arg]);
+        }
+        return Ok(promise_val);
+    }
+
+    // Live signal: arm the watch listener and append the job to the
+    // signal's hidden job list. The listener array on the signal
+    // roots the watch native, and the job-list array roots the job
+    // ids; nothing Rust-side holds a Gc across the pool round-trip.
+    if let Some(signal) = &signal {
+        arm_fetch_abort_watch(heap, rc.clone(), *signal, job)?;
+    }
+
     let task = FetchTask {
         tx,
         job,
@@ -17724,24 +18415,362 @@ fn n_fetch(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, Native
     match fetch_pool().submit(task) {
         Ok(()) => Ok(promise_val),
         Err(_) => {
-            // Backpressure: the pool's bounded queue is full (or, in
-            // tests, the pool is shut down). The JS thread must not
-            // block waiting for room, and the request must not vanish
-            // silently, so the just-created promise rejects with a
-            // `TypeError`-style reason — a normal fetch rejection as far
-            // as script is concerned. Reactions attached later via
-            // `then` still fire: `n_then` invokes them immediately for
-            // settled promises.
+            // Backpressure: the pool's bounded queue is full (or the
+            // pool is shut down in tests). Reject rather than block or
+            // lose the request; reactions attached later via `then`
+            // still fire (n_then invokes settled promises inline).
             let reason = heap
                 .alloc_str("fetch: worker queue full, request rejected")
                 .map(Value::Str)
                 .unwrap_or(Value::Undefined);
-            let mut g = rc.borrow_mut();
-            g.fetch_promises.remove(&job);
-            let _ = settle_promise(&mut g, promise_handle, Err(reason));
+            let callbacks = {
+                let mut g = rc.borrow_mut();
+                g.fetch_promises.remove(&job);
+                settle_promise(&mut g, promise_handle, Err(reason))
+            };
+            for (cb, arg) in callbacks {
+                let invoker = rc.borrow().invoker.clone();
+                let _ = invoker.borrow().call(heap, cb, Value::Undefined, &[arg]);
+            }
             Ok(promise_val)
         }
     }
+}
+
+/// Read a hidden boolean off `o` (false when absent).
+fn read_bool_of(heap: &Heap, o: Gc<Object>, key: &str) -> bool {
+    matches!(
+        heap.get_property(o, Wtf8::from_str(key)).map(|p| p.value),
+        Some(Value::Bool(true))
+    )
+}
+
+/// The stored abort reason of a signal, if any and not `undefined`.
+fn signal_reason_of(heap: &Heap, signal: Gc<Object>) -> Option<Value> {
+    heap.get_property(signal, Wtf8::from_str(SIG_REASON_KEY))
+        .map(|p| p.value)
+        .filter(|v| !matches!(v, Value::Undefined))
+}
+
+/// Is `v` an `AbortSignal`? Brand: the hidden `SIG_ABORTED_KEY`
+/// property the constructor writes; a forged plain object fails.
+fn is_abort_signal_value(heap: &Heap, o: Gc<Object>) -> bool {
+    heap.get_property(o, Wtf8::from_str(SIG_ABORTED_KEY))
+        .is_some()
+}
+
+/// Stamp the job id and context id on the signal, then push the
+/// watch native into the signal's listener array.
+///
+/// The context stamp lets the watch recover the apis with the signal
+/// as its receiver (`apis_rc(heap, this)` reads `CTX_KEY`), the
+/// same trick the timeout module uses to recover its host state.
+/// `make_signal` never stamps CTX_KEY, so fetch's stamp is the first
+/// and overwrite-safe (re-arming simply refreshes the same value).
+///
+/// Stamps carry the non-enumerable / non-configurable shape the blob
+/// module's `def_hidden` uses: the abort module's own hidden keys are
+/// enumerable + configurable (`Property::data`), so a page *can*
+/// enumerate `"`\u{0}bowser:abort-listeners`" off a real signal and
+/// delete it — arming on that sabotaged signal must not leave the
+/// freshly allocated watch native unrooted across `new_dense_array`
+/// (which can collect) nor expose the stamps to `Object.keys`.
+fn arm_fetch_abort_watch(
+    heap: &mut Heap,
+    rc: Rc<RefCell<WebApis>>,
+    signal: Gc<Object>,
+    job: u32,
+) -> Result<(), NativeError> {
+    // Job-list hygiene BEFORE the append: drop ids whose fetch already
+    // settled (`complete_fetch`/queue-full removed them from
+    // `fetch_promises`; the ids would otherwise accumulate on a signal
+    // reused across N sequential fetches — AGENTS.md's no-unbounded-
+    // growth rule). Read under one short borrow, then rebuild.
+    let existing = fetch_jobs_of(heap, signal).unwrap_or_default();
+    let stale: Vec<u32> = {
+        let g = rc.borrow();
+        existing
+            .iter()
+            .copied()
+            .filter(|id| !g.fetch_promises.contains_key(id))
+            .collect()
+    };
+    // All stamps + the listener push under one temp root: every
+    // define_property is a shape transition that can collect (the
+    // n_match_media hazard), and the fresh-array build below leaves
+    // the new list unrooted until the store.
+    with_temp_root(heap, Value::Object(signal), |heap| {
+        if stale.is_empty() {
+            // Fast path: append to the existing (or fresh) list.
+            match heap
+                .get_property(signal, Wtf8::from_str(FETCH_JOBS_KEY))
+                .map(|p| p.value)
+            {
+                Some(Value::Object(arr)) => {
+                    heap.dense_push(arr, Value::Int(job as i32))
+                        .map_err(|_| NativeError::OutOfMemory)?;
+                }
+                _ => {
+                    let fresh = heap
+                        .new_dense_array()
+                        .map_err(|_| NativeError::OutOfMemory)?;
+                    let base = heap.protect(Value::Object(fresh));
+                    heap.dense_push(fresh, Value::Int(job as i32))
+                        .map_err(|_| NativeError::OutOfMemory)?;
+                    let r = heap.define_property_str(
+                        signal,
+                        FETCH_JOBS_KEY,
+                        Property {
+                            value: Value::Object(fresh),
+                            writable: true,
+                            enumerable: false,
+                            configurable: false,
+                        },
+                    );
+                    heap.release_temp(base);
+                    r.map_err(|_| NativeError::OutOfMemory)?;
+                }
+            }
+        } else {
+            // Rebuild with only the still-pending ids plus the new one:
+            // one fresh dense array replaces the stale-bearing list
+            // (the original array is dropped with the store).
+            let fresh = heap
+                .new_dense_array()
+                .map_err(|_| NativeError::OutOfMemory)?;
+            let base = heap.protect(Value::Object(fresh));
+            for id in existing.iter().filter(|id| !stale.contains(id)) {
+                heap.dense_push(fresh, Value::Int(*id as i32))
+                    .map_err(|_| NativeError::OutOfMemory)?;
+            }
+            // ... plus the message's newest own entry: the new job. Both
+            // append paths must record it or `n_fetch_abort_watch`
+            // settles nothing (iter-18 root cause).
+            heap.dense_push(fresh, Value::Int(job as i32))
+                .map_err(|_| NativeError::OutOfMemory)?;
+            let r = heap.define_property_str(
+                signal,
+                FETCH_JOBS_KEY,
+                Property {
+                    value: Value::Object(fresh),
+                    writable: true,
+                    enumerable: false,
+                    configurable: false,
+                },
+            );
+            heap.release_temp(base);
+            r.map_err(|_| NativeError::OutOfMemory)?;
+        }
+        let ctx = rc.borrow().context_id().0;
+        heap.define_property_str(
+            signal,
+            CTX_KEY,
+            Property {
+                value: Value::Int(ctx as i32),
+                writable: true,
+                enumerable: false,
+                configurable: false,
+            },
+        )
+        .map_err(|_| NativeError::OutOfMemory)?;
+        Ok::<(), NativeError>(())
+    })?;
+    // Watch native: ONE shared watch per signal (a second fetch on the
+    // same signal must not stack a second listener — the shared watch
+    // sweeps every job id still armed). Scan the existing list for a
+    // `NativeFunction(n_fetch_abort_watch)` first; only mint + push on
+    // a miss.
+    with_temp_root(heap, Value::Object(signal), |heap| {
+        if watch_already_armed(heap, signal) {
+            return Ok(());
+        }
+        let watch = heap
+            .alloc_object(Object::new(ObjectKind::NativeFunction(n_fetch_abort_watch)))
+            .map_err(|_| NativeError::OutOfMemory)?;
+        // The watch is unrooted until the push stores it, and the
+        // push's fresh-array branch allocates (`new_dense_array`
+        // can collect). A sabotaged signal (listener key deleted via
+        // its enumerable+configurable abort-module stamps) reaches
+        // exactly that branch, so the native needs its own root
+        // across the store.
+        let base = heap.protect(Value::Object(watch));
+        let r = push_fetch_watch(heap, signal, Value::Object(watch));
+        heap.release_temp(base);
+        r
+    })
+}
+
+/// Does the signal's hidden watch list already hold a fetch watch?
+/// Identity by native-fn pointer: every armed watch carries the same
+/// `n_fetch_abort_watch` code pointer, which a page cannot forge.
+/// Reads the engine-private `FETCH_WATCH_KEY` list — `SIG_LISTENERS_KEY`
+/// rebuilt wholesale by `onabort`/`removeEventListener`, a list the page
+/// can replace wholesale at any time, would silently disarm in-flight
+/// fetches.
+fn watch_already_armed(heap: &Heap, signal: Gc<Object>) -> bool {
+    let Some(Value::Object(arr)) = heap
+        .get_property(signal, Wtf8::from_str(FETCH_WATCH_KEY))
+        .map(|p| p.value)
+    else {
+        return false;
+    };
+    let len = heap.dense_len(arr);
+    (0..len).any(|i| match heap.dense_get(arr, i) {
+        Some(Value::Object(o)) => {
+            matches!(
+                object_kind(o),
+                ObjectKind::NativeFunction(f)
+                    if std::ptr::fn_addr_eq(
+                        f,
+                        n_fetch_abort_watch
+                            as for<'a, 'b> fn(
+                                &'a mut crate::gc::Heap,
+                                crate::value::Value,
+                                &'b [crate::value::Value],
+                            ) -> Result<crate::value::Value, crate::value::NativeError>,
+                    )
+            )
+        }
+        _ => false,
+    })
+}
+
+/// Append `v` to the signal's hidden watch array, building it if
+/// absent (the onabort-setter idiom from the abort module: a fresh
+/// dense array replaces the whole list). The list lives under the
+/// engine-private `FETCH_WATCH_KEY` — the abort module fires it
+/// separately from — and before — the page's own listener list, so
+/// `onabort = f` and `removeEventListener` (which rebuild the page
+/// list wholesale) cannot disarm an in-flight fetch.
+fn push_fetch_watch(heap: &mut Heap, signal: Gc<Object>, v: Value) -> Result<(), NativeError> {
+    match heap
+        .get_property(signal, Wtf8::from_str(FETCH_WATCH_KEY))
+        .map(|p| p.value)
+    {
+        Some(Value::Object(arr)) => heap
+            .dense_push(arr, v)
+            .map_err(|_| NativeError::OutOfMemory),
+        _ => {
+            let fresh = heap
+                .new_dense_array()
+                .map_err(|_| NativeError::OutOfMemory)?;
+            heap.dense_push(fresh, v)
+                .map_err(|_| NativeError::OutOfMemory)?;
+            heap.define_property_str(
+                signal,
+                FETCH_WATCH_KEY,
+                Property {
+                    writable: true,
+                    enumerable: false,
+                    configurable: false,
+                    ..Property::data(Value::Object(fresh))
+                },
+            )
+            .map_err(|_| NativeError::OutOfMemory)
+        }
+    }
+}
+
+/// Hidden watch listener fetch arms on the init `AbortSignal`: on
+/// `abort()` the abort module fires its listener list, and this native
+/// rejects the in-flight job's promise with the signal's stored
+/// reason (or the default string).
+///
+/// Recovery path: `this` is the signal; `CTX_KEY` (stamped by fetch)
+/// resolves the apis; `FETCH_JOBS_KEY` names the jobs. The spec runs
+/// the abort algorithm per fetch, so one signal may guard several
+/// in-flight fetches at once — the watch settles every job still
+/// present in its job list, not just the newest stamp. Each promise is
+/// removed from the job map before settling (the `complete_fetch`
+/// discipline), so a second settle — an abort racing completion, or
+/// two watchers somehow armed — is a no-op instead of a
+/// double-callback; a stale id (its fetch completed or its promise
+/// was rejected by some other path) is likewise a no-op.
+///
+/// The job list is cleared after the sweep, so re-arming on a signal
+/// after its abort works (a fussy page's `signal.addEventListener`
+/// never sees the list; a *forged* second abort simply finds an empty
+/// list and settles nothing). `CTX_KEY` is single-realm state: sharing a
+/// signal object between independent WebApis contexts is unsupported;
+/// a future multi-realm path must key the jobs and watch per realm.
+fn n_fetch_abort_watch(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    // Foreign receiver: not ours to act on (a page could call the
+    // listener directly with any `this`).
+    let Value::Object(signal) = this else {
+        return Ok(Value::Undefined);
+    };
+    let Some(jobs) = fetch_jobs_of(heap, signal) else {
+        // No stamp: the signal never guarded a fetch (or the list was
+        // forged into a non-array) — not ours.
+        return Ok(Value::Undefined);
+    };
+    // Ownership pin: the watch native is only legitimate when the
+    // signal's engine-private watch list still contains it. A page
+    // that copies the native off one signal and calls it with
+    // another signal (or fabricates FETCH_JOBS_KEY/CTX_KEY) cannot
+    // settle someone else's jobs through this check.
+    if !watch_already_armed(heap, signal) {
+        return Ok(Value::Undefined);
+    }
+    let rc = apis_rc(heap, this)?;
+    let reason = signal_reason_of(heap, signal).unwrap_or_else(|| {
+        heap.alloc_str(FETCH_ABORT_MSG)
+            .map(Value::Str)
+            .unwrap_or(Value::Undefined)
+    });
+    // Remove-then-settle under one borrow, reactions OUTSIDE it
+    // (reentrancy discipline: a reaction can call then/fetch again).
+    let mut all_callbacks = Vec::new();
+    {
+        let mut g = rc.borrow_mut();
+        for job in jobs {
+            let Some(handle) = g.fetch_promises.remove(&job) else {
+                // Job already gone: someone else settled it (the pool
+                // won the race, or the pool-submission failure path
+                // rejected already). Nothing ours to do for it.
+                continue;
+            };
+            all_callbacks.extend(settle_promise(&mut g, handle, Err(reason)));
+        }
+        // Clear the list inside the same borrow: an abort is
+        // one-shot for the promises it found (a re-abort of the same
+        // signal settles nothing new; fresh fetches re-arm fresh
+        // ids).
+        let _ = heap.delete_property(signal, Wtf8::from_str(FETCH_JOBS_KEY));
+    }
+    for (cb, arg) in all_callbacks {
+        let invoker = rc.borrow().invoker.clone();
+        // `borrow()`: a reaction re-enters the invoker (n_then's
+        // discipline for the settled path).
+        let _ = invoker.borrow().call(heap, cb, Value::Undefined, &[arg]);
+    }
+    Ok(Value::Undefined)
+}
+
+/// The job ids a fetch armed on this signal, in arm order (the hidden
+/// `FETCH_JOBS_KEY` dense array's live length), or `None` when the
+/// signal never guarded a fetch.
+fn fetch_jobs_of(heap: &Heap, signal: Gc<Object>) -> Option<Vec<u32>> {
+    let arr = match heap
+        .get_property(signal, Wtf8::from_str(FETCH_JOBS_KEY))
+        .map(|p| p.value)
+    {
+        Some(Value::Object(arr)) => arr,
+        _ => return None,
+    };
+    let len = heap.dense_len(arr);
+    let mut jobs = Vec::with_capacity(len.min(512) as usize);
+    for i in 0..len {
+        match heap.dense_get(arr, i) {
+            Some(Value::Int(k)) if k >= 0 => jobs.push(k as u32),
+            _ => return None,
+        }
+    }
+    Some(jobs)
 }
 
 /// Move a promise to its settled state and drain its queued reactions.
@@ -26945,7 +27974,7 @@ fn parse_valid_style_decls(text: &str) -> Vec<(String, String)> {
             // time, but CSSOM `test_invalid_value` expects the set to be
             // a no-op).
             let prop = d.property.as_str();
-            if (prop == "top"
+            !((prop == "top"
                 || prop == "right"
                 || prop == "bottom"
                 || prop == "left"
@@ -26953,11 +27982,7 @@ fn parse_valid_style_decls(text: &str) -> Vec<(String, String)> {
                 || prop == "inset-block-end"
                 || prop == "inset-inline-start"
                 || prop == "inset-inline-end")
-                && d.value.contains_angle()
-            {
-                return false;
-            }
-            true
+                && d.value.contains_angle())
         })
         .map(|d| {
             let prop = d.property.as_str().to_string();
@@ -36923,6 +37948,17 @@ mod tests {
     }
 
     fn setup(html: &str) -> Fixture {
+        setup_dyn(html, None)
+    }
+
+    /// Production-dispatch fixture: hosts like the abort module cache the
+    /// invoker Rc at install time, so a post-setup `apis.invoker` swap is
+    /// invisible to their fire path. Tests that exercise real dispatch
+    /// (abort → fire_listeners → invoker.call(watch)) pass their invoker
+    /// here; it is installed BEFORE any host is built. `Fixture.invoker`
+    /// stays the passive recorder either way — with a custom invoker it
+    /// is simply not the installed one.
+    fn setup_dyn(html: &str, custom: Option<Rc<RefCell<dyn JsInvoker>>>) -> Fixture {
         let mut heap = Heap::new();
         let global = heap
             .alloc_object(Object::new(ObjectKind::Ordinary))
@@ -36932,7 +37968,10 @@ mod tests {
         let clock = Rc::new(FakeClock::new());
         let event_loop = Rc::new(EventLoop::with_clock(clock.clone() as Rc<dyn Clock>));
         let invoker = Rc::new(RefCell::new(FakeInvoker::default()));
-        let invoker_obj: Rc<RefCell<dyn JsInvoker>> = invoker.clone();
+        let invoker_obj: Rc<RefCell<dyn JsInvoker>> = custom.unwrap_or_else(|| invoker.clone());
+        // `custom`, when present, is the invoker that installs — BEFORE any
+        // host caches the Rc. The recorder (`invoker`) still sees every call
+        // the custom invoker does not run itself.
         let base = bowser_url::parse("http://example.com/", None).unwrap();
         let ctx = install_web_apis(
             &mut heap,
@@ -36960,6 +37999,1947 @@ mod tests {
     fn run_loop(fx: &mut Fixture) {
         let mut runner = BindingRunner::new(&mut fx.heap, fx.apis.clone());
         fx.event_loop.run_until_idle(&mut runner);
+    }
+
+    // --- fetch-init tests (part 4) ---------------------------------------------
+    // Splice target: inside `mod tests` in bindings.rs, after the fixture
+    // helpers. Uses the same Fixture/setup/run_loop/global_prop helpers.
+
+    /// Read one full HTTP request off the wire (head + body per
+    /// Content-Length). Blocking; bound by 4 KiB bodies in tests. Returns
+    /// the raw bytes: bodies may be arbitrary non-UTF-8 payloads (the
+    /// typed-array fetch test), and `String::from_utf8_lossy` at the call
+    /// site is for display and string asserts only.
+    fn read_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        use std::io::Read;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = find_head_end(&buf) {
+                let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                let want = content_length_of(&head);
+                // `pos` is the separator's start: the body begins at
+                // `pos + 4`, not `pos` (the old bound counted the CRLFCRLF
+                // toward the body and truncated every read by four bytes).
+                while buf.len() < pos + 4 + want {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                break;
+            }
+            if buf.len() > 64 * 1024 {
+                break;
+            }
+        }
+        buf
+    }
+
+    /// Lossy string view of a captured request (string asserts, display).
+    fn req_string(raw: &[u8]) -> String {
+        String::from_utf8_lossy(raw).into_owned()
+    }
+
+    fn find_head_end(buf: &[u8]) -> Option<usize> {
+        buf.windows(4).position(|w| w == b"\r\n\r\n")
+    }
+
+    fn content_length_of(head: &str) -> usize {
+        for line in head.split("\r\n") {
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                return value.trim().parse().unwrap_or(0);
+            }
+        }
+        0
+    }
+
+    fn new_plain_object(fx: &mut Fixture) -> Gc<Object> {
+        fx.heap
+            .alloc_object(Object::new(ObjectKind::Ordinary))
+            .unwrap()
+    }
+
+    fn def_data_prop(fx: &mut Fixture, obj: Gc<Object>, name: &str, val: Value) {
+        fx.heap
+            .define_property_str(obj, name, Property::data(val))
+            .unwrap();
+    }
+
+    /// Wait until the capture server saw a request (bounded).
+    fn wait_for_capture(captured: &std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>, what: &str) {
+        for _ in 0..400 {
+            if captured.lock().unwrap().is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("server never saw a request: {what}");
+    }
+
+    /// Pull the native fn out of a `NativeFunction` object (the ctor drive
+    /// pattern; `object_kind` + the `NativeFunction(f)` variant).
+    fn native_fn_of(_heap: &Heap, o: Gc<Object>) -> NativeFn {
+        match object_kind(o) {
+            ObjectKind::NativeFunction(f) => f,
+            k => panic!("not a native fn: {k:?}"),
+        }
+    }
+
+    /// Read a promise wrapper's settlement through the engine's
+    /// `gc_roots.promises` table (the hidden PROMISE_KEY handle). Returns
+    /// `None` while pending, `Some(Ok(v))` on fulfilled, `Some(Err(v))` on
+    /// rejected — the [`crate::bindings::settle_promise`] state shapes.
+    fn promise_state_of(fx: &Fixture, promise: Value) -> Option<Result<Value, Value>> {
+        let Value::Object(o) = promise else {
+            panic!("not a promise wrapper: {promise:?}");
+        };
+        let Some(p) = fx.heap.get_property(o, Wtf8::from_str(PROMISE_KEY)) else {
+            panic!("promise has no PROMISE_KEY handle");
+        };
+        let Value::Int(i) = p.value else {
+            panic!("promise handle is not an int: {:?}", p.value);
+        };
+        let handle = i as u32;
+        let g = fx.apis.borrow();
+        let roots = g.gc_roots.borrow();
+        let p = roots.promises.get(&handle)?;
+        Some(match p.state {
+            PromiseState::Pending => return None,
+            PromiseState::Fulfilled(v) => Ok(v),
+            PromiseState::Rejected(v) => Err(v),
+        })
+    }
+
+    /// Own-or-inherited property read (heap.get_property is own-scope only).
+    /// The closure form of [`crate::builtin_object_array::walk_proto_chain`].
+    fn prop_on_chain(heap: &Heap, recv: Value, key: &str) -> Option<Value> {
+        let Value::Object(o) = recv else {
+            return None;
+        };
+        walk_proto_chain(heap, o, |cur| {
+            heap.get_property(cur, Wtf8::from_str(key)).map(|p| p.value)
+        })
+    }
+
+    /// Like [`call_method`] but surfaces the sync-throw path as `Result`.
+    fn call_method_err(
+        fx: &mut Fixture,
+        recv: Value,
+        method: fn(&mut Heap, Value, &[Value]) -> Result<Value, NativeError>,
+        args: &[Value],
+    ) -> NativeError {
+        method(&mut fx.heap, recv, args).unwrap_err()
+    }
+
+    #[test]
+    fn fetch_init_method_sets_the_request_line() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let cap = captured.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            *cap.lock().unwrap() = Some(req);
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, &format!("http://127.0.0.1:{port}/x"));
+        let init = new_plain_object(&mut fx);
+        let __v = str_val(&mut fx, "POST");
+        def_data_prop(&mut fx, init, "method", __v);
+        let promise = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        let _ = promise;
+
+        wait_for_capture(&captured, "method test");
+        let req = captured.lock().unwrap().clone().unwrap();
+        let req = req_string(&req);
+        assert!(
+            req.starts_with(&format!("POST http://127.0.0.1:{port}/x HTTP/1.1\r\n")),
+            "got: {req}"
+        );
+    }
+
+    #[test]
+    fn fetch_init_headers_record_object_lands_on_the_wire() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let cap = captured.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            *cap.lock().unwrap() = Some(req);
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, &format!("http://127.0.0.1:{port}/x"));
+        let init = new_plain_object(&mut fx);
+        let __v = str_val(&mut fx, "POST");
+        def_data_prop(&mut fx, init, "method", __v);
+        let headers = new_plain_object(&mut fx);
+        let __v = str_val(&mut fx, "9");
+        def_data_prop(&mut fx, headers, "x-bowser", __v);
+        def_data_prop(&mut fx, init, "headers", Value::Object(headers));
+        let promise = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        let _ = promise;
+
+        wait_for_capture(&captured, "headers test");
+        let req = captured.lock().unwrap().clone().unwrap();
+        let req = req_string(&req);
+        assert!(req.contains("x-bowser: 9\r\n"), "got: {req}");
+    }
+
+    #[test]
+    fn fetch_init_forbidden_method_throws_type_error_sync() {
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, "http://example.com/x");
+        for bad in ["CONNECT", "TRACE", "TRACK"] {
+            let init = new_plain_object(&mut fx);
+            let __v = str_val(&mut fx, bad);
+            def_data_prop(&mut fx, init, "method", __v);
+            let err = call_method_err(&mut fx, global, n_fetch, &[url, Value::Object(init)]); // must throw: forbidden method must throw
+            assert!(format!("{err:?}").contains("forbidden"), "got: {err:?}");
+        }
+    }
+
+    #[test]
+    fn fetch_init_invalid_method_token_throws_sync() {
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, "http://example.com/x");
+        let init = new_plain_object(&mut fx);
+        let __v = str_val(&mut fx, "BAD METHOD");
+        def_data_prop(&mut fx, init, "method", __v);
+        let err = call_method_err(&mut fx, global, n_fetch, &[url, Value::Object(init)]); // must throw: invalid method must throw
+        assert!(format!("{err:?}").contains("not a valid HTTP method"));
+    }
+
+    #[test]
+    fn fetch_init_invalid_header_name_throws_sync() {
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, "http://example.com/x");
+        let init = new_plain_object(&mut fx);
+        let headers = new_plain_object(&mut fx);
+        let __v = str_val(&mut fx, "v");
+        def_data_prop(&mut fx, headers, "bad header name", __v);
+        def_data_prop(&mut fx, init, "headers", Value::Object(headers));
+        let err = call_method_err(&mut fx, global, n_fetch, &[url, Value::Object(init)]); // must throw: invalid header must throw
+        assert!(format!("{err:?}").contains("invalid header name"));
+    }
+
+    #[test]
+    fn fetch_init_non_object_throws_type_error_sync() {
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, "http://example.com/x");
+        let raw = str_val(&mut fx, "not an object");
+        let err = call_method_err(&mut fx, global, n_fetch, &[url, raw]); // must throw: non-object init must throw
+        assert!(format!("{err:?}").contains("init must be an object"));
+    }
+
+    #[test]
+    fn fetch_init_headers_not_object_throws_type_error_sync() {
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, "http://example.com/x");
+        let init = new_plain_object(&mut fx);
+        let __v = str_val(&mut fx, "junk");
+        def_data_prop(&mut fx, init, "headers", __v);
+        let err = call_method_err(&mut fx, global, n_fetch, &[url, Value::Object(init)]); // must throw: headers junk must throw
+        assert!(format!("{err:?}").contains("headers"));
+    }
+
+    #[test]
+    fn fetch_init_body_string_sends_bytes_and_default_content_type() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let cap = captured.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            *cap.lock().unwrap() = Some(req);
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, &format!("http://127.0.0.1:{port}/x"));
+        let init = new_plain_object(&mut fx);
+        let __v = str_val(&mut fx, "POST");
+        def_data_prop(&mut fx, init, "method", __v);
+        let __v = str_val(&mut fx, "hello=1");
+        def_data_prop(&mut fx, init, "body", __v);
+        let promise = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        let _ = promise;
+
+        wait_for_capture(&captured, "string body test");
+        let req = captured.lock().unwrap().clone().unwrap();
+        let req = req_string(&req);
+        assert!(req.contains("\r\n\r\nhello=1"), "body must land: {req}");
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("content-type: text/plain;charset=utf-8"),
+            "default content-type missing: {req}"
+        );
+    }
+
+    #[test]
+    fn fetch_init_get_head_body_throws_type_error() {
+        // GET/HEAD + a non-null body is a synchronous TypeError (fetch
+        // spec / Chrome: "Request with GET/HEAD method cannot have
+        // body"). The pre-wire v1 silently dropped the body; this pins
+        // the spec-correct throw, before any socket is touched.
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, "http://127.0.0.1:1/x");
+        let init = new_plain_object(&mut fx);
+        let __v = str_val(&mut fx, "dropped");
+        def_data_prop(&mut fx, init, "body", __v);
+        // method intentionally omitted: the default is GET.
+        let err = call_method_err(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        assert!(
+            format!("{err:?}").contains("GET method cannot have body"),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn fetch_init_head_body_throws_type_error() {
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, "http://127.0.0.1:1/x");
+        let init = new_plain_object(&mut fx);
+        let __v = str_val(&mut fx, "HEAD");
+        def_data_prop(&mut fx, init, "method", __v);
+        let __v = str_val(&mut fx, "dropped");
+        def_data_prop(&mut fx, init, "body", __v);
+        let err = call_method_err(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        assert!(
+            format!("{err:?}").contains("HEAD method cannot have body"),
+            "got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn fetch_init_body_typed_array_sends_raw_bytes() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let cap = captured.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            *cap.lock().unwrap() = Some(req);
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, &format!("http://127.0.0.1:{port}/x"));
+        let init = new_plain_object(&mut fx);
+        let __v = str_val(&mut fx, "POST");
+        def_data_prop(&mut fx, init, "method", __v);
+        // A Uint8Array holding raw non-UTF8 bytes. The prototype comes
+        // from the engine's intrinsic ctor table (the storage module's
+        // `uint8_prototype` shape, inlined because it is private there).
+        let proto = fx.heap.typed_array_ctors[crate::builtin_reflect_proxy::UINT8_ETYPE]
+            .and_then(|ctor| fx.heap.get_property(ctor, Wtf8::from_str("prototype")))
+            .map(|p| p.value)
+            .filter(|v| matches!(v, Value::Object(_)))
+            .unwrap_or(Value::Null);
+        let typed_arr = crate::builtin_typedarray::uint8array_from_bytes(
+            &mut fx.heap,
+            &[0x00, 0xFF, 0x42, 0x01],
+            proto,
+        )
+        .unwrap();
+        def_data_prop(&mut fx, init, "body", typed_arr);
+
+        let promise = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        let _ = promise;
+
+        wait_for_capture(&captured, "typed-array body test");
+        let req = captured.lock().unwrap().clone().unwrap();
+        assert!(
+            req.ends_with(&[0x00, 0xFF, 0x42, 0x01]),
+            "raw bytes must land losslessly: {req:?}"
+        );
+        let req = req_string(&req);
+        assert!(
+            !req.to_ascii_lowercase().contains("content-type"),
+            "typed-array body must carry no default content-type: {req}"
+        );
+    }
+
+    #[test]
+    fn fetch_init_body_blob_sends_bytes_and_type() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let cap = captured.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            *cap.lock().unwrap() = Some(req);
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let mut fx = setup("http://island.example/");
+        let global = Value::Object(fx.global);
+
+        // setup() already installs the Blob machinery; build a real Blob
+        // through the native ctor with the `new.target` the engine would
+        // set (the blob module's own `construct` test precedent).
+        // Drive `new Blob("blob-body", {type:"text/weird"})` the way the
+        // blob module's own tests do: pull the NativeFunction out of the
+        // installed ctor and run it with the `new.target` the engine would
+        // set. (n_blob_ctor is private in bindings_blob, so tests reach it
+        // through the ctor object's native fn; this is the same drive
+        // pattern its own suite uses.)
+        let blob_ctor = global_prop(&fx, "Blob");
+        let opts = new_plain_object(&mut fx);
+        let __v = str_val(&mut fx, "text/weird");
+        def_data_prop(&mut fx, opts, "type", __v);
+        let (native, ctor_obj) = match blob_ctor {
+            Value::Object(o) => (native_fn_of(&fx.heap, o), o),
+            v => panic!("Blob ctor is not an object: {v:?}"),
+        };
+        let prev = crate::vm::set_new_target(Some(Value::Object(ctor_obj)));
+        let blob_body = str_val(&mut fx, "blob-body");
+        let blob = native(
+            &mut fx.heap,
+            Value::Undefined,
+            &[blob_body, Value::Object(opts)],
+        );
+        crate::vm::set_new_target(prev);
+        let blob = blob.unwrap();
+        assert!(crate::bindings_blob::is_blob_value(&fx.heap, blob));
+
+        let url = str_val(&mut fx, &format!("http://127.0.0.1:{port}/x"));
+        let init = new_plain_object(&mut fx);
+        let __v = str_val(&mut fx, "POST");
+        def_data_prop(&mut fx, init, "method", __v);
+        def_data_prop(&mut fx, init, "body", blob);
+        let promise = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        let _ = promise;
+
+        wait_for_capture(&captured, "blob body test");
+        let req = captured.lock().unwrap().clone().unwrap();
+        let req = req_string(&req);
+        assert!(
+            req.contains("\r\n\r\nblob-body"),
+            "blob bytes must land: {req}"
+        );
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("content-type: text/weird"),
+            "blob type must be the request content-type: {req}"
+        );
+    }
+
+    #[test]
+    fn fetch_init_sync_aborted_signal_rejects_without_network() {
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+
+        // Install AbortController/AbortSignal (the fixture's install_web_apis
+        // already wires abort, but re-installing is disallowed; resolve the
+        // ctor off the global, which the page-level install registered).
+        let ctrl_ctor = global_prop(&fx, "AbortController");
+        let (native, ctor_obj) = match ctrl_ctor {
+            Value::Object(o) => (native_fn_of(&fx.heap, o), o),
+            v => panic!("AbortController ctor is not an object: {v:?}"),
+        };
+        // Construct through the real native with the engine's new.target.
+        let prev = crate::vm::set_new_target(Some(Value::Object(ctor_obj)));
+        let ctrl = native(&mut fx.heap, Value::Undefined, &[]).unwrap();
+        crate::vm::set_new_target(prev);
+        // `ctrl.signal` is an accessor — data reads (get_property) cannot
+        // see it — so recover the real signal object from the hidden
+        // CTRL_SIGNAL_KEY slot the controller native stores.
+        let ctrl_o = match ctrl {
+            Value::Object(o) => o,
+            v => panic!("controller is not an object: {v:?}"),
+        };
+        let signal = match fx.heap.get_property(
+            ctrl_o,
+            Wtf8::from_str(crate::bindings_abort::CTRL_SIGNAL_KEY),
+        ) {
+            Some(p) => p.value,
+            None => panic!("controller carries no signal"),
+        };
+        let abort_m = prop_on_chain(&fx.heap, ctrl, "abort").expect("ctrl.abort");
+        let abort_fn = match abort_m {
+            Value::Object(o) => native_fn_of(&fx.heap, o),
+            v => panic!("abort is not native: {v:?}"),
+        };
+        abort_fn(&mut fx.heap, ctrl, &[]).unwrap();
+
+        // The fetch: no capture server at all — a sync-aborted fetch must
+        // never open a connection.
+        let url = str_val(&mut fx, "http://127.0.0.1:1/x");
+        let init = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, init, "signal", signal);
+        let promise = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+
+        // The promise must be REJECTED synchronously — before any event-loop
+        // turn. settle_promise flips the gc_roots state, readable through
+        // the hidden PROMISE_KEY handle (see `promise_state_of`).
+        let state = promise_state_of(&fx, promise);
+        let rej_reason = state.expect("promise must settle synchronously");
+        let reason = rej_reason.expect_err("sync-aborted fetch must reject");
+        // The rejection reason is the signal's own stored reason: here the
+        // no-argument `abort()` default, the `{name: "AbortError", message:
+        // "signal is aborted without reason"}` object (this engine has no
+        // DOMException; the plain object is the established stand-in).
+        let reason_o = match reason {
+            Value::Object(o) => o,
+            v => panic!("expected the AbortError reason object, got {v:?}"),
+        };
+        let name = fx
+            .heap
+            .get_property(reason_o, Wtf8::from_str("name"))
+            .expect("reason has a name")
+            .value;
+        assert!(
+            matches!(name, Value::Str(s) if s.as_wtf8() == "AbortError"),
+            "reason name: {name:?}"
+        );
+    }
+
+    #[test]
+    fn fetch_init_midflight_abort_rejects_with_reason() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let g2 = gate.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Hold the response until abort fires.
+            let _g = g2.lock().unwrap();
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes());
+            drop(_g);
+        });
+
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+
+        // Build a real controller + signal via the installed natives.
+        let ctrl_ctor = global_prop(&fx, "AbortController");
+        let (native, ctor_obj) = match ctrl_ctor {
+            Value::Object(o) => (native_fn_of(&fx.heap, o), o),
+            v => panic!("AbortController ctor is not an object: {v:?}"),
+        };
+        let prev = crate::vm::set_new_target(Some(Value::Object(ctor_obj)));
+        let ctrl = native(&mut fx.heap, Value::Undefined, &[]).unwrap();
+        crate::vm::set_new_target(prev);
+        // `ctrl.signal` is an accessor (invisible to data reads); recover
+        // the real signal from the controller's hidden CTRL_SIGNAL_KEY slot.
+        let ctrl_o = match ctrl {
+            Value::Object(o) => o,
+            v => panic!("controller is not an object: {v:?}"),
+        };
+        let signal = match fx.heap.get_property(
+            ctrl_o,
+            Wtf8::from_str(crate::bindings_abort::CTRL_SIGNAL_KEY),
+        ) {
+            Some(p) => p.value,
+            None => panic!("controller carries no signal"),
+        };
+        let abort_m = prop_on_chain(&fx.heap, ctrl, "abort").expect("ctrl.abort");
+        let abort_fn = match abort_m {
+            Value::Object(o) => native_fn_of(&fx.heap, o),
+            v => panic!("abort is not native: {v:?}"),
+        };
+
+        // start the fetch with the signal, then abort mid-flight.
+        let url = str_val(&mut fx, &format!("http://127.0.0.1:{port}/x"));
+        let init = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, init, "signal", signal);
+        let promise = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        let state = promise_state_of(&fx, promise);
+        assert!(state.is_none(), "must be pending before abort");
+
+        // `abort()` fires the watch through the signal's listener list, but
+        // `FakeInvoker` records invocations instead of running JS, so the
+        // recorded call is the watch — it never executed. Drive the watch
+        // directly with `this = signal` (how a real invoker would run it)
+        // and assert the recorded call so the wiring stays honest.
+        abort_fn(&mut fx.heap, ctrl, &[]).unwrap();
+        let watched = fx.invoker.borrow().calls.borrow().len();
+        assert_eq!(
+            watched, 1,
+            "abort must fire the registered watch exactly once"
+        );
+        n_fetch_abort_watch(&mut fx.heap, signal, &[]).unwrap();
+
+        // The pool's worker thread may still hold the connection; the watch
+        // settles the promise regardless of pool state.
+        let state = promise_state_of(&fx, promise);
+        let rej = state.expect("watch must settle on abort");
+        let reason = rej.expect_err("mid-flight abort must reject");
+        // The no-argument abort reason is the `{name, message}` object
+        // (this engine has no DOMException); assert its message text.
+        let reason_o = match reason {
+            Value::Object(o) => o,
+            v => panic!("expected the AbortError reason object, got {v:?}"),
+        };
+        let msg = fx
+            .heap
+            .get_property(reason_o, Wtf8::from_str("message"))
+            .expect("reason has a message")
+            .value;
+        assert!(
+            matches!(msg, Value::Str(s) if s.as_wtf8() == "signal is aborted without reason"),
+            "reason message: {msg:?}"
+        );
+        // Release the server thread so it can exit.
+        drop(gate);
+    }
+
+    #[test]
+    fn fetch_init_abort_after_completion_settles_once() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).unwrap();
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        // P3-7 honesty fix: run under the production dispatch
+        // (`NativeRunningInvoker` installed at setup time, so the
+        // abort host truly invokes the watch). A recording fake would
+        // leave the double-settle discipline unpinned — the watch
+        // never executes, so nothing could observe a second settle.
+        let runner_invoker = Rc::new(RefCell::new(NativeRunningInvoker::default()));
+        let mut fx = setup_dyn(
+            "http://example.com/",
+            Some(runner_invoker.clone() as Rc<RefCell<dyn JsInvoker>>),
+        );
+        let global = Value::Object(fx.global);
+
+        let ctrl_ctor = global_prop(&fx, "AbortController");
+        let (native, ctor_obj) = match ctrl_ctor {
+            Value::Object(o) => (native_fn_of(&fx.heap, o), o),
+            v => panic!("AbortController ctor is not an object: {v:?}"),
+        };
+        let prev = crate::vm::set_new_target(Some(Value::Object(ctor_obj)));
+        let ctrl = native(&mut fx.heap, Value::Undefined, &[]).unwrap();
+        crate::vm::set_new_target(prev);
+        // `ctrl.signal` is an accessor; data reads cannot see it. Recover
+        // the real signal from the hidden CTRL_SIGNAL_KEY slot.
+        let ctrl_o = match ctrl {
+            Value::Object(o) => o,
+            v => panic!("controller is not an object: {v:?}"),
+        };
+        let signal = match fx.heap.get_property(
+            ctrl_o,
+            Wtf8::from_str(crate::bindings_abort::CTRL_SIGNAL_KEY),
+        ) {
+            Some(p) => p.value,
+            None => panic!("controller carries no signal"),
+        };
+        let abort_m = prop_on_chain(&fx.heap, ctrl, "abort").expect("ctrl.abort");
+        let abort_fn = match abort_m {
+            Value::Object(o) => native_fn_of(&fx.heap, o),
+            v => panic!("abort is not native: {v:?}"),
+        };
+
+        let url = str_val(&mut fx, &format!("http://127.0.0.1:{port}/x"));
+        let init = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, init, "signal", signal);
+        let promise = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+
+        // Let the fetch complete normally: poll the completion channel
+        // until the outcome lands (run_loop alone never drains it — the
+        // fetch tests' own precedent), then run the queued microtasks.
+        let mut done = false;
+        for _ in 0..400 {
+            poll_fetch_completions(&fx.apis);
+            done = !fx.apis.borrow().fetch_outcomes.is_empty();
+            if done {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(done, "fetch worker did not complete");
+        run_loop(&mut fx);
+        let state = promise_state_of(&fx, promise);
+        let val = state
+            .expect("fetch must complete normally")
+            .expect("must be fulfilled");
+
+        // Abort AFTER completion: the watch runs, finds no pending job in
+        // fetch_promises, and settles nothing (no double-settle panic,
+        // no state flip).
+        abort_fn(&mut fx.heap, ctrl, &[]).unwrap();
+        let state2 = promise_state_of(&fx, promise);
+        let val2 = state2
+            .expect("state must remain present")
+            .expect("must stay fulfilled");
+        let _ = (val, val2);
+    }
+
+    #[test]
+    fn fetch_init_onabort_replace_does_not_disarm_fetch_watch() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        // P1-3 pin: the ordinary page sequence — fetch with a signal,
+        // then `signal.onabort = f` (which wholesale-replaces the page
+        // listener list), then `controller.abort()` — must still reject
+        // the in-flight fetch AND run the page handler. The fetch
+        // watch lives in the engine-private FETCH_WATCH_KEY list,
+        // which `n_onabort_set`'s rebuild of SIG_LISTENERS_KEY cannot
+        // touch; `fire_listeners` merges both at fire time (watches
+        // first). Production dispatch throughout: NativeRunningInvoker
+        // from setup time, zero manual watch drives.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let g = gate.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _g = g.lock().unwrap();
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let runner_invoker = Rc::new(RefCell::new(NativeRunningInvoker::default()));
+        let mut fx = setup_dyn(
+            "http://example.com/",
+            Some(runner_invoker.clone() as Rc<RefCell<dyn JsInvoker>>),
+        );
+        let global = Value::Object(fx.global);
+
+        let ctrl_ctor = global_prop(&fx, "AbortController");
+        let (native, ctor_obj) = match ctrl_ctor {
+            Value::Object(o) => (native_fn_of(&fx.heap, o), o),
+            v => panic!("AbortController ctor is not an object: {v:?}"),
+        };
+        let prev = crate::vm::set_new_target(Some(Value::Object(ctor_obj)));
+        let ctrl = native(&mut fx.heap, Value::Undefined, &[]).unwrap();
+        crate::vm::set_new_target(prev);
+        let ctrl_o = match ctrl {
+            Value::Object(o) => o,
+            v => panic!("controller is not an object: {v:?}"),
+        };
+        let signal = match fx.heap.get_property(
+            ctrl_o,
+            Wtf8::from_str(crate::bindings_abort::CTRL_SIGNAL_KEY),
+        ) {
+            Some(p) => p.value,
+            None => panic!("controller carries no signal"),
+        };
+
+        // Arm the fetch FIRST, then replace the page listener list —
+        // the ordering the old shared-slot design lost the watch at.
+        let url = str_val(&mut fx, &format!("http://127.0.0.1:{port}/x"));
+        let init = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, init, "signal", signal);
+        let promise = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        assert!(
+            promise_state_of(&fx, promise).is_none(),
+            "fetch must be pending before abort"
+        );
+
+        // The page-visible `onabort` setter: a wholesale replace of
+        // SIG_LISTENERS_KEY. Drive the real native (this = signal).
+        fn onabort_hit(
+            _heap: &mut Heap,
+            _this: Value,
+            _args: &[Value],
+        ) -> Result<Value, NativeError> {
+            ONABORT_HITS.with(|h| h.set(h.get() + 1));
+            Ok(Value::Undefined)
+        }
+        thread_local! {
+            static ONABORT_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let handler = native_val(&mut fx.heap, onabort_hit).unwrap();
+        let signal_o = match signal {
+            Value::Object(o) => o,
+            v => panic!("signal is not an object: {v:?}"),
+        };
+        // The accessor is defined on the signal PROTOTYPE (the
+        // install stamps instances with hidden slots only), so the
+        // own-scope `get_accessor` cannot see it — walk the chain.
+        let onabort_setter =
+            crate::builtin_object_array::walk_proto_chain(&fx.heap, signal_o, |cur| {
+                fx.heap.get_accessor(cur, Wtf8::from_str("onabort"))
+            })
+            .map(|a| a.set)
+            .expect("signal.onabort accessor");
+        let setter_fn = match onabort_setter {
+            Value::Object(o) => native_fn_of(&fx.heap, o),
+            v => panic!("onabort setter is not native: {v:?}"),
+        };
+        setter_fn(&mut fx.heap, signal, &[handler]).unwrap();
+
+        // Production abort: watch (fetch rejection) + page handler both
+        // must fire.
+        let abort_m = prop_on_chain(&fx.heap, ctrl, "abort").expect("ctrl.abort");
+        let abort_fn = match abort_m {
+            Value::Object(o) => native_fn_of(&fx.heap, o),
+            v => panic!("abort is not native: {v:?}"),
+        };
+        abort_fn(&mut fx.heap, ctrl, &[]).unwrap();
+
+        let _rej = promise_state_of(&fx, promise)
+            .expect("onabort assignment must not disarm the fetch watch")
+            .expect_err("abort must reject the in-flight fetch");
+        assert_eq!(
+            ONABORT_HITS.with(|h| h.get()),
+            1,
+            "the page's onabort handler must still run exactly once"
+        );
+        drop(gate);
+    }
+
+    #[test]
+    fn fetch_init_multi_fetch_one_signal_all_reject() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        // One signal guarding two in-flight fetches: the fetch spec
+        // runs the abort algorithm per fetch, so a single abort() must
+        // reject BOTH pending promises. The watch sweeps every job id
+        // still armed on the signal and settles each in one pass, then
+        // clears the list — and since the second arm registered its
+        // own watch, the abort dispatches two listeners; whichever
+        // runs first settles both jobs, the second finds an empty
+        // list (no double-settle).
+        let listener1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port1 = listener1.local_addr().unwrap().port();
+        let gate1 = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let g1 = gate1.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener1.accept().unwrap();
+            // Park holding the gate: the response never arrives before
+            // the abort, so the fetch stays pending until the signal
+            // fires (the abort must beat a response that never came).
+            let _g = g1.lock().unwrap();
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let gate2 = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let g2b = gate2.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener2.accept().unwrap();
+            let _g = g2b.lock().unwrap();
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+
+        // Build a real controller + signal through the installed
+        // natives (the ctor-drive pattern the mid-flight test uses).
+        let ctrl_ctor = global_prop(&fx, "AbortController");
+        let (native, ctor_obj) = match ctrl_ctor {
+            Value::Object(o) => (native_fn_of(&fx.heap, o), o),
+            v => panic!("AbortController ctor is not an object: {v:?}"),
+        };
+        let prev = crate::vm::set_new_target(Some(Value::Object(ctor_obj)));
+        let ctrl = native(&mut fx.heap, Value::Undefined, &[]).unwrap();
+        crate::vm::set_new_target(prev);
+        // `ctrl.signal` is an accessor (invisible to data reads);
+        // recover the real signal from the hidden CTRL_SIGNAL_KEY slot.
+        let ctrl_o = match ctrl {
+            Value::Object(o) => o,
+            v => panic!("controller is not an object: {v:?}"),
+        };
+        let signal = match fx.heap.get_property(
+            ctrl_o,
+            Wtf8::from_str(crate::bindings_abort::CTRL_SIGNAL_KEY),
+        ) {
+            Some(p) => p.value,
+            None => panic!("controller carries no signal"),
+        };
+        let abort_m = prop_on_chain(&fx.heap, ctrl, "abort").expect("ctrl.abort");
+        let abort_fn = match abort_m {
+            Value::Object(o) => native_fn_of(&fx.heap, o),
+            v => panic!("abort is not native: {v:?}"),
+        };
+
+        // Two fetches guarded by the one signal.
+        let url1 = str_val(&mut fx, &format!("http://127.0.0.1:{port1}/x"));
+        let init1 = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, init1, "signal", signal);
+        let promise1 = call_method(&mut fx, global, n_fetch, &[url1, Value::Object(init1)]);
+        let url2 = str_val(&mut fx, &format!("http://127.0.0.1:{port2}/y"));
+        let init2 = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, init2, "signal", signal);
+        let promise2 = call_method(&mut fx, global, n_fetch, &[url2, Value::Object(init2)]);
+        assert!(
+            promise_state_of(&fx, promise1).is_none(),
+            "fetch 1 must be pending pre-abort"
+        );
+        assert!(
+            promise_state_of(&fx, promise2).is_none(),
+            "fetch 2 must be pending pre-abort"
+        );
+
+        // One abort: ONE shared watch (deduped at arm) sweeps every job
+        // id still armed on the signal, so exactly one listener is
+        // dispatched and settles both promises. FakeInvoker records
+        // without running them, so drive the watch the way a real
+        // invoker would (this = the signal).
+        abort_fn(&mut fx.heap, ctrl, &[]).unwrap();
+        let dispatched = fx.invoker.borrow().calls.borrow().len();
+        assert_eq!(
+            dispatched, 1,
+            "abort must dispatch the signal's single deduped watch"
+        );
+        n_fetch_abort_watch(&mut fx.heap, signal, &[]).unwrap();
+
+        let _r1 = promise_state_of(&fx, promise1)
+            .expect("promise 1 must settle on abort")
+            .expect_err("the shared abort must reject fetch 1");
+        let _r2 = promise_state_of(&fx, promise2)
+            .expect("promise 2 must settle on abort")
+            .expect_err("the shared abort must reject fetch 2");
+
+        // Release the parked server threads so they can exit.
+        drop(gate1);
+        drop(gate2);
+    }
+
+    #[test]
+    fn fetch_init_headers_sequence_pairs_lands() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        // [[name, value], ...] sequence form: the wire must carry the
+        // pairs, NOT a record read of the array (whose index keys
+        // would ship as "0: [object Object]" garbage headers).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let cap = captured.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).unwrap();
+            *cap.lock().unwrap() = Some(buf.to_vec());
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, &format!("http://127.0.0.1:{port}/x"));
+
+        // headers: [["x", "y"], ["a-long", "b c"]]
+        let pair1 = fx.heap.new_dense_array().unwrap();
+        let xv = str_val(&mut fx, "x");
+        fx.heap.dense_push(pair1, xv).unwrap();
+        let yv = str_val(&mut fx, "y");
+        fx.heap.dense_push(pair1, yv).unwrap();
+        let pair2 = fx.heap.new_dense_array().unwrap();
+        let av = str_val(&mut fx, "a-long");
+        fx.heap.dense_push(pair2, av).unwrap();
+        let bv = str_val(&mut fx, "b c");
+        fx.heap.dense_push(pair2, bv).unwrap();
+        let header_list = fx.heap.new_dense_array().unwrap();
+        fx.heap
+            .dense_push(header_list, Value::Object(pair1))
+            .unwrap();
+        fx.heap
+            .dense_push(header_list, Value::Object(pair2))
+            .unwrap();
+
+        let init = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, init, "headers", Value::Object(header_list));
+        let promise = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        let _ = promise;
+        wait_for_capture(&captured, "sequence-pair headers");
+        let req = req_string(captured.lock().unwrap().as_ref().unwrap());
+        assert!(req.contains("x: y\r\n"), "pair 1 missing; got:\n{req}");
+        assert!(
+            req.contains("a-long: b c\r\n"),
+            "pair 2 missing; got:\n{req}"
+        );
+        assert!(
+            !req.contains("0:"),
+            "array must not be read as a record (index-key garbage); got:\n{req}"
+        );
+    }
+
+    /// QA P0: exact WebIDL sequence<sequence<ByteString>> — a third
+    /// element in an inner pair is malformed, not silently ignored.
+    #[test]
+    fn fetch_init_headers_three_element_pair_throws() {
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, "http://127.0.0.1:1/x");
+        let pair = fx.heap.new_dense_array().unwrap();
+        for v in ["x", "y", "z"] {
+            let sv = str_val(&mut fx, v);
+            fx.heap.dense_push(pair, sv).unwrap();
+        }
+        let header_list = fx.heap.new_dense_array().unwrap();
+        fx.heap
+            .dense_push(header_list, Value::Object(pair))
+            .unwrap();
+        let init = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, init, "headers", Value::Object(header_list));
+        let err = call_method_err(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        assert!(
+            format!("{err:?}").contains("not a [name, value] pair"),
+            "wrong error: {err:?}"
+        );
+    }
+
+    /// QA P0: forbidden request-header names are silently dropped
+    /// (Chrome/XHR parity), never shipped. `Sec-*` prefixes too.
+    #[test]
+    fn fetch_init_headers_forbidden_names_are_dropped() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let cap = captured.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            *cap.lock().unwrap() = Some(req);
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, &format!("http://127.0.0.1:{port}/x"));
+        let init = new_plain_object(&mut fx);
+        let headers = new_plain_object(&mut fx);
+        for (name, value) in [
+            ("Origin", "http://evil.test"),
+            ("Cookie", "session=abc"),
+            ("Sec-Fetch-Mode", "cors"),
+            ("X-Custom", "kept"),
+        ] {
+            let v = str_val(&mut fx, value);
+            def_data_prop(&mut fx, headers, name, v);
+        }
+        def_data_prop(&mut fx, init, "headers", Value::Object(headers));
+        let _ = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        wait_for_capture(&captured, "forbidden header filtering");
+        let req = req_string(captured.lock().unwrap().as_ref().unwrap());
+        assert!(
+            // The net layer serializes caller spelling verbatim.
+            req.contains("X-Custom: kept\r\n"),
+            "custom header missing; got:\n{req}"
+        );
+        for forbidden in ["origin:", "cookie:", "sec-fetch-mode:"] {
+            assert!(
+                !req.contains(forbidden),
+                "forbidden {forbidden} shipped; got:\n{req}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_init_headers_malformed_sequence_pair_throws() {
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, "http://127.0.0.1:1/x");
+        // Element is a 1-element array: not a [name, value] pair.
+        let pair = fx.heap.new_dense_array().unwrap();
+        let xv = str_val(&mut fx, "x");
+        fx.heap.dense_push(pair, xv).unwrap();
+        let header_list = fx.heap.new_dense_array().unwrap();
+        fx.heap
+            .dense_push(header_list, Value::Object(pair))
+            .unwrap();
+        let init = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, init, "headers", Value::Object(header_list));
+        let err = call_method_err(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        assert!(
+            format!("{err:?}").contains("not a [name, value] pair"),
+            "wrong error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn fetch_init_headers_sequence_non_array_element_throws() {
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, "http://127.0.0.1:1/x");
+        // Element is a plain object, not a pair array.
+        let header_list = fx.heap.new_dense_array().unwrap();
+        let odd = new_plain_object(&mut fx);
+        fx.heap.dense_push(header_list, Value::Object(odd)).unwrap();
+        let init = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, init, "headers", Value::Object(header_list));
+        let err = call_method_err(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        assert!(
+            format!("{err:?}").contains("not a [name, value] pair"),
+            "wrong error: {err:?}"
+        );
+    }
+
+    /// Exactly-65,536 materialized pairs are accepted; the 65,537th
+    /// indexed write trips the length cap. Header names must be distinct
+    /// because `push_header_pair` combines duplicates per the Fetch spec:
+    /// identical pairs would collapse into one entry.
+    #[test]
+    fn fetch_init_headers_sequence_boundary_is_exact() {
+        let mut fx = setup("http://example.com/");
+        let list = fx.heap.new_dense_array().unwrap();
+        // Root the list: 65,536 pairs allocate plenty, and neither `list`
+        // nor the pairs are reachable from any global root until the
+        // reads below (a threshold collection would free them).
+        let root = fx.heap.protect(Value::Object(list));
+        for i in 0..65_536u32 {
+            let pair = fx.heap.new_dense_array().unwrap();
+            let name = str_val(&mut fx, &format!("x-{i}"));
+            fx.heap.dense_push(pair, name).unwrap();
+            let value = str_val(&mut fx, "y");
+            fx.heap.dense_push(pair, value).unwrap();
+            fx.heap.dense_push(list, Value::Object(pair)).unwrap();
+        }
+        // The reader walks both shapes through `index_read`, which
+        // synthesizes index reads on sparse/dense arrays alike. Keep the
+        // dense store: materializing 65k index props through the exotic
+        // is O(n^2) and dominated by define_property work here, while
+        // the property-store shape has its own dedicated pin test.
+        assert_eq!(heap_dense_len(&fx.heap, list), 65_536);
+        assert_eq!(
+            read_sequence_pairs(&mut fx.heap, list).unwrap().len(),
+            65_536
+        );
+
+        let pair = fx.heap.new_dense_array().unwrap();
+        let xv = str_val(&mut fx, "x");
+        let yb = str_val(&mut fx, "y");
+        fx.heap.dense_push(pair, xv).unwrap();
+        fx.heap.dense_push(pair, yb).unwrap();
+        fx.heap
+            .define_property_key(
+                list,
+                PropKey::Str(Wtf8::from_str("65536")),
+                Property::data(Value::Object(pair)),
+            )
+            .unwrap();
+        let err = read_sequence_pairs(&mut fx.heap, list).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("too many pairs"),
+            "wrong error: {err:?}"
+        );
+        fx.heap.release_temp(root);
+    }
+
+    fn heap_dense_len(heap: &crate::gc::Heap, arr: crate::gc::Gc<Object>) -> u64 {
+        heap.dense_len(arr)
+    }
+
+    /// A doctored length store must never ship a clipped list. Two
+    /// sabotage shapes:
+    ///   * real pairs with a length grown past them: the trailing holes
+    ///     read as WebIDL `undefined` and the conversion rejects them.
+    ///   * a length over the cap: rejected before any element read.
+    ///
+    /// The first store is built through the exotic so the grown length is
+    /// actually installed (the public `define_property_str` route drops
+    /// exotic failures silently; see gc.rs define_property_key).
+    #[test]
+    fn fetch_init_headers_sequence_doctored_length_is_rejected() {
+        let mut fx = setup("http://example.com/");
+        let list = fx.heap.new_dense_array().unwrap();
+        let pair = fx.heap.new_dense_array().unwrap();
+        let xv = str_val(&mut fx, "x");
+        let yb = str_val(&mut fx, "y");
+        fx.heap.dense_push(pair, xv).unwrap();
+        fx.heap.dense_push(pair, yb).unwrap();
+        fx.heap.dense_push(list, Value::Object(pair)).unwrap();
+        // Grow the length through the real exotic. ArrayDefineDesc is
+        // crate-private; use the array-set-length entry point exposed by
+        // define_array_own_property.
+        // Under the cap, so the walk reaches the holes.
+        let desc = crate::gc::ArrayDefineDesc {
+            value: Some(Value::Int(3)),
+            writable: None,
+            enumerable: None,
+            configurable: None,
+            get: None,
+            set: None,
+        };
+        assert!(
+            fx.heap
+                .define_array_own_property(pair, Wtf8::from_str("length"), &desc)
+                .unwrap()
+        );
+        let err = read_sequence_pairs(&mut fx.heap, list).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("not a [name, value] pair"),
+            "wrong error: {err:?}"
+        );
+
+        // An over-cap length with no elements is rejected by the cap
+        // before any read: even a doctored 70,000-length store never
+        // gets walked.
+        let capped = fx.heap.new_dense_array().unwrap();
+        let over = crate::gc::ArrayDefineDesc {
+            value: Some(Value::Int(70_000)),
+            writable: None,
+            enumerable: None,
+            configurable: None,
+            get: None,
+            set: None,
+        };
+        assert!(
+            fx.heap
+                .define_array_own_property(capped, Wtf8::from_str("length"), &over)
+                .unwrap()
+        );
+        let err = read_sequence_pairs(&mut fx.heap, capped).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("too many pairs"),
+            "wrong error: {err:?}"
+        );
+    }
+
+    /// production dispatch path): `do_abort` hands each listener the
+    /// native fn + `this` = signal; a real VM would call it. This
+    /// fixture proves the receiver convention end-to-end — if
+    /// `fire_listeners` ever passed the wrong `this`, the watch would
+    /// silently no-op and the rejection would never land.
+    #[derive(Default)]
+    struct NativeRunningInvoker {
+        calls: RefCell<usize>,
+    }
+
+    impl JsInvoker for NativeRunningInvoker {
+        fn call(
+            &self,
+            heap: &mut Heap,
+            func: Value,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, InvokeError> {
+            let Value::Object(o) = func else {
+                return Ok(Value::Undefined);
+            };
+            // Only run NativeFunction closures; JS listeners (which
+            // this invoker cannot interpret) are skipped — the fetch
+            // watch is a native, so the abort path is fully exercised.
+            if let ObjectKind::NativeFunction(f) = object_kind(o) {
+                *self.calls.borrow_mut() += 1;
+                f(heap, this, &[]).map_err(|e| InvokeError(format!("watch failed: {e:?}")))?;
+            }
+            Ok(Value::Undefined)
+        }
+    }
+
+    #[test]
+    fn fetch_init_headers_lone_surrogate_value_throws() {
+        // ByteString gate: a lone surrogate has no byte serialization;
+        // the lossy DOMString boundary would silently ship U+FFFD on
+        // the wire where Chrome throws at dictionary conversion.
+        // A Rust `String` cannot hold a lone surrogate, so the WTF-8
+        // bytes are built through the engine's own unit constructor.
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, "http://127.0.0.1:1/x");
+
+        // Header VALUE: "\uD800x" — one lone high surrogate + 'x'.
+        let init = new_plain_object(&mut fx);
+        let headers = new_plain_object(&mut fx);
+        let bad = crate::wtf8::Wtf8Buf::from_units(&[0xD800, b'x' as u16]);
+        let bad_str = fx.heap.alloc_wtf8_owned(bad).unwrap();
+        def_data_prop(&mut fx, headers, "x", Value::Str(bad_str));
+        def_data_prop(&mut fx, init, "headers", Value::Object(headers));
+        let err = call_method_err(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        assert!(
+            format!("{err:?}").contains("lone surrogates"),
+            "value gate missing — wrong error: {err:?}"
+        );
+
+        // Header NAME (record key is the pre-lossy surface too).
+        let init2 = new_plain_object(&mut fx);
+        let headers2 = new_plain_object(&mut fx);
+        let bad2 = crate::wtf8::Wtf8Buf::from_units(&[0xD800]);
+        let bad2_str = fx.heap.alloc_wtf8_owned(bad2).unwrap();
+        def_data_prop(&mut fx, headers2, "x", Value::Str(bad2_str));
+        // key must be a real property name carrying the surrogate:
+        // define it via the WTF-8 key path.
+        let key_buf = crate::wtf8::Wtf8Buf::from_units(&[0xD800]);
+        let key_str = fx.heap.alloc_wtf8_owned(key_buf).unwrap();
+        fx.heap
+            .define_property_key(
+                headers2,
+                crate::gc::PropKey::Str(key_str.as_wtf8()),
+                crate::value::Property {
+                    value: Value::Str(bad2_str),
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                },
+            )
+            .unwrap();
+        def_data_prop(&mut fx, init2, "headers", Value::Object(headers2));
+        let err_name = call_method_err(&mut fx, global, n_fetch, &[url, Value::Object(init2)]);
+        assert!(
+            format!("{err_name:?}").contains("lone surrogates"),
+            "name gate missing — wrong error: {err_name:?}"
+        );
+
+        // Method gate.
+        let init3 = new_plain_object(&mut fx);
+        let bad3 = crate::wtf8::Wtf8Buf::from_units(&[b'G' as u16, 0xD800]);
+        let bad3_str = fx.heap.alloc_wtf8_owned(bad3).unwrap();
+        def_data_prop(&mut fx, init3, "method", Value::Str(bad3_str));
+        let err3 = call_method_err(&mut fx, global, n_fetch, &[url, Value::Object(init3)]);
+        assert!(
+            format!("{err3:?}").contains("lone surrogates"),
+            "method gate missing — wrong error: {err3:?}"
+        );
+    }
+
+    #[test]
+    fn fetch_init_headers_sequence_pairs_property_store_shape_lands() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        // The P1-1 fix's production shape: a page-built array —
+        // materialized by the VM into property storage (`vm.rs`
+        // builds literals densely, then `materialize_dense_inner`
+        // drops the dense store; `bindings_blob.rs` documents the same
+        // trap) — must read through `get_property`, where a
+        // dense-only `dense_len`/`dense_get` reader sees nothing and
+        // silently drops every header. `array_of`-shaped objects
+        // (ObjectKind::Array + index data properties + a `length`
+        // data prop) reproduce the materialized twin exactly.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let cap = captured.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).unwrap();
+            *cap.lock().unwrap() = Some(buf.to_vec());
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, &format!("http://127.0.0.1:{port}/x"));
+
+        // Materialized twin of `[["x", "y"], ["a-long", "b c"]]`:
+        // ObjectKind::Array with "0"/"1" index data properties and a
+        // plain `length` — no dense store anywhere (the shape every
+        // page-visible array has after VM materialization).
+        let prop_store_pair = |fx: &mut Fixture, name: &str, val: &str| {
+            let pair = fx
+                .heap
+                .alloc_object(Object::new(ObjectKind::Array))
+                .unwrap();
+            let n0 = str_val(fx, name);
+            let v1 = str_val(fx, val);
+            def_data_prop(fx, pair, "0", n0);
+            def_data_prop(fx, pair, "1", v1);
+            def_data_prop(fx, pair, "length", Value::Int(2));
+            Value::Object(pair)
+        };
+        let p1 = prop_store_pair(&mut fx, "x", "y");
+        let p2 = prop_store_pair(&mut fx, "a-long", "b c");
+        let header_list = fx
+            .heap
+            .alloc_object(Object::new(ObjectKind::Array))
+            .unwrap();
+        def_data_prop(&mut fx, header_list, "0", p1);
+        def_data_prop(&mut fx, header_list, "1", p2);
+        def_data_prop(&mut fx, header_list, "length", Value::Int(2));
+
+        let init = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, init, "headers", Value::Object(header_list));
+        let _promise = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        wait_for_capture(&captured, "property-store pair headers");
+        let req = req_string(captured.lock().unwrap().as_ref().unwrap());
+        assert!(req.contains("x: y\r\n"), "pair 1 missing; got:\n{req}");
+        assert!(
+            req.contains("a-long: b c\r\n"),
+            "pair 2 missing; got:\n{req}"
+        );
+        assert!(
+            !req.contains("0:"),
+            "array must not be read as a record (index-key garbage); got:\n{req}"
+        );
+    }
+
+    #[test]
+    fn fetch_init_headers_dot_in_name_and_dotted_method_pass() {
+        // RFC 9110 `tchar` includes `.`; the transcription from the
+        // XHR twin dropped it once, rejecting legal dashed/dotted
+        // header names (x-amz-meta.foo) and extension methods
+        // (M-K.PATCH) that the net layer serializes happily.
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, "http://127.0.0.1:1/x");
+
+        // headers: {"x-amz-meta.foo": "bar"} — a dotted name must
+        // pass the name gate.
+        let init = new_plain_object(&mut fx);
+        let headers = new_plain_object(&mut fx);
+        let bar = str_val(&mut fx, "bar");
+        def_data_prop(&mut fx, headers, "x-amz-meta.foo", bar);
+        def_data_prop(&mut fx, init, "headers", Value::Object(headers));
+        let _ = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+
+        // method: "M-K.PATCH" — a dotted extension method must pass
+        // the token gate too.
+        let init2 = new_plain_object(&mut fx);
+        let mk = str_val(&mut fx, "M-K.PATCH");
+        def_data_prop(&mut fx, init2, "method", mk);
+        let _ = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init2)]);
+
+        // Negative control: a genuinely non-token method still throws.
+        let init3 = new_plain_object(&mut fx);
+        let bad_m = str_val(&mut fx, "BAD METHOD");
+        def_data_prop(&mut fx, init3, "method", bad_m);
+        let err = call_method_err(&mut fx, global, n_fetch, &[url, Value::Object(init3)]);
+        assert!(
+            format!("{err:?}").contains("method"),
+            "non-token method must still throw — got {err:?}"
+        );
+    }
+
+    #[test]
+    fn fetch_init_headers_toprimitive_lone_surrogate_throws() {
+        // P2: the lone-surrogate gate must fire AFTER ToPrimitive:
+        // an object with `toString() { return "\uD800x" }` converts
+        // to a string still carrying a lone surrogate, which the
+        // lossy `Display` would silently ship as U+FFFD on the wire
+        // — Chrome throws at ByteString conversion in both
+        // spellings.
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, "http://127.0.0.1:1/x");
+
+        // A native `toString` returning the lone-surrogate string —
+        // `to_primitive_string` calls it, so the converted value
+        // still carries the surrogate past the gate.
+        fn to_string_bad(
+            heap: &mut Heap,
+            _this: Value,
+            _args: &[Value],
+        ) -> Result<Value, NativeError> {
+            let bad = crate::wtf8::Wtf8Buf::from_units(&[0xD800, b'x' as u16]);
+            let s = heap.alloc_wtf8_owned(bad)?;
+            Ok(Value::Str(s))
+        }
+        let ts = native_val(&mut fx.heap, to_string_bad).unwrap();
+        // The VALUE must be an object whose own `toString` hook is the
+        // native — a bare native function would stringify through its
+        // own chain (`Function.prototype.toString`), never running our
+        // trap.
+        let wrapper = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, wrapper, "toString", ts);
+
+        let init = new_plain_object(&mut fx);
+        let headers = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, headers, "x", Value::Object(wrapper));
+        def_data_prop(&mut fx, init, "headers", Value::Object(headers));
+        let err = call_method_err(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        assert!(
+            format!("{err:?}").contains("lone surrogates"),
+            "ToPrimitive value gate missing — got {err:?}"
+        );
+
+        // Same shape as a METHOD value: ToString runs before the
+        // token check, so the surrogate gate must cover it too.
+        let wrapper2 = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, wrapper2, "toString", ts);
+        let init2 = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, init2, "method", Value::Object(wrapper2));
+        let err2 = call_method_err(&mut fx, global, n_fetch, &[url, Value::Object(init2)]);
+        assert!(
+            format!("{err2:?}").contains("lone surrogates"),
+            "ToPrimitive method gate missing — got {err2:?}"
+        );
+    }
+
+    #[test]
+    fn fetch_init_empty_string_body_still_sets_content_type() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        // The fetch spec extracts `text/plain;charset=UTF-8` from any
+        // non-null USVString body — an EMPTY string body still sends
+        // the header in Chrome; a byte-count-based gate drops it.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let cap = captured.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_request(&mut stream);
+            *cap.lock().unwrap() = Some(req);
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, &format!("http://127.0.0.1:{port}/x"));
+        let init = new_plain_object(&mut fx);
+        let post = str_val(&mut fx, "POST");
+        def_data_prop(&mut fx, init, "method", post);
+        let empty = str_val(&mut fx, "");
+        def_data_prop(&mut fx, init, "body", empty);
+        let _promise = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        wait_for_capture(&captured, "empty-string body");
+        let req = req_string(captured.lock().unwrap().as_ref().unwrap());
+        assert!(
+            req.contains("content-type: text/plain;charset=UTF-8\r\n")
+                || req.contains("Content-Type: text/plain;charset=UTF-8\r\n"),
+            "empty-string body must still set the default Content-Type; got:\n{req}"
+        );
+    }
+
+    #[test]
+    fn fetch_init_abort_e2e_production_dispatch() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        // END-TO-END production dispatch: install a NativeRunningInvoker
+        // BEFORE building the controller (AbortHost caches the invoker
+        // Rc at install time), fetch with the signal, abort — and the
+        // rejection must land with ZERO manual `n_fetch_abort_watch`
+        // calls anywhere in the test.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let g = gate.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _g = g.lock().unwrap();
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        // Production dispatch: the invoker that will truly run the watch
+        // must be installed at setup time (AbortHost caches the Rc when
+        // `install_abort` runs; a post-setup `apis.invoker` swap never
+        // reaches the already-built host). `setup_dyn` threads it through
+        // `install_web_apis` so every host — timers, abort, fetch — holds
+        // the true invoker from the start.
+        let runner_invoker = Rc::new(RefCell::new(NativeRunningInvoker::default()));
+        let mut fx = setup_dyn(
+            "http://example.com/",
+            Some(runner_invoker.clone() as Rc<RefCell<dyn JsInvoker>>),
+        );
+        let global = Value::Object(fx.global);
+
+        let ctrl_ctor = global_prop(&fx, "AbortController");
+        let (native, ctor_obj) = match ctrl_ctor {
+            Value::Object(o) => (native_fn_of(&fx.heap, o), o),
+            v => panic!("AbortController ctor is not an object: {v:?}"),
+        };
+        let prev = crate::vm::set_new_target(Some(Value::Object(ctor_obj)));
+        let ctrl = native(&mut fx.heap, Value::Undefined, &[]).unwrap();
+        crate::vm::set_new_target(prev);
+        let ctrl_o = match ctrl {
+            Value::Object(o) => o,
+            v => panic!("controller is not an object: {v:?}"),
+        };
+        let signal = match fx.heap.get_property(
+            ctrl_o,
+            Wtf8::from_str(crate::bindings_abort::CTRL_SIGNAL_KEY),
+        ) {
+            Some(p) => p.value,
+            None => panic!("controller carries no signal"),
+        };
+        let abort_m = prop_on_chain(&fx.heap, ctrl, "abort").expect("ctrl.abort");
+        let abort_fn = match abort_m {
+            Value::Object(o) => native_fn_of(&fx.heap, o),
+            v => panic!("abort is not native: {v:?}"),
+        };
+
+        let url = str_val(&mut fx, &format!("http://127.0.0.1:{port}/x"));
+        let init = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, init, "signal", signal);
+        let promise = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        assert!(
+            promise_state_of(&fx, promise).is_none(),
+            "fetch must be pending before abort"
+        );
+
+        // THE production path: abort() → do_abort → fire_listeners →
+        // invoker.call(watch, this=signal) → watch settles the
+        // promise. No manual drive.
+        abort_fn(&mut fx.heap, ctrl, &[]).unwrap();
+        assert_eq!(
+            *runner_invoker.borrow().calls.borrow(),
+            1,
+            "the invoker must run the armed watch exactly once"
+        );
+        let _rej = promise_state_of(&fx, promise)
+            .expect("promise must settle via the production dispatch path")
+            .expect_err("abort must reject the fetch");
+        drop(gate);
+    }
+
+    #[test]
+    fn fetch_init_bound_signal_growth_is_pruned() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        // A shared signal reused across N sequential fetches must not
+        // accumulate: settled job ids are pruned at re-arm, and the
+        // watch is minted once. After three fetch→complete cycles the
+        // signal carries exactly one pending id (the current fetch)
+        // and one watch listener.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).unwrap();
+                let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let ctrl_ctor = global_prop(&fx, "AbortController");
+        let (native, ctor_obj) = match ctrl_ctor {
+            Value::Object(o) => (native_fn_of(&fx.heap, o), o),
+            v => panic!("AbortController ctor is not an object: {v:?}"),
+        };
+        let prev = crate::vm::set_new_target(Some(Value::Object(ctor_obj)));
+        let ctrl = native(&mut fx.heap, Value::Undefined, &[]).unwrap();
+        crate::vm::set_new_target(prev);
+        let ctrl_o = match ctrl {
+            Value::Object(o) => o,
+            v => panic!("controller is not an object: {v:?}"),
+        };
+        let signal = match fx.heap.get_property(
+            ctrl_o,
+            Wtf8::from_str(crate::bindings_abort::CTRL_SIGNAL_KEY),
+        ) {
+            Some(p) => p.value,
+            None => panic!("controller carries no signal"),
+        };
+        let signal_o = match signal {
+            Value::Object(o) => o,
+            v => panic!("signal is not an object: {v:?}"),
+        };
+
+        let init = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, init, "signal", signal);
+        let init_val = Value::Object(init);
+        for round in 0..3 {
+            let url = str_val(&mut fx, &format!("http://127.0.0.1:{port}/r{round}"));
+            let promise = call_method(&mut fx, global, n_fetch, &[url, init_val]);
+            // Drain this round's completion before arming the next.
+            let mut done = false;
+            for _ in 0..400 {
+                poll_fetch_completions(&fx.apis);
+                done = !fx.apis.borrow().fetch_outcomes.is_empty();
+                if done {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(done, "fetch worker did not complete (round {round})");
+            run_loop(&mut fx);
+            let _ = promise_state_of(&fx, promise)
+                .expect("fetch must complete")
+                .expect("fetch must fulfill");
+
+            // Job-list length: settled ids are pruned at the NEXT
+            // arm, so a settled id legitimately lingers through the
+            // end of its own round. The no-growth invariant: the list
+            // never exceeds the live fetches plus that one settled
+            // straggler (a broken sweep would accumulate
+            // [round-1-id, round-id, ...] instead).
+            let jobs = fetch_jobs_of(&fx.heap, signal_o).unwrap_or_default();
+            let live = fx.apis.borrow().fetch_promises.len();
+            assert!(
+                jobs.len() <= live + 1,
+                "round {round}: job list ({:?}) must not exceed live fetches + one settled straggler",
+                jobs
+            );
+        }
+
+        // Watch count is ONE for the whole sequence (the engine-private
+        // FETCH_WATCH_KEY list, not the page's listener list).
+        let listeners = match fx
+            .heap
+            .get_property(
+                signal_o,
+                Wtf8::from_str(crate::bindings_abort::FETCH_WATCH_KEY),
+            )
+            .map(|p| p.value)
+        {
+            Some(Value::Object(arr)) => {
+                let mut n = 0;
+                for i in 0..fx.heap.dense_len(arr) {
+                    match fx.heap.dense_get(arr, i) {
+                        Some(Value::Object(o))
+                            if matches!(
+                                object_kind(o),
+                                ObjectKind::NativeFunction(f)
+                                    if std::ptr::fn_addr_eq(
+                                        f,
+                                        n_fetch_abort_watch
+                                            as for<'a, 'b> fn(
+                                                &'a mut crate::gc::Heap,
+                                                crate::value::Value,
+                                                &'b [crate::value::Value],
+                                            ) -> Result<crate::value::Value, crate::value::NativeError>,
+                                    )
+                            ) =>
+                        {
+                            n += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                n
+            }
+            _ => 0,
+        };
+        assert_eq!(
+            listeners, 1,
+            "the shared signal must hold exactly one fetch watch, got {listeners}"
+        );
+    }
+
+    #[test]
+    fn fetch_init_abort_controller_proto_is_real() {
+        // Pin the bundled ctrl_proto fix: `new AbortController()` must
+        // produce a controller whose `abort`/`signal` come from the
+        // controller prototype chain (vm.rs hands natives
+        // this=Undefined on `new`, so a proto-less controller would
+        // leave pages with a dead object). No set_new_target fixture
+        // drive here — the real VM `new` path is what the fix targets.
+        let mut fx = setup("<html><body></body></html>");
+        let _ctrl_obj = global_prop(&fx, "AbortController");
+        // The ctor's .prototype IS the controllers' proto: every
+        // fresh controller resolves abort/signal through it.
+        let ctor = match _ctrl_obj {
+            Value::Object(o) => o,
+            v => panic!("AbortController ctor is not an object: {v:?}"),
+        };
+        let proto = match prop_on_chain(&fx.heap, Value::Object(ctor), "prototype") {
+            Some(Value::Object(o)) => o,
+            v => panic!("ctor has no prototype: {v:?}"),
+        };
+        assert!(
+            prop_on_chain(&fx.heap, Value::Object(proto), "abort").is_some(),
+            "controller prototype must expose abort"
+        );
+        // `signal` is an `AccessorProp` (getter/setter natives),
+        // invisible to data-property introspection — assert it as
+        // an accessor on the prototype instead.
+        assert!(
+            fx.heap
+                .get_accessor(proto, Wtf8::from_str("signal"))
+                .is_some(),
+            "controller prototype must expose the signal accessor"
+        );
+        // Drive the real ctor path anyway (vm-style this=Undefined)
+        // and verify the instance's chain resolves both members.
+        let native = native_fn_of(&fx.heap, ctor);
+        let prev = crate::vm::set_new_target(Some(Value::Object(ctor)));
+        let ctrl = native(&mut fx.heap, Value::Undefined, &[]).unwrap();
+        crate::vm::set_new_target(prev);
+        assert!(
+            prop_on_chain(&fx.heap, ctrl, "abort").is_some(),
+            "fresh controller must resolve abort via its proto chain"
+        );
+        let ctrl_obj = match ctrl {
+            Value::Object(o) => o,
+            v => panic!("built controller is not an object: {v:?}"),
+        };
+        assert!(
+            crate::builtin_object_array::walk_proto_chain(&fx.heap, ctrl_obj, |cur| {
+                fx.heap.get_accessor(cur, Wtf8::from_str("signal"))
+            })
+            .is_some(),
+            "fresh controller must resolve signal via its proto chain"
+        );
+    }
+
+    #[test]
+    fn fetch_init_sabotaged_listener_delete_keeps_armed_watch() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        // Do_abort clears the signal's page listener slot after an
+        // abort (the abort module's own reset), and a page reaching
+        // for the hidden slots finds nothing to delete: the fetch
+        // watch lives under FETCH_WATCH_KEY, a non-enumerable,
+        // non-configurable property the ordinary delete machinery
+        // refuses. This pin guards exactly that separation: delete
+        // the page slot the way abort does, then arm + abort - the
+        // watch must remain armed, dispatch exactly once, and
+        // reject the fetch with the signal's reason.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let gate = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let g = gate.clone();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // Park until after the abort so the fetch stays pending
+            // until the signal fires.
+            let _g = g.lock().unwrap();
+            let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = stream.write_all(resp.as_bytes());
+        });
+
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+
+        // Build a real controller + signal through the installed
+        // natives (the ctor-drive pattern the multi-fetch test uses).
+        let ctrl_ctor = global_prop(&fx, "AbortController");
+        let (native, ctor_obj) = match ctrl_ctor {
+            Value::Object(o) => (native_fn_of(&fx.heap, o), o),
+            v => panic!("AbortController ctor is not an object: {v:?}"),
+        };
+        let prev = crate::vm::set_new_target(Some(Value::Object(ctor_obj)));
+        let ctrl = native(&mut fx.heap, Value::Undefined, &[]).unwrap();
+        crate::vm::set_new_target(prev);
+        // `ctrl.signal` is an accessor; recover the real signal from
+        // the hidden CTRL_SIGNAL_KEY slot.
+        let ctrl_o = match ctrl {
+            Value::Object(o) => o,
+            v => panic!("controller is not an object: {v:?}"),
+        };
+        let signal = match fx.heap.get_property(
+            ctrl_o,
+            Wtf8::from_str(crate::bindings_abort::CTRL_SIGNAL_KEY),
+        ) {
+            Some(p) => p.value,
+            None => panic!("controller carries no signal"),
+        };
+        let signal_o = match signal {
+            Value::Object(o) => o,
+            v => panic!("signal is not an object: {v:?}"),
+        };
+        let abort_m = prop_on_chain(&fx.heap, ctrl, "abort").expect("ctrl.abort");
+        let abort_fn = match abort_m {
+            Value::Object(o) => native_fn_of(&fx.heap, o),
+            v => panic!("abort is not native: {v:?}"),
+        };
+
+        // SABOTAGE: delete the signal's page listener slot exactly
+        // as the abort module does on abort(). The fetch watch is NOT
+        // stored there (it lives under the engine-private
+        // FETCH_WATCH_KEY list, which the JS heap exposes as a
+        // non-enumerable, non-configurable property so a page cannot
+        // delete it), so removing the page slot must leave an
+        // existing armed watch untouched - this arm takes the append
+        // branch with its allocation root, and a second arm on a
+        // fresh signal (as other tests drive) takes the fresh-array
+        // branch.
+        assert!(
+            fx.heap.delete_property(
+                signal_o,
+                Wtf8::from_str(crate::bindings_abort::SIG_LISTENERS_KEY)
+            ),
+            "signal page listener slot must be removable"
+        );
+
+        let url = str_val(&mut fx, &format!("http://127.0.0.1:{port}/x"));
+        let init = new_plain_object(&mut fx);
+        def_data_prop(&mut fx, init, "signal", signal);
+        let promise = call_method(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+
+        // Pending pre-abort (the parked server never responds yet).
+        assert!(
+            promise_state_of(&fx, promise).is_none(),
+            "fetch must be pending before abort on a sabotaged signal"
+        );
+
+        // Abort: do_abort fires the listener list; the watch that
+        // arm built on the fresh branch must be in it.
+        abort_fn(&mut fx.heap, ctrl, &[]).unwrap();
+        let dispatched = fx.invoker.borrow().calls.borrow().len();
+        assert_eq!(
+            dispatched, 1,
+            "abort must dispatch the freshly armed watch exactly once"
+        );
+        n_fetch_abort_watch(&mut fx.heap, signal, &[]).unwrap();
+
+        let _rej = promise_state_of(&fx, promise)
+            .expect("promise must settle on abort")
+            .expect_err("sabotaged-signal abort must reject the fetch");
+        drop(gate);
+    }
+
+    #[test]
+    fn fetch_init_headers_invalid_value_throws_synchronously() {
+        let mut fx = setup("http://example.com/");
+        let global = Value::Object(fx.global);
+        let url = str_val(&mut fx, "http://127.0.0.1:1/x");
+        let init = new_plain_object(&mut fx);
+        let headers = new_plain_object(&mut fx);
+        let __v = str_val(&mut fx, "bad\r\nvalue");
+        def_data_prop(&mut fx, headers, "x-test", __v);
+        def_data_prop(&mut fx, init, "headers", Value::Object(headers));
+        let err = call_method_err(&mut fx, global, n_fetch, &[url, Value::Object(init)]);
+        match err {
+            NativeError::TypeError(msg) => assert!(
+                msg.contains("x-test"),
+                "message must name the header: {msg}"
+            ),
+            e => panic!("expected TypeError, got {e:?}"),
+        }
     }
 
     fn global_prop(fx: &Fixture, name: &str) -> Value {

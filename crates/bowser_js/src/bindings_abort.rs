@@ -131,19 +131,42 @@ pub const FIRST_ABORT_CALLBACK_ID: u32 = 0x5000_0000;
 const ABORT_HOLDER_KEY: &str = "\u{0}bowser:abort-signals";
 
 /// Hidden property on a controller naming its signal object.
-const CTRL_SIGNAL_KEY: &str = "\u{0}bowser:abort-signal";
+/// Hidden property on a controller naming its signal object. The
+/// signal is exposed to page script through an accessor, which data
+/// reads (`get_property`) cannot see; the fetch-init tests (and any
+/// future internal caller) recover the real signal through this slot.
+pub(crate) const CTRL_SIGNAL_KEY: &str = "\u{0}bowser:abort-signal";
 
 /// Hidden property on a signal holding the `aborted` flag (`bool`).
-const SIG_ABORTED_KEY: &str = "\u{0}bowser:abort-aborted";
+/// `pub(crate)`: the fetch binding reads the flag when resolving
+/// `init.signal` (an already-aborted signal rejects the promise
+/// synchronously, before any pool submission).
+pub(crate) const SIG_ABORTED_KEY: &str = "\u{0}bowser:abort-aborted";
 
 /// Hidden property on a signal holding the abort `reason` (any `Value`).
-const SIG_REASON_KEY: &str = "\u{0}bowser:abort-reason";
+/// `pub(crate)`: the fetch binding passes the stored reason to the
+/// rejecting promise (both the synchronous and the watch paths).
+pub(crate) const SIG_REASON_KEY: &str = "\u{0}bowser:abort-reason";
 
 /// Hidden property on a signal holding its `"abort"` listener functions
 /// as a dense array. Shared by `addEventListener`, `removeEventListener`,
 /// and the `onabort` accessor (one registration list, the
 /// `MediaQueryList` arrangement).
-const SIG_LISTENERS_KEY: &str = "\u{0}bowser:abort-listeners";
+/// `pub(crate)`: the fetch binding reads it to interact with the page's
+/// listener list without pushing its own machinery into it.
+pub(crate) const SIG_LISTENERS_KEY: &str = "\u{0}bowser:abort-listeners";
+
+/// Hidden property on a signal holding the **engine-private** fetch
+/// watches (natives that settle in-flight fetch promises when the
+/// signal aborts). Kept in its own array — NOT [`SIG_LISTENERS_KEY`] —
+/// so `onabort` and `removeEventListener`, which rebuild the page's
+/// listener array wholesale, cannot disarm a fetched signal's abort
+/// (the abort algorithm is per-fetch engine machinery, not a DOM
+/// listener: `onabort = f` replaces the page's list, and a fetch watch
+/// must survive that). `pub(crate)`: the fetch binding arms this list
+/// and the abort module fires it — before the page's own listeners, so
+/// fetches settle before user code observes the abort.
+pub(crate) const FETCH_WATCH_KEY: &str = "\u{0}bowser:fetch-watch";
 
 /// Hidden property on the `AbortController` constructor naming the
 /// signal prototype its instances mint (a plain call has no
@@ -173,6 +196,11 @@ struct AbortHost {
     /// controller path (the VM construct path reads it off
     /// `new.target` instead).
     sig_proto: Gc<Object>,
+    /// The realm's `AbortController.prototype`. The VM hands native
+    /// constructors `this = undefined` (no pre-created instance), so
+    /// the constructor's build-fresh arm links this — or
+    /// `new.target.prototype` when script subclasses the controller.
+    ctrl_proto: Gc<Object>,
     next_callback: u32,
     /// Pending timeout callback id -> its timer and signal.
     /// SipHash-free: ids are dense `u32`s, see [`TimerIdMap`].
@@ -321,6 +349,7 @@ pub fn install_abort(
                 invoker,
                 global,
                 sig_proto,
+                ctrl_proto,
                 next_callback: FIRST_ABORT_CALLBACK_ID,
                 pending: TimerIdMap::default(),
             },
@@ -504,6 +533,22 @@ fn listener_snapshot(heap: &Heap, signal: Gc<Object>) -> Vec<Value> {
     out
 }
 
+/// The hidden fetch-watch array on a signal, if it carries one: the
+/// engine-private natives `fetch()` arms when a request rides this
+/// signal (see `bindings.rs`'s `arm_fetch_abort_watch`). Kept separate
+/// from the page-visible listener list so the `onabort` setter and
+/// `removeEventListener` — which rebuild that list wholesale — cannot
+/// disarm an in-flight fetch, and so watches run before page listeners.
+fn fetch_watches_of(heap: &Heap, signal: Gc<Object>) -> Option<Gc<Object>> {
+    match heap
+        .get_property(signal, Wtf8::from_str(FETCH_WATCH_KEY))
+        .map(|p| p.value)
+    {
+        Some(Value::Object(arr)) => Some(arr),
+        _ => None,
+    }
+}
+
 /// Read a hidden `bool` property, or `None` when absent or not a boolean.
 fn read_bool(heap: &Heap, obj: Gc<Object>, key: &str) -> Option<bool> {
     match heap.get_property(obj, Wtf8::from_str(key)).map(|p| p.value) {
@@ -582,7 +627,25 @@ fn fire_listeners(
     event_loop: &EventLoop,
     invoker: &Rc<RefCell<dyn JsInvoker>>,
     signal: Gc<Object>,
+    on_fetch_watch: &dyn Fn(&mut Heap, Value),
 ) {
+    // Engine-private fetch watches run FIRST, with `this` = the signal
+    // and no event object (they are not DOM listeners). They live in
+    // their own hidden array so `onabort`-setter / `removeEventListener`
+    // wholesale-replacement of the page list cannot disarm a fetched
+    // signal's abort, and so already-settled fetch promises settle
+    // before user listeners observe anything.
+    if let Some(watches) = fetch_watches_of(heap, signal) {
+        // Snapshot the watch count before dispatching: a watch may
+        // settle (and thus prune) entries, and re-entrant aborts during
+        // dispatch must not mutate the list being iterated.
+        let n = heap.dense_len(watches);
+        for i in 0..n {
+            if let Some(watch) = heap.dense_get(watches, i) {
+                on_fetch_watch(heap, watch);
+            }
+        }
+    }
     let listeners = listener_snapshot(heap, signal);
     for func in listeners {
         // A fresh event per listener: the build can fail (allocation
@@ -679,7 +742,19 @@ fn do_abort(
         }
     }
 
-    fire_listeners(heap, event_loop, invoker, signal);
+    // Dispatch each fetch watch with `this` = the signal and no event
+    // object: the watch native reads the signal's `FETCH_JOBS_KEY` job
+    // list and settles/removes every pending fetch promise this signal
+    // guards (the `bindings.rs` contract `n_fetch_abort_watch` documents).
+    fire_listeners(heap, event_loop, invoker, signal, &|heap, watch| {
+        if let Err(InvokeError(msg)) =
+            invoker
+                .borrow()
+                .call(heap, watch, Value::Object(signal), &[])
+        {
+            event_loop.console_log(ConsoleLevel::Error, &[&msg]);
+        }
+    });
     Ok(true)
 }
 
@@ -742,6 +817,26 @@ fn n_abort_controller(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<V
         _ => host(ctx, |h| Some(h.sig_proto)).ok().flatten(),
     };
 
+    // The controller prototype resolves the same way as `sig_proto`.
+    // The VM's native construct arm hands natives `this = undefined`
+    // (no pre-created instance — `do_call`, vm.rs), so the build-fresh
+    // arm below is the path a real page's `new AbortController()`
+    // takes. Before this the fresh controller was proto-less: every
+    // `ctrl.abort()` / `ctrl.signal` was a `TypeError: not a function`
+    // on real pages (the module's own tests drive the native with a
+    // pre-stamped receiver, so they never caught it). A subclassed
+    // `new.target` (`class MyCtrl extends AbortController`) takes
+    // priority over the realm's copy, mirroring `sig_proto`.
+    let ctrl_proto = match crate::vm::active_new_target() {
+        Some(Value::Object(ctor)) => heap
+            .get_property(ctor, Wtf8::from_str("prototype"))
+            .and_then(|p| match p.value {
+                Value::Object(o) => Some(o),
+                _ => None,
+            }),
+        _ => host(ctx, |h| Some(h.ctrl_proto)).ok().flatten(),
+    };
+
     // Build the signal first, then the controller around it: the
     // controller names the signal, so the signal must exist before the
     // link is written, and it is unreachable from any root until then.
@@ -765,6 +860,13 @@ fn n_abort_controller(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<V
                 let built = heap
                     .alloc_object(Object::new(ObjectKind::Ordinary))
                     .map_err(|_| NativeError::OutOfMemory)?;
+                // The realm's (or subclass's) prototype, resolved above:
+                // without it the fresh controller has no `abort` /
+                // `signal` — they live on `AbortController.prototype`,
+                // and the VM hands native ctors no pre-created instance.
+                if let Some(p) = ctrl_proto {
+                    heap.set_prototype(built, Value::Object(p));
+                }
                 def(heap, built, CTX_KEY, Value::Int(ctx as i32))?;
                 built
             }
@@ -1960,5 +2062,58 @@ mod tests {
         let r = reason_of(&mut fx, signal);
         assert_eq!(reason_name(&fx, r), "AbortError");
         assert!(fired_funcs(&fx).is_empty());
+    }
+
+    #[test]
+    fn vm_construct_path_yields_a_proto_ful_controller() {
+        // Pin for the bundled `ctrl_proto` fix: the VM's native construct
+        // arm hands the native `this = Undefined` (no pre-created
+        // instance) with the constructor object as `new.target`. Before
+        // the fix the freshly built controller was proto-less — every
+        // page-level `new AbortController().abort()` was a TypeError.
+        // This drives exactly that path and asserts the methods resolve
+        // through the prototype chain.
+        let mut fx = setup();
+        let ctor = match sig_ctor_of(&fx) {
+            v @ Value::Object(_) => v,
+            v => panic!("AbortController ctor is {v:?}"),
+        };
+        let prev = crate::vm::set_new_target(Some(ctor));
+        let ctrl = n_abort_controller(&mut fx.heap, Value::Undefined, &[])
+            .expect("the VM construct path must build a controller from this=Undefined");
+        crate::vm::set_new_target(prev);
+        let ctrl_obj = obj_of(ctrl);
+        // `get_property` is own-scope only AND cannot see accessors
+        // (they live as `AccessorProp`, not data `Property`):
+        // resolution through the prototype chain is exactly what a
+        // page-level `ctrl.abort` does, so assert `abort` (a data
+        // native) through the chain walk, and the `signal` accessor by
+        // running its getter with the built controller.
+        let on_chain = |key: &str| {
+            crate::builtin_object_array::walk_proto_chain(&fx.heap, ctrl_obj, |cur| {
+                fx.heap
+                    .get_property(cur, Wtf8::from_str(key))
+                    .map(|p| p.value)
+            })
+            .unwrap_or(Value::Undefined)
+        };
+        assert!(
+            matches!(on_chain("abort"), Value::Object(_)),
+            "abort resolves through the proto chain"
+        );
+        // The accessor runs: reading signal through the native with
+        // the proto-chain-resolved controller hands back a real signal
+        // object, not throw.
+        let sig = n_ctrl_signal_get(&mut fx.heap, ctrl, &[]).unwrap();
+        assert!(matches!(sig, Value::Object(_)), "signal accessor runs");
+    }
+
+    /// The `AbortController` (not `AbortSignal`) constructor object off
+    /// the fixture's global — distinct from [`sig_ctor`].
+    fn sig_ctor_of(fx: &Fx) -> Value {
+        fx.heap
+            .get_property(fx.global, Wtf8::from_str("AbortController"))
+            .expect("global has AbortController")
+            .value
     }
 }
