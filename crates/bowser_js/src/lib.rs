@@ -147,6 +147,8 @@ mod bindings_treewalk;
 mod bindings_xhr;
 
 mod bindings_url;
+/// `XMLSerializer`: serialize a live DOM node back into XML syntax.
+mod bindings_xml;
 /// Clock-at-read CSS Transitions engine for discrete properties
 /// (w80): [`transition::apply_transitions`] is hooked into the parse
 /// shim's `getComputedStyle`, where WPT testharness scripts run.

@@ -570,6 +570,8 @@ pub fn remove_context(id: ContextId) {
     // User Timing marks/measures recorded by `performance.*` (see
     // `bindings_performance`).
     crate::bindings_performance::remove_performance_context(id);
+    // `XMLSerializer` prototypes (see `bindings_xml`).
+    crate::bindings_xml::remove_xml_context(id);
     crate::bindings_storage::remove_storage_context(id);
     // Canvas 2D contexts the page created: drop the Rust-side state,
     // the paint-side node bindings, and the registry lists (the
@@ -5961,6 +5963,8 @@ fn install_web_apis_inner(
     // User Timing: `performance.mark`/`measure`/`getEntries*` and
     // friends (see `bindings_performance`).
     crate::bindings_performance::install_performance(heap, global, ContextId(id))?;
+    // `XMLSerializer`: DOM-node serialization (see `bindings_xml`).
+    crate::bindings_xml::install_xml(heap, global, ContextId(id))?;
     // `window.getSelection` (see `bindings_range`).
     def_native(
         heap,
