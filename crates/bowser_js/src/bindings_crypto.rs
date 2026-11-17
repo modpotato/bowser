@@ -131,7 +131,11 @@ use crate::value::{
 };
 use crate::wtf8::Wtf8;
 
-use bowser_net::crypto::{Aes128Gcm, Aes256Gcm, HashAlg, hkdf_expand, hkdf_extract, hmac_sha256};
+use bowser_net::crypto::{
+    Aes128Gcm, Aes256Gcm, HashAlg, hkdf_expand, hkdf_extract, hmac_sha256, hmac_sha384,
+    hmac_sha512, sha3_256, sha3_384, sha3_512,
+};
+use bowser_net::websocket::sha1;
 
 /// The `getRandomValues` byte cap from Web Crypto: 65536 bytes, the
 /// exact value above which every browser throws `QuotaExceededError`.
@@ -468,7 +472,9 @@ pub const FIRST_SUBTLE_CALLBACK_ID: u32 = 0xB000_0000;
 /// `bowser_net` ships one-shot forms of. SHA-1 remains part of the
 /// digest surface (pages request it for legacy integrity metadata);
 /// Chrome's restriction applies to key generation, not digests.
-const SUPPORTED_DIGESTS: [&str; 4] = ["SHA-1", "SHA-256", "SHA-384", "SHA-512"];
+const SUPPORTED_DIGESTS: [&str; 7] = [
+    "SHA-1", "SHA-256", "SHA-384", "SHA-512", "SHA3-256", "SHA3-384", "SHA3-512",
+];
 
 /// Cap on subtle operations awaiting delivery per context. The 1025th
 /// call throws instead of queueing (the idb over-cap discipline: state
@@ -562,6 +568,27 @@ struct KeyMaterial {
     extractable: bool,
     name: String,
     usages: Vec<String>,
+    /// The HMAC hash name (`"SHA-1"`/`"SHA-256"`/`"SHA-384"`/`"SHA-512"`)
+    /// for HMAC keys, `None` for every other family. `sign`/`verify` read
+    /// it so a key generated or imported with `hash: "SHA-512"` MACs with
+    /// SHA-512 instead of the island's SHA-256 default, and the handle's
+    /// `algorithm` echo carries it back to script.
+    hash: Option<String>,
+}
+
+impl KeyMaterial {
+    /// The HMAC hash this key MACs with: its own recorded hash, or the
+    /// island default SHA-256 for rows minted without one (every HMAC row
+    /// now records one, so this only guards rows built by older paths).
+    fn hmac_hash(&self) -> &str {
+        self.hash.as_deref().unwrap_or("SHA-256")
+    }
+
+    /// The key size in bits, for the `algorithm.length` echo Web Crypto
+    /// puts on AES and HMAC `CryptoKey`s.
+    fn length_bits(&self) -> u32 {
+        (self.bytes.len() as u32).saturating_mul(8)
+    }
 }
 
 impl SubtleHost {
@@ -700,7 +727,10 @@ fn hash_bytes(heap: &Heap, algo: &str, data: Value) -> Result<Vec<u8>, NativeErr
         "SHA-256" => bowser_net::crypto::sha256(&bytes).to_vec(),
         "SHA-384" => bowser_net::crypto::sha384(&bytes).to_vec(),
         "SHA-512" => bowser_net::crypto::sha512(&bytes).to_vec(),
-        _ => unreachable!("resolve_algorithm_name gates the four names"),
+        "SHA3-256" => sha3_256(&bytes).to_vec(),
+        "SHA3-384" => sha3_384(&bytes).to_vec(),
+        "SHA3-512" => sha3_512(&bytes).to_vec(),
+        _ => unreachable!("resolve_algorithm_name gates the digest names"),
     })
 }
 
@@ -726,6 +756,57 @@ fn resolve_algorithm_string(heap: &Heap, v: Value) -> Result<String, NativeError
     };
     let trimmed = raw.trim_matches(|c: char| c.is_ascii_whitespace());
     Ok(trimmed.to_ascii_uppercase())
+}
+
+/// Read an optional HMAC hash name from an `AlgorithmIdentifier`: a
+/// string or `{name}` under the dict's `hash` member. Absent/`undefined`
+/// means the caller's default (SHA-256); a present but unknown name is a
+/// Chrome-shaped TypeError rather than a silent fallback.
+fn read_optional_hash(heap: &Heap, algo_v: Value, op: &str) -> Result<Option<String>, NativeError> {
+    let Value::Object(o) = algo_v else {
+        return Ok(None);
+    };
+    let Some(p) = heap.get_property(o, Wtf8::from_str("hash")) else {
+        return Ok(None);
+    };
+    if p.value.is_undefined() || p.value.is_null() {
+        return Ok(None);
+    }
+    let name = resolve_algorithm_string(heap, p.value)?;
+    match name.as_str() {
+        "SHA-1" | "SHA-256" | "SHA-384" | "SHA-512" => Ok(Some(name)),
+        _ => Err(NativeError::TypeError(format!(
+            "{op}: unrecognized hash name '{name}'"
+        ))),
+    }
+}
+
+/// HMAC over `msg` with the key's recorded hash, used by both `sign`
+/// and `verify`. SHA-1 is assembled from bowser's SHA-1 primitive
+/// (there is no `hmac_sha1` in `bowser_net`); the other three call the
+/// crypto crate's one-shot helpers directly.
+fn hmac_hash_bytes(key: &[u8], msg: &[u8], hash: &str) -> Vec<u8> {
+    match hash {
+        "SHA-384" => hmac_sha384(key, msg).to_vec(),
+        "SHA-512" => hmac_sha512(key, msg).to_vec(),
+        "SHA-1" => {
+            let short = sha1(key);
+            let mut block = [0u8; 64];
+            if key.len() > 64 {
+                block[..20].copy_from_slice(&short);
+            } else {
+                block[..key.len()].copy_from_slice(key);
+            }
+            let mut inner = Vec::with_capacity(64 + msg.len());
+            let mut outer = Vec::with_capacity(64 + 20);
+            inner.extend(block.iter().map(|b| b ^ 0x36));
+            inner.extend_from_slice(msg);
+            outer.extend(block.iter().map(|b| b ^ 0x5c));
+            outer.extend_from_slice(&sha1(&inner));
+            sha1(&outer).to_vec()
+        }
+        _ => hmac_sha256(key, msg).to_vec(),
+    }
 }
 
 /// Read a `BufferSource` argument the same way [`hash_bytes`] does
@@ -907,16 +988,18 @@ fn str_value(heap: &mut Heap, s: &str) -> Result<Value, NativeError> {
 /// Mint a `CryptoKey`-shaped handle object for hosted key `raw` under
 /// context `ctx`: an ordinary object with the module's hidden ctx and
 /// key-id slots plus the observable `type`/`extractable`/`usages`
-/// read-only data properties and the informative `algorithm` echo
-/// (Chrome echoes the normalized algorithm dict; a plain `{name}`
-/// suffices here — documented divergence).
+/// read-only data properties and the informative `algorithm` echo.
+///
+/// The echo carries what Web Crypto exposes on a symmetric key: `name`
+/// always, `length` (in bits) for AES and HMAC keys — the value
+/// `generateKey` takes and `importKey` derives from the raw bytes — plus
+/// a nested `{name}` dict under `hash` for HMAC keys, so
+/// `key.algorithm.hash.name` reads the hash the key MACs with.
 fn build_key_handle(
     heap: &mut Heap,
     ctx: ContextId,
     raw: u32,
-    name: &str,
-    extractable: bool,
-    usages: Vec<String>,
+    material: &KeyMaterial,
 ) -> Result<Gc<Object>, NativeError> {
     let obj = heap
         .alloc_object(Object::new(ObjectKind::Ordinary))
@@ -926,9 +1009,9 @@ fn build_key_handle(
         def_hidden(heap, obj, KEY_ID_KEY, Value::Int(raw as i32))?;
         let type_v = str_value(heap, "secret")?;
         def_data_prop(heap, obj, "type", type_v)?;
-        def_data_prop(heap, obj, "extractable", Value::Bool(extractable))?;
+        def_data_prop(heap, obj, "extractable", Value::Bool(material.extractable))?;
         let usages_arr = heap.new_dense_array()?;
-        for u in &usages {
+        for u in &material.usages {
             let v = str_value(heap, u)?;
             heap.dense_push(usages_arr, v)?;
         }
@@ -936,9 +1019,33 @@ fn build_key_handle(
         let alg_obj = heap
             .alloc_object(Object::new(ObjectKind::Ordinary))
             .map_err(NativeError::from)?;
-        let name_v = str_value(heap, name)?;
-        def_data_prop(heap, alg_obj, "name", name_v)?;
-        def_data_prop(heap, obj, "algorithm", Value::Object(alg_obj))?;
+        with_temp_root(heap, Value::Object(alg_obj), |heap| {
+            let name_v = str_value(heap, &material.name)?;
+            def_data_prop(heap, alg_obj, "name", name_v)?;
+            // `length` is a `long` member of the AES and HMAC key
+            // dictionaries; the HKDF dictionary has no such member.
+            if matches!(material.name.as_str(), "AES-GCM" | "HMAC") {
+                def_data_prop(
+                    heap,
+                    alg_obj,
+                    "length",
+                    Value::Float(f64::from(material.length_bits())),
+                )?;
+            }
+            if let Some(h) = &material.hash {
+                let hash_obj = heap
+                    .alloc_object(Object::new(ObjectKind::Ordinary))
+                    .map_err(NativeError::from)?;
+                with_temp_root(heap, Value::Object(hash_obj), |heap| {
+                    let hash_name = str_value(heap, h)?;
+                    def_data_prop(heap, hash_obj, "name", hash_name)?;
+                    def_data_prop(heap, alg_obj, "hash", Value::Object(hash_obj))?;
+                    Ok::<(), NativeError>(())
+                })?;
+            }
+            def_data_prop(heap, obj, "algorithm", Value::Object(alg_obj))?;
+            Ok::<(), NativeError>(())
+        })?;
         Ok(obj)
     })
 }
@@ -948,8 +1055,8 @@ fn build_key_handle(
 /// documented divergence; the not-supported error follows the `jwk`
 /// rejection shape). AES-GCM imports accept 16/24/32-byte keys
 /// (AES-128/192/256-GCM); HMAC accepts any non-empty key ≤ 512 bytes
-/// with an optional `hash` member (ignored — the island uses
-/// SHA-256 for HMAC by default); HKDF accepts any non-empty key.
+/// with an optional `hash` member (SHA-1/256/384/512; SHA-256 when
+/// absent); HKDF accepts any non-empty key.
 /// Derives share the `deriveKey`/`deriveBits` usages gate.
 fn n_subtle_import_key(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
     let ctx = ctx_of_digest(heap, this)?;
@@ -965,6 +1072,7 @@ fn n_subtle_import_key(heap: &mut Heap, this: Value, args: &[Value]) -> Result<V
     let algo = resolve_algorithm_string(heap, args.get(2).copied().unwrap_or(Value::Undefined))?;
     let extractable = args.get(3).copied().unwrap_or(Value::Undefined).is_truthy();
     let usages = read_usages(heap, args.get(4).copied().unwrap_or(Value::Undefined), op)?;
+    let mut hash = None;
     match algo.as_str() {
         "AES-GCM" => {
             if !matches!(bytes.len(), 16 | 24 | 32) {
@@ -981,6 +1089,7 @@ fn n_subtle_import_key(heap: &mut Heap, this: Value, args: &[Value]) -> Result<V
             }
         }
         "HMAC" => {
+            hash = read_optional_hash(heap, args.get(2).copied().unwrap_or(Value::Undefined), op)?;
             if bytes.is_empty() || bytes.len() > 512 {
                 return Err(NativeError::TypeError(
                     "importKey: HMAC requires a non-empty raw key of at most 512 bytes".into(),
@@ -1017,7 +1126,7 @@ fn n_subtle_import_key(heap: &mut Heap, this: Value, args: &[Value]) -> Result<V
     // The handle is minted fresh at DELIVERY from the host row: nothing
     // observable is minted at call time (no `Gc` crosses the await
     // window; the thenable fulfills with a handle built from the row).
-    let raw = insert_hosted_key(ctx, bytes, extractable, algo.clone(), usages)?;
+    let raw = insert_hosted_key(ctx, bytes, extractable, algo.clone(), usages, hash)?;
     let thenable = arm_subtle_op(heap, ctx, OpOutcome::Key(raw), op)?;
     Ok(Value::Object(thenable))
 }
@@ -1030,6 +1139,7 @@ fn insert_hosted_key(
     extractable: bool,
     name: String,
     usages: Vec<String>,
+    hash: Option<String>,
 ) -> Result<u32, NativeError> {
     subtle_host(ctx.0, |h| {
         if h.keys.len() >= MAX_HOSTED_KEYS {
@@ -1045,6 +1155,7 @@ fn insert_hosted_key(
                 extractable,
                 name,
                 usages,
+                hash,
             },
         );
         Ok(id)
@@ -1255,7 +1366,7 @@ fn n_subtle_sign(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, 
     // observable result — the MAC over `data`.
     let data = buffer_source_bytes(heap, args.get(2).copied().unwrap_or(Value::Undefined), op)?;
     let _ = args.first().copied().unwrap_or(Value::Undefined);
-    let m = hmac_sha256(&material.bytes, &data).to_vec();
+    let m = hmac_hash_bytes(&material.bytes, &data, material.hmac_hash());
     let thenable = arm_subtle_op(heap, ctx, OpOutcome::Bytes(m), op)?;
     Ok(Value::Object(thenable))
 }
@@ -1283,7 +1394,7 @@ fn n_subtle_verify(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value
     let signature =
         buffer_source_bytes(heap, args.get(2).copied().unwrap_or(Value::Undefined), op)?;
     let data = buffer_source_bytes(heap, args.get(3).copied().unwrap_or(Value::Undefined), op)?;
-    let computed = hmac_sha256(&material.bytes, &data);
+    let computed = hmac_hash_bytes(&material.bytes, &data, material.hmac_hash());
     let ok = signature.len() == computed.len()
         && signature
             .iter()
@@ -1440,7 +1551,7 @@ fn n_subtle_derive_key(heap: &mut Heap, this: Value, args: &[Value]) -> Result<V
             let okm = hkdf_expand(alg, &prk, &info, 32).map_err(|e| {
                 NativeError::TypeError(format!("{op}: hkdf expansion failed ({e:?})"))
             })?;
-            let raw = insert_hosted_key(ctx, okm, extractable, "AES-GCM".into(), usages)?;
+            let raw = insert_hosted_key(ctx, okm, extractable, "AES-GCM".into(), usages, None)?;
             let thenable = arm_subtle_op(heap, ctx, OpOutcome::Key(raw), op)?;
             Ok(Value::Object(thenable))
         }
@@ -1449,7 +1560,9 @@ fn n_subtle_derive_key(heap: &mut Heap, this: Value, args: &[Value]) -> Result<V
             let okm = hkdf_expand(alg, &prk, &info, 32).map_err(|e| {
                 NativeError::TypeError(format!("{op}: hkdf expansion failed ({e:?})"))
             })?;
-            let raw = insert_hosted_key(ctx, okm, extractable, "HMAC".into(), usages)?;
+            let hash =
+                read_optional_hash(heap, args.get(2).copied().unwrap_or(Value::Undefined), op)?;
+            let raw = insert_hosted_key(ctx, okm, extractable, "HMAC".into(), usages, hash)?;
             let thenable = arm_subtle_op(heap, ctx, OpOutcome::Key(raw), op)?;
             Ok(Value::Object(thenable))
         }
@@ -1805,14 +1918,7 @@ fn deliver_key(
             "key is not a valid CryptoKey",
         );
     };
-    let key_obj = build_key_handle(
-        heap,
-        ctx,
-        handle,
-        &material.name,
-        material.extractable,
-        material.usages.clone(),
-    )?;
+    let key_obj = build_key_handle(heap, ctx, handle, &material)?;
     with_temp_root(heap, Value::Object(key_obj), |heap| {
         def_hidden(heap, thenable, SUBTLE_VAL_KEY, Value::Object(key_obj))?;
         let on_f = digest_listener_snapshot(heap, thenable, SUBTLE_DEV_F_KEY);
@@ -3206,6 +3312,24 @@ generateKey,importKey,exportKey,wrapKey,unwrapKey"
              d454d4423643ce80e2a9ac94fa54ca49f"
                 .replace(' ', "")
         );
+        // FIPS 202 SHA3 variants: empty-string and "abc" known answers.
+        assert_eq!(
+            digest_hex_of(&mut fx, &inv, "SHA3-256", ""),
+            "cb:a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+        );
+        assert_eq!(
+            digest_hex_of(&mut fx, &inv, "SHA3-384", "abc"),
+            "cb:ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b\
+             298d88cea927ac7f539f1edf228376d25"
+                .replace(' ', "")
+        );
+        assert_eq!(
+            digest_hex_of(&mut fx, &inv, "SHA3-512", "abc"),
+            "cb:b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d271\
+             2e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec\
+             53f0"
+                .replace(' ', "")
+        );
     }
 
     #[test]
@@ -3955,5 +4079,91 @@ generateKey,importKey,exportKey,wrapKey,unwrapKey"
         .expect_err("RSA-OAEP derived keys must throw");
         let msg = err_msg(&err);
         assert!(msg.contains("are not supported"), "{msg}");
+    }
+
+    #[test]
+    fn import_key_hmac_hash_algorithm_echo_and_length() {
+        let (mut fx, inv) = setup_recording();
+        let hash = strv(&mut fx, "SHA-512");
+        let a0 = strv(&mut fx, "raw");
+        let a1 = ab_of(&mut fx, &[0x0b; 20]);
+        let a2 = algo_dict(&mut fx, "HMAC", &[("hash", hash)]);
+        let a3 = Value::Bool(true);
+        let a4 = str_array(&mut fx, &["sign", "verify"]);
+        let settled = run_subtle_op(&mut fx, &inv, "importKey", &[a0, a1, a2, a3, a4]);
+        let Value::Object(k) = settled else {
+            panic!("importKey must fulfill with an object, got {settled:?}");
+        };
+        assert_eq!(prop_str(&fx, &settled, "type"), "secret");
+        let algo = prop(&fx, k, "algorithm");
+        let Value::Object(ao) = algo else {
+            panic!("algorithm must be an object, got {algo:?}");
+        };
+        assert_eq!(prop_str(&fx, &algo, "name"), "HMAC");
+        match prop(&fx, ao, "length") {
+            Value::Float(n) => assert_eq!(n, 160.0),
+            other => panic!("algorithm.length must be a number, got {other:?}"),
+        }
+        let hash_obj = prop(&fx, ao, "hash");
+        assert_eq!(prop_str(&fx, &hash_obj, "name"), "SHA-512");
+        let _ = inv;
+    }
+
+    #[test]
+    fn sign_hmac_honors_the_imported_hash() {
+        // RFC 4231 case 1 key ("0b" x 20) and message ("Hi There"),
+        // with the published MAC for four hash choices. Using the real
+        // import -> sign path proves the key records the hash rather
+        // than silently MACing with the island's old SHA-256 default.
+        for (hash, want) in [
+            ("SHA-1", "b617318655057264e28bc0b6fb378c8ef146be00"),
+            (
+                "SHA-256",
+                "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+            ),
+            (
+                "SHA-384",
+                "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6",
+            ),
+            (
+                "SHA-512",
+                "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854",
+            ),
+        ] {
+            let (mut fx, inv) = setup_recording();
+            let hash_v = strv(&mut fx, hash);
+            let a0 = strv(&mut fx, "raw");
+            let a1 = ab_of(&mut fx, &[0x0b; 20]);
+            let a2 = algo_dict(&mut fx, "HMAC", &[("hash", hash_v)]);
+            let a3 = Value::Bool(true);
+            let a4 = str_array(&mut fx, &["sign", "verify"]);
+            let key = run_subtle_op(&mut fx, &inv, "importKey", &[a0, a1, a2, a3, a4]);
+            let hash_v2 = strv(&mut fx, hash);
+            let b0 = algo_dict(&mut fx, "HMAC", &[("hash", hash_v2)]);
+            let b1 = key;
+            let b2 = strv(&mut fx, "Hi There");
+            let settled = run_subtle_op(&mut fx, &inv, "sign", &[b0, b1, b2]);
+            assert_eq!(ab_hex(&fx.heap, &settled), want, "hash {hash}");
+        }
+    }
+
+    #[test]
+    fn import_key_rejects_an_unknown_hmac_hash() {
+        let (mut fx, inv) = setup_recording();
+        let hash = strv(&mut fx, "SHA-999");
+        let a0 = strv(&mut fx, "raw");
+        let a1 = ab_of(&mut fx, &[0x0b; 20]);
+        let a2 = algo_dict(&mut fx, "HMAC", &[("hash", hash)]);
+        let a3 = Value::Bool(true);
+        let a4 = str_array(&mut fx, &["sign", "verify"]);
+        let co = crypto_obj(&fx);
+        let stub = call_subtle(&mut fx, &co);
+        let err = drive_native(&mut fx, &stub, "importKey", &[a0, a1, a2, a3, a4])
+            .expect_err("unknown hash must throw synchronously");
+        assert!(
+            format!("{err:?}").contains("unrecognized hash name 'SHA-999'"),
+            "{err:?}"
+        );
+        let _ = inv;
     }
 }

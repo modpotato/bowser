@@ -157,8 +157,9 @@ impl<const RATE: usize> Sponge<RATE> {
     }
 }
 
-/// SHA3-256 (FIPS 202).
-pub(crate) fn sha3_256(msg: &[u8]) -> [u8; 32] {
+/// SHA3-256 (FIPS 202). Public because Web Crypto exposes it through
+/// `crypto.subtle.digest`, which lives in the `bowser_js` crate.
+pub fn sha3_256(msg: &[u8]) -> [u8; 32] {
     let mut sponge = Sponge::<136>::new();
     sponge.absorb(msg);
     let mut out = [0u8; 32];
@@ -166,8 +167,18 @@ pub(crate) fn sha3_256(msg: &[u8]) -> [u8; 32] {
     out
 }
 
-/// SHA3-512 (FIPS 202).
-pub(crate) fn sha3_512(msg: &[u8]) -> [u8; 64] {
+/// SHA3-384 (FIPS 202). Uses the 104-byte rate of the 384-bit variant.
+pub fn sha3_384(msg: &[u8]) -> [u8; 48] {
+    let mut sponge = Sponge::<104>::new();
+    sponge.absorb(msg);
+    let mut out = [0u8; 48];
+    sponge.squeeze(0x06, &mut out);
+    out
+}
+
+/// SHA3-512 (FIPS 202). Public because Web Crypto exposes it through
+/// `crypto.subtle.digest`, which lives in the `bowser_js` crate.
+pub fn sha3_512(msg: &[u8]) -> [u8; 64] {
     let mut sponge = Sponge::<72>::new();
     sponge.absorb(msg);
     let mut out = [0u8; 64];
@@ -224,6 +235,17 @@ mod tests {
         assert_eq!(
             hex(&sha3_256(b"abc")),
             "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        );
+    }
+
+    #[test]
+    fn sha3_384_abc() {
+        assert_eq!(
+            hex(&sha3_384(b"abc")),
+            concat!(
+                "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b",
+                "298d88cea927ac7f539f1edf228376d25",
+            )
         );
     }
 

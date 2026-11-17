@@ -16,7 +16,9 @@
 //!   `END_TO_START` constants on the constructor.
 //! * `window.getSelection()` returns a single-range `Selection` surface
 //!   (`rangeCount`, `getRangeAt`, `addRange`, `removeRange`,
-//!   `removeAllRanges`, `collapse`, plus the anchor/focus getters).
+//!   `removeAllRanges`, `collapse`, `extend`, `collapseToStart`,
+//!   `collapseToEnd`, `selectAllChildren`, `type`, `toString`, plus the
+//!   anchor/focus getters).
 //!
 //! # Storage and GC
 //!
@@ -68,9 +70,12 @@
 //!   taken before the extraction, so `endOffset` reads the old length
 //!   (`1` for the single pre-split text child where the spec would report
 //!   the wrapped run's length). Pinned by the `surround_contents` test.
-//! * **`Selection` has no `type`, `extend`, `setBaseAndExtent`, or
-//!   `selectAllChildren`** in v1; the anchor/focus pair is derived from the
-//!   single stored range rather than tracked independently.
+//! * **`Selection.anchor`/`focus` are tracked separately from the stored
+//!   range** so `extend()` can make a backwards selection. The stored range
+//!   stays normalised (`start <= end`); mutating it directly through
+//!   `getRangeAt(0).setStart(...)` does not update the anchor/focus pair until
+//!   the next selection method re-frames it. `setBaseAndExtent` is still
+//!   absent in v1.
 //!
 //! # Tree-snapshot resync
 //!
@@ -103,7 +108,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use bowser_dom::range::{CompareHow, DomRange};
+use bowser_dom::range::{CompareHow, DomRange, RangeBoundary, compare_boundary_points};
 use bowser_dom::{Document, NodeId, RangeError as DomRangeError};
 
 use crate::bindings::{
@@ -143,6 +148,10 @@ struct RangeHost {
     selection_proto: Option<Gc<Object>>,
     /// The selection's single range handle (`None` = no ranges).
     selected: Option<u32>,
+    /// The selection's independent anchor/focus points. `DomRange` always
+    /// normalises start <= end, so a backwards selection needs its own pair.
+    sel_anchor: Option<RangeBoundary>,
+    sel_focus: Option<RangeBoundary>,
 }
 
 thread_local! {
@@ -176,6 +185,8 @@ impl RangeHost {
             range_proto: None,
             selection_proto: None,
             selected: None,
+            sel_anchor: None,
+            sel_focus: None,
         }
     }
 }
@@ -186,6 +197,43 @@ fn range_proto(ctx: u32) -> Option<Gc<Object>> {
 
 fn selection_proto(ctx: u32) -> Option<Gc<Object>> {
     RANGE_HOSTS.with(|h| h.borrow().get(&ctx)?.selection_proto)
+}
+
+/// The selection's anchor/focus pair, when a selection exists.
+fn selection_boundaries(ctx: u32) -> Option<(RangeBoundary, RangeBoundary)> {
+    RANGE_HOSTS.with(|h| {
+        let host = h.borrow();
+        let host = host.get(&ctx)?;
+        Some((host.sel_anchor?, host.sel_focus?))
+    })
+}
+
+/// Re-frame the stored anchor/focus around the normalised range after a
+/// selection method that replaces the whole selection.
+fn reframe_selection(ctx: u32, range: &DomRange) -> Result<Value, NativeError> {
+    host(ctx, |h| {
+        h.sel_anchor = Some(range.start());
+        h.sel_focus = Some(range.end());
+    })?;
+    Ok(Value::Undefined)
+}
+
+/// Install a fresh selection range at `point`, used by `extend`/`selectAllChildren`
+/// when there was no selection yet.
+fn seed_selection(
+    ctx: u32,
+    range: DomRange,
+    anchor: RangeBoundary,
+    focus: RangeBoundary,
+) -> Result<Value, NativeError> {
+    let handle = next_handle(ctx);
+    host(ctx, |h| {
+        h.ranges.insert(handle, range);
+        h.selected = Some(handle);
+        h.sel_anchor = Some(anchor);
+        h.sel_focus = Some(focus);
+    })?;
+    Ok(Value::Undefined)
 }
 
 /// Drop a context's range store; call alongside `bindings::remove_context`.
@@ -865,8 +913,10 @@ fn n_sel_add_range(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value
     if range_ctx != ctx {
         return Err(range_err(DomRangeError::WrongDocumentError));
     }
+    let range = host(ctx, |h| h.ranges.get(&handle).cloned())?
+        .ok_or_else(|| type_error("addRange: range state is gone"))?;
     host(ctx, |h| h.selected = Some(handle))?;
-    Ok(Value::Undefined)
+    reframe_selection(ctx, &range)
 }
 
 fn n_sel_remove_range(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
@@ -876,6 +926,8 @@ fn n_sel_remove_range(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Va
     host(ctx, |h| {
         if h.selected == Some(handle) {
             h.selected = None;
+            h.sel_anchor = None;
+            h.sel_focus = None;
         }
     })?;
     Ok(Value::Undefined)
@@ -883,13 +935,16 @@ fn n_sel_remove_range(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Va
 
 fn n_sel_remove_all(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
     let ctx = ctx_of(heap, this, "removeAllRanges")?;
-    host(ctx, |h| h.selected = None)?;
+    host(ctx, |h| {
+        h.selected = None;
+        h.sel_anchor = None;
+        h.sel_focus = None;
+    })?;
     Ok(Value::Undefined)
 }
 
 /// `Selection.collapse(node, offset)`: collapse the selected range in place
-/// (a no-op when the selection has no range — the documented v1 divergence:
-/// there is no separate anchor/focus pair to move).
+/// (a no-op when the selection has no range, the documented v1 divergence).
 fn n_sel_collapse(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
     let Some(mut l) = load_selected(heap, this, "collapse")? else {
         return Ok(Value::Undefined);
@@ -905,7 +960,7 @@ fn n_sel_collapse(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value,
         .set_end(&doc.borrow(), node, offset)
         .map_err(range_err)?;
     l.save()?;
-    Ok(Value::Undefined)
+    reframe_selection(l.ctx, &l.range)
 }
 
 fn n_sel_anchor_node_get(
@@ -915,7 +970,9 @@ fn n_sel_anchor_node_get(
 ) -> Result<Value, NativeError> {
     match load_selected(heap, this, "anchorNode")? {
         Some(mut l) => {
-            let node = l.range.start().container;
+            let node = selection_boundaries(l.ctx)
+                .map(|(a, _)| a.container)
+                .unwrap_or_else(|| l.range.start().container);
             l.wrap_any(heap, node)
         }
         None => Ok(Value::Null),
@@ -929,7 +986,9 @@ fn n_sel_focus_node_get(
 ) -> Result<Value, NativeError> {
     match load_selected(heap, this, "focusNode")? {
         Some(mut l) => {
-            let node = l.range.end().container;
+            let node = selection_boundaries(l.ctx)
+                .map(|(_, f)| f.container)
+                .unwrap_or_else(|| l.range.end().container);
             l.wrap_any(heap, node)
         }
         None => Ok(Value::Null),
@@ -942,7 +1001,11 @@ fn n_sel_anchor_offset_get(
     _args: &[Value],
 ) -> Result<Value, NativeError> {
     match load_selected(heap, this, "anchorOffset")? {
-        Some(l) => Ok(Value::Int(l.range.start().offset as i32)),
+        Some(l) => Ok(Value::Int(
+            selection_boundaries(l.ctx)
+                .map(|(a, _)| a.offset)
+                .unwrap_or_else(|| l.range.start().offset) as i32,
+        )),
         None => Ok(Value::Int(0)),
     }
 }
@@ -953,9 +1016,222 @@ fn n_sel_focus_offset_get(
     _args: &[Value],
 ) -> Result<Value, NativeError> {
     match load_selected(heap, this, "focusOffset")? {
-        Some(l) => Ok(Value::Int(l.range.end().offset as i32)),
+        Some(l) => Ok(Value::Int(
+            selection_boundaries(l.ctx)
+                .map(|(_, f)| f.offset)
+                .unwrap_or_else(|| l.range.end().offset) as i32,
+        )),
         None => Ok(Value::Int(0)),
     }
+}
+
+/// Validate a point against a document by trying it as a range boundary on
+/// a throwaway clone (`DomRange` has no public standalone point validator).
+fn valid_point(
+    doc: &Document,
+    probe: &DomRange,
+    node: NodeId,
+    offset: u32,
+) -> Result<(), NativeError> {
+    let mut clone = probe.clone();
+    clone.set_start(doc, node, offset).map_err(range_err)
+}
+
+/// Build the normalised (`start <= end`) range for an anchor/focus pair.
+fn range_for_points(
+    doc: &Document,
+    anchor: RangeBoundary,
+    focus: RangeBoundary,
+) -> Result<DomRange, NativeError> {
+    let (lo, hi) = if compare_boundary_points(doc, anchor, focus) == Ordering::Greater {
+        (focus, anchor)
+    } else {
+        (anchor, focus)
+    };
+    let mut range = DomRange::new(doc);
+    range
+        .set_start(doc, lo.container, lo.offset)
+        .map_err(range_err)?;
+    range
+        .set_end(doc, hi.container, hi.offset)
+        .map_err(range_err)?;
+    Ok(range)
+}
+
+/// Replace a selection's anchor/focus and its normalised range. When no
+/// selection exists yet, `extend` and `setBaseAndExtent` create one.
+fn set_selection_points(
+    ctx: u32,
+    doc: &Document,
+    anchor: RangeBoundary,
+    focus: RangeBoundary,
+) -> Result<Value, NativeError> {
+    let range = range_for_points(doc, anchor, focus)?;
+    match load_selected_handle(ctx) {
+        Some(handle) => host(ctx, |h| {
+            h.ranges.insert(handle, range);
+            h.sel_anchor = Some(anchor);
+            h.sel_focus = Some(focus);
+        })
+        .map(|()| Value::Undefined),
+        None => seed_selection(ctx, range, anchor, focus),
+    }
+}
+
+fn load_selected_handle(ctx: u32) -> Option<u32> {
+    RANGE_HOSTS.with(|h| h.borrow().get(&ctx)?.selected)
+}
+
+/// `Selection.extend(node, offset)`: move only the focus, preserving the
+/// anchor (so a backwards selection stays backwards).
+fn n_sel_extend(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let ctx = ctx_of(heap, this, "extend")?;
+    let apis = web_apis(ContextId(ctx)).ok_or_else(|| type_error("Range context is gone"))?;
+    let node = resolve_node(heap, arg(args, 0), &apis, "extend")?;
+    let offset = to_u32_webidl(arg(args, 1))?;
+    let doc = apis.borrow().live_document()?;
+    let point = RangeBoundary::new(node, offset);
+    let anchor = selection_boundaries(ctx).map(|(a, _)| a).unwrap_or(point);
+    let probe = match load_selected_handle(ctx) {
+        Some(handle) => host(ctx, |h| h.ranges.get(&handle).cloned())?
+            .ok_or_else(|| type_error("extend: range state is gone"))?,
+        None => DomRange::new(&doc.borrow()),
+    };
+    valid_point(&doc.borrow(), &probe, node, offset)?;
+    set_selection_points(ctx, &doc.borrow(), anchor, point)
+}
+
+/// `Selection.setBaseAndExtent(baseNode, baseOffset, focusNode, focusOffset)`.
+fn n_sel_set_base_and_extent(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let ctx = ctx_of(heap, this, "setBaseAndExtent")?;
+    let apis = web_apis(ContextId(ctx)).ok_or_else(|| type_error("Range context is gone"))?;
+    let base_node = resolve_node(heap, arg(args, 0), &apis, "setBaseAndExtent")?;
+    let base_offset = to_u32_webidl(arg(args, 1))?;
+    let focus_node = resolve_node(heap, arg(args, 2), &apis, "setBaseAndExtent")?;
+    let focus_offset = to_u32_webidl(arg(args, 3))?;
+    let doc = apis.borrow().live_document()?;
+    let probe = DomRange::new(&doc.borrow());
+    valid_point(&doc.borrow(), &probe, base_node, base_offset)?;
+    valid_point(&doc.borrow(), &probe, focus_node, focus_offset)?;
+    set_selection_points(
+        ctx,
+        &doc.borrow(),
+        RangeBoundary::new(base_node, base_offset),
+        RangeBoundary::new(focus_node, focus_offset),
+    )
+}
+
+/// Collapse to the document-order start/end of the selection (which need not
+/// be the anchor when the selection is backwards).
+fn collapse_to_edge(
+    heap: &mut Heap,
+    this: Value,
+    what: &str,
+    to_end: bool,
+) -> Result<Value, NativeError> {
+    let Some(mut l) = load_selected(heap, this, what)? else {
+        return Ok(Value::Undefined);
+    };
+    let Some((a, f)) = selection_boundaries(l.ctx) else {
+        return Ok(Value::Undefined);
+    };
+    let point = if compare_boundary_points(&l.doc()?.borrow(), a, f) == Ordering::Greater {
+        if to_end { a } else { f }
+    } else if to_end {
+        f
+    } else {
+        a
+    };
+    let (node, offset) = (point.container, point.offset);
+    let doc = l.doc()?;
+    l.range
+        .set_start(&doc.borrow(), node, offset)
+        .map_err(range_err)?;
+    l.range
+        .set_end(&doc.borrow(), node, offset)
+        .map_err(range_err)?;
+    l.save()?;
+    reframe_selection(l.ctx, &l.range)
+}
+
+fn n_sel_collapse_to_start(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    collapse_to_edge(heap, this, "collapseToStart", false)
+}
+
+fn n_sel_collapse_to_end(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    collapse_to_edge(heap, this, "collapseToEnd", true)
+}
+
+/// `Selection.selectAllChildren(node)`: replace the selection with all of
+/// `node`'s children (always a forward selection).
+fn n_sel_select_all_children(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let ctx = ctx_of(heap, this, "selectAllChildren")?;
+    let apis = web_apis(ContextId(ctx)).ok_or_else(|| type_error("Range context is gone"))?;
+    let node = resolve_node(heap, arg(args, 0), &apis, "selectAllChildren")?;
+    let doc = apis.borrow().live_document()?;
+    let mut range = match load_selected_handle(ctx) {
+        Some(handle) => host(ctx, |h| h.ranges.get(&handle).cloned())?
+            .ok_or_else(|| type_error("selectAllChildren: range state is gone"))?,
+        None => DomRange::new(&doc.borrow()),
+    };
+    range
+        .select_node_contents(&doc.borrow(), node)
+        .map_err(range_err)?;
+    let (anchor, focus) = (range.start(), range.end());
+    match load_selected_handle(ctx) {
+        Some(handle) => host(ctx, |h| {
+            h.ranges.insert(handle, range);
+            h.sel_anchor = Some(anchor);
+            h.sel_focus = Some(focus);
+        })
+        .map(|()| Value::Undefined),
+        None => seed_selection(ctx, range, anchor, focus),
+    }
+}
+
+/// `Selection.type`: `"None"`, `"Caret"` or `"Range"`.
+fn n_sel_type_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let ctx = ctx_of(heap, this, "type")?;
+    let state = match (load_selected_handle(ctx), selection_boundaries(ctx)) {
+        (Some(_), Some((a, f))) if a != f => "Range",
+        (Some(_), Some(_)) => "Caret",
+        _ => "None",
+    };
+    heap.alloc_str(state)
+        .map(Value::Str)
+        .map_err(|_| NativeError::OutOfMemory)
+}
+
+/// `Selection.toString()` returns the text of its normalised range.
+fn n_sel_to_string(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    // The spec's empty selection stringifies to the empty string. Only a
+    // lost *range state* (an arena inconsistency) is an error here.
+    let Some(l) = load_selected(heap, this, "toString")? else {
+        return heap
+            .alloc_str("")
+            .map(Value::Str)
+            .map_err(|_| NativeError::OutOfMemory);
+    };
+    let s = l.range.to_string(&l.doc()?.borrow());
+    heap.alloc_str(&s)
+        .map(Value::Str)
+        .map_err(|_| NativeError::OutOfMemory)
 }
 
 fn n_sel_is_collapsed_get(
@@ -964,7 +1240,9 @@ fn n_sel_is_collapsed_get(
     _args: &[Value],
 ) -> Result<Value, NativeError> {
     match load_selected(heap, this, "isCollapsed")? {
-        Some(l) => Ok(Value::Bool(l.range.is_collapsed())),
+        Some(l) => Ok(Value::Bool(
+            selection_boundaries(l.ctx).is_none_or(|(a, f)| a == f) && l.range.is_collapsed(),
+        )),
         None => Ok(Value::Bool(true)),
     }
 }
@@ -1066,6 +1344,12 @@ pub fn install_range(heap: &mut Heap, global: Gc<Object>, ctx: ContextId) -> Res
                     ("removeRange", n_sel_remove_range),
                     ("removeAllRanges", n_sel_remove_all),
                     ("collapse", n_sel_collapse),
+                    ("extend", n_sel_extend),
+                    ("setBaseAndExtent", n_sel_set_base_and_extent),
+                    ("collapseToStart", n_sel_collapse_to_start),
+                    ("collapseToEnd", n_sel_collapse_to_end),
+                    ("selectAllChildren", n_sel_select_all_children),
+                    ("toString", n_sel_to_string),
                 ],
                 &[
                     ("rangeCount", n_sel_range_count_get, n_readonly_set),
@@ -1074,6 +1358,7 @@ pub fn install_range(heap: &mut Heap, global: Gc<Object>, ctx: ContextId) -> Res
                     ("anchorOffset", n_sel_anchor_offset_get, n_readonly_set),
                     ("focusOffset", n_sel_focus_offset_get, n_readonly_set),
                     ("isCollapsed", n_sel_is_collapsed_get, n_readonly_set),
+                    ("type", n_sel_type_get, n_readonly_set),
                 ],
             )?;
             // Same hazard for `sel_proto`: it is only rooted once the hidden global
@@ -1876,5 +2161,70 @@ mod tests {
         // Still usable after detach.
         run(&mut fx, "r.selectNodeContents(document);");
         assert!(!eval_bool(&mut fx, "r.collapsed"));
+    }
+
+    #[test]
+    fn selection_extend_preserves_the_anchor_and_allows_backwards_focus() {
+        let mut fx = setup(SIMPLE);
+        bind_a_and_text(&mut fx);
+        fresh_range(&mut fx);
+        run(
+            &mut fx,
+            "r.setStart(t, 1); r.setEnd(t, 4);\
+             var s = getSelection(); s.addRange(r); s.extend(t, 0);",
+        );
+        assert_eq!(eval_int(&mut fx, "s.anchorOffset"), 1);
+        assert_eq!(eval_int(&mut fx, "s.focusOffset"), 0);
+        assert!(eval_bool(
+            &mut fx,
+            "s.anchorNode === t && s.focusNode === t"
+        ));
+        assert_eq!(eval_str(&mut fx, "s.type"), "Range");
+        assert!(eval_bool(&mut fx, "!s.isCollapsed"));
+        // The stored range stays normalised even when the selection
+        // itself points backwards.
+        assert_eq!(eval_str(&mut fx, "s.toString()"), "h");
+        assert_eq!(eval_int(&mut fx, "s.getRangeAt(0).startOffset"), 0);
+        assert_eq!(eval_int(&mut fx, "s.getRangeAt(0).endOffset"), 1);
+    }
+
+    #[test]
+    fn selection_set_base_and_extent_and_collapse_to_end() {
+        let mut fx = setup(SIMPLE);
+        bind_a_and_text(&mut fx);
+        run(
+            &mut fx,
+            "var s = getSelection(); s.setBaseAndExtent(t, 4, t, 1);",
+        );
+        assert_eq!(eval_int(&mut fx, "s.anchorOffset"), 4);
+        assert_eq!(eval_int(&mut fx, "s.focusOffset"), 1);
+        assert_eq!(eval_str(&mut fx, "s.toString()"), "ell");
+        run(&mut fx, "s.collapseToEnd();");
+        assert_eq!(eval_int(&mut fx, "s.anchorOffset"), 4);
+        assert_eq!(eval_int(&mut fx, "s.focusOffset"), 4);
+        assert_eq!(eval_str(&mut fx, "s.type"), "Caret");
+        assert!(eval_bool(&mut fx, "s.isCollapsed"));
+    }
+
+    #[test]
+    fn selection_select_all_children_covers_whole_element() {
+        let mut fx = setup("<div id='a'><b>bold</b>tail</div>");
+        run(&mut fx, "var el = document.getElementById('a');");
+        run(&mut fx, "getSelection().selectAllChildren(el);");
+        assert_eq!(eval_str(&mut fx, "getSelection().toString()"), "boldtail");
+        assert_eq!(eval_int(&mut fx, "getSelection().rangeCount"), 1);
+        assert!(eval_bool(
+            &mut fx,
+            "getSelection().anchorNode === el && getSelection().anchorOffset === 0"
+        ));
+        assert_eq!(eval_int(&mut fx, "getSelection().focusOffset"), 2);
+    }
+
+    #[test]
+    fn selection_to_string_is_empty_with_no_ranges() {
+        let mut fx = setup(SIMPLE);
+        assert_eq!(eval_str(&mut fx, "getSelection().toString()"), "");
+        run(&mut fx, "getSelection().removeAllRanges();");
+        assert_eq!(eval_str(&mut fx, "getSelection().toString()"), "");
     }
 }

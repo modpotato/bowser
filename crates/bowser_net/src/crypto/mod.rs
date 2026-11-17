@@ -166,6 +166,8 @@ fn hex_val(b: u8) -> u8 {
 }
 
 mod keccak;
+
+pub use keccak::{sha3_256, sha3_384, sha3_512};
 pub mod ml_kem_768;
 mod rand;
 pub mod x25519;
