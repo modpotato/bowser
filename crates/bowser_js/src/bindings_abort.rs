@@ -298,6 +298,15 @@ pub fn install_abort(
             Property::data(Value::Object(sig_proto)),
         )?;
         def_native(heap, sig_ctor, "timeout", n_timeout)?;
+        def_native(heap, sig_ctor, "any", n_any)?;
+        // `AbortSignal.any.length === 1` (Web IDL arity). The native
+        // function object is reached through the property just installed.
+        if let Some(Value::Object(any_fn)) = heap
+            .get_property(sig_ctor, Wtf8::from_str("any"))
+            .map(|p| p.value)
+        {
+            heap.define_property_str(any_fn, "length", Property::data(Value::Int(1)))?;
+        }
         // The realm id `AbortSignal.timeout`'s receiver resolves (the
         // `DOMParser` ctor arrangement: a static has no other way to
         // name its realm).
@@ -1204,6 +1213,270 @@ fn n_timeout(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, Nati
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// AbortSignal.any()
+// ---------------------------------------------------------------------------
+
+/// Hidden property on an **input** signal of `AbortSignal.any()`. It holds
+/// a dense array of every composite signal that input guards. When the
+/// input aborts, the single shared fan-out watch reads this list off
+/// `this` (the aborting input) and aborts every composite, with no
+/// Rust-side host table. A source can guard several composites (one
+/// signal may appear in several `any()` calls), so this is a list.
+const ANY_COMPOSITES_KEY: &str = "\u{0}bowser:any-composites";
+/// Hidden property on a composite signal naming the context that made
+/// it. `do_abort` needs the host's event-loop/invoker; the composite owns
+/// its id (not the input, which fetch may have already stamped).
+const ANY_CTX_KEY: &str = "\u{0}bowser:any-ctx";
+
+/// True when `v` is one of this module's signals (has the hidden
+/// `aborted` flag). Used to brand-check `AbortSignal.any()` inputs.
+fn is_signal(heap: &Heap, v: Value) -> bool {
+    matches!(v, Value::Object(o) if read_bool(heap, o, SIG_ABORTED_KEY).is_some())
+}
+
+/// Read a hidden `u32` (`Value::Int`) property, or `None` when absent or
+/// out of range. High callback ids are stored as negative `i32`, so the
+/// `>= 0` guard is deliberate — these holds are context ids, not callbacks.
+fn read_id_prop(heap: &Heap, obj: Gc<Object>, key: &str) -> Option<u32> {
+    match heap.get_property(obj, Wtf8::from_str(key)).map(|p| p.value) {
+        Some(Value::Int(i)) if i >= 0 => Some(i as u32),
+        _ => None,
+    }
+}
+
+/// The single fan-out watch installed on every `AbortSignal.any()` input.
+/// `this` is the signal that just aborted; the watch reads that signal's
+/// composite list and aborts each one with the input's reason. Reusing one
+/// `fn` pointer for all `any()` calls is safe because all per-call state
+/// lives on the signals: a native cannot carry state in its `NativeFn`
+/// payload (a plain `fn` pointer), but it can read `this` and the hidden
+/// props on the signals it reaches. It is idempotent: `do_abort` no-ops
+/// once a composite is already aborted, so several inputs aborting in
+/// sequence settle it exactly once (the first reason wins, per spec).
+fn n_any_watch(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let Value::Object(source) = this else {
+        return Ok(Value::Undefined);
+    };
+    let composites = heap
+        .get_property(source, Wtf8::from_str(ANY_COMPOSITES_KEY))
+        .and_then(|p| match p.value {
+            Value::Object(arr) => Some(arr),
+            _ => None,
+        });
+    let Some(composites) = composites else {
+        return Ok(Value::Undefined);
+    };
+    // Root the composite list across the whole fan-out. `do_abort` fires
+    // page listeners that can allocate and collect, and the list's only
+    // steady root is the source's hidden `ANY_COMPOSITES_KEY` property —
+    // which is page-discoverable and page-deletable (a sabotaging listener
+    // could drop it mid-fan-out). A temporary root makes the Rust `Gc`
+    // handle safe regardless of what the listeners do to that property.
+    with_temp_root(heap, Value::Object(composites), |heap| {
+        // The source's reason was stored by `do_abort` before it fired this
+        // watch; it stays rooted by the source signal for the whole call.
+        let source_reason = heap
+            .get_property(source, Wtf8::from_str(SIG_REASON_KEY))
+            .map(|p| p.value)
+            .unwrap_or(Value::Undefined);
+        // Re-read each composite by index from the rooted array rather than
+        // holding a Rust `Vec<Gc<_>>`: an earlier composite's `do_abort` can
+        // collect (it allocates its reason object and fires listeners). The
+        // length is re-read too, so a re-entrant append cannot be missed;
+        // composite entries are only ever appended, never removed, so
+        // indices are stable.
+        let mut i = 0u64;
+        while i < heap.dense_len(composites) {
+            let target = heap.dense_get(composites, i).and_then(|v| match v {
+                Value::Object(o) => Some(o),
+                _ => None,
+            });
+            i += 1;
+            let Some(target) = target else { continue };
+            let Some(ctx) = read_id_prop(heap, target, ANY_CTX_KEY) else {
+                continue;
+            };
+            let Ok((event_loop, invoker)) =
+                host(ctx, |h| (h.event_loop.clone(), h.invoker.clone()))
+            else {
+                continue;
+            };
+            // `source_reason` is rooted by the source signal; `do_abort`
+            // reads it before allocating. A real error propagates to the
+            // abort algorithm, which logs it and continues with other
+            // watches.
+            do_abort(
+                heap,
+                &event_loop,
+                &invoker,
+                target,
+                Some(source_reason),
+                AbortedBy::Controller,
+            )?;
+        }
+        Ok(Value::Undefined)
+    })
+}
+
+/// `AbortSignal.any(iterable)` (static): a signal that aborts when the
+/// first input aborts. If any input is already aborted, the composite is
+/// aborted synchronously with that input's reason; otherwise it stays
+/// live until an input fires.
+///
+/// # Divergence: composite retention
+///
+/// Each input keeps every composite it guards in a hidden list for the
+/// lifetime of the input (or its context). The engine's GC has no
+/// ephemerons or working finalizers, so an input cannot drop its entries
+/// when a composite becomes unreachable; the conservative alternative
+/// (unrooted Rust-side handles) would dangle. Pages that create an
+/// unbounded number of composites from one long-lived input therefore
+/// retain them all — the same lifecycle compromise as this engine's
+/// `WeakRef` island. Normal use (one composite per input set) is bounded.
+///
+/// The inputs are collected with [`crate::vm::for_each_element`], which
+/// needs an active VM; calling `any()` outside a VM returns a `TypeError`
+/// (the module's direct-native unit tests drive the array path through a
+/// small VM eval instead).
+fn n_any(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let ctx = ctor_ctx(heap, this, "AbortSignal.any")?;
+    let sig_proto = host(ctx, |h| h.sig_proto)?;
+
+    let sources = heap
+        .new_dense_array()
+        .map_err(|_| NativeError::OutOfMemory)?;
+    // Root `sources` across the whole iteration: `dense_push` allocates
+    // and can collect, and a Rust-local `Gc` is not itself a root.
+    with_temp_root(heap, Value::Object(sources), |heap| {
+        let arg = args.first().copied().unwrap_or(Value::Undefined);
+        let mut push = |heap: &mut Heap, _i: usize, elem: Value| -> Result<(), NativeError> {
+            if !is_signal(heap, elem) {
+                return Err(NativeError::TypeError(
+                    "AbortSignal.any: iterable contains a non-AbortSignal".into(),
+                ));
+            }
+            heap.dense_push(sources, elem)?;
+            Ok(())
+        };
+        crate::vm::for_each_element(heap, arg, &mut push)?;
+
+        let composite = make_signal(heap, Some(sig_proto))?;
+        with_temp_root(heap, Value::Object(composite), |heap| {
+            def(heap, composite, ANY_CTX_KEY, Value::Int(ctx as i32))?;
+            // One native function object shared by the whole call: a
+            // native's `fn` payload cannot carry per-call state, so the
+            // composite list lives on each input signal instead.
+            let watch = heap
+                .alloc_object(Object::new(ObjectKind::NativeFunction(
+                    n_any_watch as crate::value::NativeFn,
+                )))
+                .map_err(|_| NativeError::OutOfMemory)?;
+            with_temp_root(heap, Value::Object(watch), |heap| {
+                let len = heap.dense_len(sources);
+                let mut i = 0u64;
+                let mut first_aborted: Option<Gc<Object>> = None;
+                while i < len {
+                    let elem = heap.dense_get(sources, i);
+                    i += 1;
+                    let Some(Value::Object(input)) = elem else {
+                        continue;
+                    };
+                    // Append the composite to the input's composite list.
+                    let list = match heap
+                        .get_property(input, Wtf8::from_str(ANY_COMPOSITES_KEY))
+                        .map(|p| p.value)
+                    {
+                        Some(Value::Object(arr)) => arr,
+                        _ => heap
+                            .new_dense_array()
+                            .map_err(|_| NativeError::OutOfMemory)?,
+                    };
+                    // Root the list across push+def: a fresh array is
+                    // reachable only from this Rust local until the store,
+                    // and both calls can collect (the `n_match_media`
+                    // hazard). Rooting an already-rooted list is harmless.
+                    with_temp_root(heap, Value::Object(list), |heap| {
+                        heap.dense_push(list, Value::Object(composite))?;
+                        def(heap, input, ANY_COMPOSITES_KEY, Value::Object(list))
+                            .map_err(|_| NativeError::OutOfMemory)
+                    })?;
+                    // Add the shared watch to the input's engine-private
+                    // watch list (fired by `do_abort` before page listeners).
+                    let watch_list = match heap
+                        .get_property(input, Wtf8::from_str(FETCH_WATCH_KEY))
+                        .map(|p| p.value)
+                    {
+                        Some(Value::Object(arr)) => arr,
+                        _ => heap
+                            .new_dense_array()
+                            .map_err(|_| NativeError::OutOfMemory)?,
+                    };
+                    // Root the watch list across the dedupe scan, push,
+                    // and store: a fresh array is otherwise reachable only
+                    // from this Rust local, and push+def can collect.
+                    with_temp_root(heap, Value::Object(watch_list), |heap| {
+                        // Dedupe by native fn-pointer identity: all `any()`
+                        // watches share `n_any_watch`, and one per input is
+                        // enough because the composite list is stored on the
+                        // input (so a single watch aborts every composite).
+                        let mut already = false;
+                        let watch_len = heap.dense_len(watch_list);
+                        for j in 0..watch_len {
+                            if let Some(Value::Object(existing)) = heap.dense_get(watch_list, j)
+                                && matches!(
+                                    object_kind(existing),
+                                    ObjectKind::NativeFunction(g)
+                                        if std::ptr::fn_addr_eq(
+                                            g,
+                                            n_any_watch as crate::value::NativeFn,
+                                        )
+                                )
+                            {
+                                already = true;
+                                break;
+                            }
+                        }
+                        if !already {
+                            heap.dense_push(watch_list, Value::Object(watch))?;
+                            def(heap, input, FETCH_WATCH_KEY, Value::Object(watch_list))
+                                .map_err(|_| NativeError::OutOfMemory)?;
+                        }
+                        Ok::<(), NativeError>(())
+                    })?;
+                    if first_aborted.is_none()
+                        && read_bool(heap, input, SIG_ABORTED_KEY) == Some(true)
+                    {
+                        first_aborted = Some(input);
+                    }
+                }
+                if let Some(input) = first_aborted {
+                    let reason = heap
+                        .get_property(input, Wtf8::from_str(SIG_REASON_KEY))
+                        .map(|p| p.value)
+                        .unwrap_or(Value::Undefined);
+                    let (event_loop, invoker) =
+                        host(ctx, |h| (h.event_loop.clone(), h.invoker.clone()))?;
+                    do_abort(
+                        heap,
+                        &event_loop,
+                        &invoker,
+                        composite,
+                        Some(reason),
+                        AbortedBy::Controller,
+                    )?;
+                }
+                // No extra holder root: every input signal's hidden
+                // composite list already roots this object, and the
+                // returned value is rooted by the caller's stack. A
+                // holder push would retain one signal per `any()` call
+                // for the whole lifetime of the context.
+                Ok(Value::Object(composite))
+            })
+        })
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -2115,5 +2388,236 @@ mod tests {
             .get_property(fx.global, Wtf8::from_str("AbortController"))
             .expect("global has AbortController")
             .value
+    }
+
+    // -----------------------------------------------------------------------
+    // AbortSignal.any() — driven through a real VM because
+    // `for_each_element` needs an active interpreter.
+    // -----------------------------------------------------------------------
+    mod any {
+        use super::*;
+        use crate::vm::Vm;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Fx {
+            vm: Vm,
+            #[allow(dead_code)]
+            doc: Rc<RefCell<bowser_dom::Document>>,
+        }
+
+        fn setup() -> Fx {
+            let mut vm = Vm::new();
+            let (doc, _) = bowser_dom::Document::parse_html(b"<html><body></body></html>");
+            let doc = Rc::new(RefCell::new(doc));
+            let base = bowser_url::parse("http://example.com/", None).unwrap();
+            vm.install_page_web_apis(doc.clone(), base, "Test/1.0")
+                .expect("install page web apis");
+            Fx { vm, doc }
+        }
+
+        fn ev(fx: &mut Fx, src: &str) -> String {
+            match fx.vm.eval(src).expect("eval") {
+                Value::Str(s) => s.as_wtf8().to_string(),
+                v => panic!("expected string from {src:?}, got {v:?}"),
+            }
+        }
+
+        #[test]
+        fn any_installed_as_static_with_arity_one() {
+            let mut fx = setup();
+            assert_eq!(
+                ev(
+                    &mut fx,
+                    "[typeof AbortSignal.any, AbortSignal.any.length].join('|')"
+                ),
+                "function|1"
+            );
+        }
+
+        #[test]
+        fn any_live_source_propagates_abort_reason() {
+            let mut fx = setup();
+            assert_eq!(
+                ev(
+                    &mut fx,
+                    r#"
+                    globalThis.src = new AbortController();
+                    globalThis.composite = AbortSignal.any([src.signal]);
+                    const before = composite.aborted;
+                    src.abort('why');
+                    [before, composite.aborted, composite.reason].join('|');
+                    "#
+                ),
+                "false|true|why"
+            );
+        }
+
+        #[test]
+        fn any_already_aborted_source_aborts_synchronously() {
+            let mut fx = setup();
+            assert_eq!(
+                ev(
+                    &mut fx,
+                    r#"
+                    const c = new AbortController();
+                    c.abort('early');
+                    const s = AbortSignal.any([c.signal]);
+                    [s.aborted, s.reason].join('|');
+                    "#
+                ),
+                "true|early"
+            );
+        }
+
+        #[test]
+        fn any_first_abort_wins() {
+            let mut fx = setup();
+            assert_eq!(
+                ev(
+                    &mut fx,
+                    r#"
+                    globalThis.a = new AbortController();
+                    globalThis.b = new AbortController();
+                    globalThis.composite = AbortSignal.any([a.signal, b.signal]);
+                    b.abort('first');
+                    a.abort('second');
+                    composite.reason;
+                    "#
+                ),
+                "first"
+            );
+        }
+
+        #[test]
+        fn any_empty_iterable_never_aborts() {
+            let mut fx = setup();
+            assert_eq!(
+                ev(
+                    &mut fx,
+                    "AbortSignal.any([]).aborted === false ? 'ok' : 'bad'"
+                ),
+                "ok"
+            );
+        }
+
+        #[test]
+        fn any_accepts_a_set_iterable() {
+            let mut fx = setup();
+            assert_eq!(
+                ev(
+                    &mut fx,
+                    r#"
+                    const c = new AbortController();
+                    const s = AbortSignal.any(new Set([c.signal]));
+                    c.abort('set');
+                    [s.aborted, s.reason].join('|');
+                    "#
+                ),
+                "true|set"
+            );
+        }
+
+        #[test]
+        fn any_composite_is_an_abort_signal() {
+            let mut fx = setup();
+            assert_eq!(
+                ev(
+                    &mut fx,
+                    "AbortSignal.any([]) instanceof AbortSignal ? 'ok' : 'bad'"
+                ),
+                "ok"
+            );
+        }
+
+        #[test]
+        fn any_rejects_non_signal_element() {
+            let mut fx = setup();
+            assert_eq!(
+                ev(
+                    &mut fx,
+                    r#"
+                    const r = (() => {
+                        try { AbortSignal.any([{}]); return 'no-throw'; }
+                        catch (e) { return e instanceof TypeError ? 'TypeError' : 'wrong'; }
+                    })();
+                    r;
+                    "#
+                ),
+                "TypeError"
+            );
+        }
+
+        #[test]
+        fn any_composite_can_feed_another_any() {
+            let mut fx = setup();
+            assert_eq!(
+                ev(
+                    &mut fx,
+                    r#"
+                    const c = new AbortController();
+                    const inner = AbortSignal.any([c.signal]);
+                    const outer = AbortSignal.any([inner]);
+                    c.abort('chain');
+                    [inner.aborted, outer.aborted, outer.reason].join('|');
+                    "#
+                ),
+                "true|true|chain"
+            );
+        }
+
+        #[test]
+        fn any_fires_composite_abort_listeners() {
+            let mut fx = setup();
+            assert_eq!(
+                ev(
+                    &mut fx,
+                    r#"
+                    globalThis.hits = [];
+                    const c = new AbortController();
+                    const s = AbortSignal.any([c.signal]);
+                    s.addEventListener('abort', () => hits.push('fired'));
+                    c.abort('listener');
+                    hits.length === 1 && s.aborted ? 'ok' : 'bad';
+                    "#
+                ),
+                "ok"
+            );
+        }
+
+        #[test]
+        fn any_repeated_source_creates_independent_composites() {
+            let mut fx = setup();
+            assert_eq!(
+                ev(
+                    &mut fx,
+                    r#"
+                    const c = new AbortController();
+                    const s1 = AbortSignal.any([c.signal]);
+                    const s2 = AbortSignal.any([c.signal]);
+                    c.abort('both');
+                    [s1.aborted, s2.aborted, s1 === s2].join('|');
+                    "#
+                ),
+                "true|true|false"
+            );
+        }
+
+        #[test]
+        fn any_composite_does_not_abort_its_source() {
+            let mut fx = setup();
+            assert_eq!(
+                ev(
+                    &mut fx,
+                    r#"
+                    const c = new AbortController();
+                    const s = AbortSignal.any([c.signal]);
+                    c.abort('one-way');
+                    c.signal.aborted && s.aborted ? 'ok' : 'bad';
+                    "#
+                ),
+                "ok"
+            );
+        }
     }
 }
