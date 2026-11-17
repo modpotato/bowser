@@ -1,14 +1,13 @@
 //! Web Crypto surface: `crypto.getRandomValues`, `crypto.randomUUID`,
 //! and `crypto.subtle` with `digest`, AES-GCM `encrypt`/`decrypt`, HMAC
 //! `sign`/`verify`, HKDF `deriveBits`/`deriveKey`, and raw
-//! `importKey`/`exportKey`.
+//! `importKey`/`exportKey`, and symmetric `generateKey` (AES-GCM/HMAC).
 //!
 //! The page-visible object is a plain ordinary object installed on the
 //! page global as `crypto`, carrying the `getRandomValues` and
 //! `randomUUID` natives plus a `subtle` getter handing out a frozen-ish
 //! stub whose nine implemented slots deliver through the digest queue
-//! and whose remaining three (`generateKey`, `wrapKey`, `unwrapKey`)
-//! throw. `typeof crypto === "object"` holds because it is an ordinary
+//! and whose remaining two (`wrapKey`, `unwrapKey`) throw. `typeof crypto === "object"` holds because it is an ordinary
 //! object, not a native function or wrapper.
 //!
 //! # Entropy source
@@ -151,7 +150,7 @@ const SUBTLE_CACHE_KEY: &str = "\u{0}bowser:crypto-subtle";
 
 /// The `crypto.subtle` method set, in WebIDL order. Every name maps to
 /// the same not-supported throw (see [`n_subtle_unsupported`]) except
-/// the nine implemented slots dispatched in [`subtle_stub`].
+/// the ten implemented slots dispatched in [`subtle_stub`].
 const SUBTLE_METHODS: [&str; 12] = [
     "encrypt",
     "decrypt",
@@ -380,6 +379,7 @@ fn subtle_stub(heap: &mut Heap, ctx: Option<ContextId>) -> Result<Gc<Object>, Na
                     "verify" => n_subtle_verify,
                     "deriveBits" => n_subtle_derive_bits,
                     "deriveKey" => n_subtle_derive_key,
+                    "generateKey" => n_subtle_generate_key,
                     _ => n_subtle_unsupported,
                 }
             } else {
@@ -779,6 +779,43 @@ fn read_optional_hash(heap: &Heap, algo_v: Value, op: &str) -> Result<Option<Str
             "{op}: unrecognized hash name '{name}'"
         ))),
     }
+}
+
+/// Read an optional `length` member (AES-GCM and HMAC key generation)
+/// in bits, validating it as Web Crypto does: an integral, finite
+/// multiple of eight within the family's range. Missing means `default`;
+/// `undefined` is treated as missing. Chrome reports a TypeError for a
+/// bad length (this engine has no `OperationError` type).
+fn algorithm_bits(
+    heap: &Heap,
+    algo_v: Value,
+    op: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize, NativeError> {
+    let Value::Object(o) = algo_v else {
+        return Ok(default);
+    };
+    let Some(p) = heap.get_property(o, Wtf8::from_str("length")) else {
+        return Ok(default);
+    };
+    if p.value.is_undefined() || p.value.is_null() {
+        return Ok(default);
+    }
+    let n = to_number(p.value)?;
+    if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n > max as f64 {
+        return Err(NativeError::TypeError(format!(
+            "{op}: length must be a multiple of 8 between {min} and {max}"
+        )));
+    }
+    let n = n as usize;
+    if n < min || !n.is_multiple_of(8) {
+        return Err(NativeError::TypeError(format!(
+            "{op}: length must be a multiple of 8 between {min} and {max}"
+        )));
+    }
+    Ok(n)
 }
 
 /// HMAC over `msg` with the key's recorded hash, used by both `sign`
@@ -1602,6 +1639,82 @@ fn n_subtle_export_key(heap: &mut Heap, this: Value, args: &[Value]) -> Result<V
     }
     let thenable = arm_subtle_op(heap, ctx, OpOutcome::Bytes(material.bytes), op)?;
     Ok(Value::Object(thenable))
+}
+
+/// Generate a symmetric secret key (`crypto.subtle.generateKey`).
+/// Supported families: AES-GCM (`length` 128 or 256, default 256) and
+/// HMAC (`hash` SHA-1/256/384/512 with an optional bit `length` up to
+/// 4096, defaulting to the hash output size). Key bytes come from the
+/// same OS entropy source as `getRandomValues`, never `Math.random`.
+///
+/// The returned CryptoKey is minted at delivery time by [`deliver_digest`]
+/// from a key id: the host table stores only the POD [`KeyMaterial`],
+/// never an unrooted `Gc` handle. It shares the full key surface with
+/// `importKey`/`deriveKey`, so the result works directly with
+/// `encrypt`/`decrypt`/`sign`/`verify`/`exportKey`.
+fn n_subtle_generate_key(
+    heap: &mut Heap,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    const OP: &str = "generateKey";
+    if args.len() < 3 {
+        return Err(NativeError::TypeError(format!(
+            "{OP}: 3 arguments required, but only {} present",
+            args.len()
+        )));
+    }
+    let ctx = ctx_of_digest(heap, _this)?;
+    let algo = args[0];
+    let algorithm = resolve_algorithm_string(heap, algo)?;
+    let extractable = args[1].is_truthy();
+    let usages = read_usages(heap, args[2], OP)?;
+
+    let (name, hash, default_bits, min_bits, max_bits) = match algorithm.as_str() {
+        "AES-GCM" => {
+            for u in &usages {
+                if u != "encrypt" && u != "decrypt" {
+                    return Err(NativeError::TypeError(format!(
+                        "{OP}: Invalid usages 'AES-GCM' supports only encrypt/decrypt, got '{u}'"
+                    )));
+                }
+            }
+            ("AES-GCM", None, 256, 128, 256)
+        }
+        "HMAC" => {
+            let h = read_optional_hash(heap, algo, OP)?.unwrap_or_else(|| "SHA-256".into());
+            for u in &usages {
+                if u != "sign" && u != "verify" {
+                    return Err(NativeError::TypeError(format!(
+                        "{OP}: Invalid usages 'HMAC' supports only sign/verify, got '{u}'"
+                    )));
+                }
+            }
+            let default_bits = match h.as_str() {
+                "SHA-1" => 160,
+                "SHA-256" => 256,
+                "SHA-384" => 384,
+                _ => 512,
+            };
+            ("HMAC", Some(h), default_bits, 8, 4096)
+        }
+        _ => {
+            return Err(NativeError::TypeError(format!(
+                "{OP}: unrecognized algorithm name '{algorithm}'"
+            )));
+        }
+    };
+    let bits = algorithm_bits(heap, algo, OP, default_bits, min_bits, max_bits)?;
+    let mut bytes = vec![0u8; bits / 8];
+    entropy_fill(&mut bytes)
+        .map_err(|e| NativeError::TypeError(format!("{OP}: OS entropy unavailable: {e}")))?;
+    let key_id = insert_hosted_key(ctx, bytes, extractable, name.into(), usages, hash)?;
+    Ok(Value::Object(arm_subtle_op(
+        heap,
+        ctx,
+        OpOutcome::Key(key_id),
+        OP,
+    )?))
 }
 
 /// Arm one settled subtle operation: cap check, mint the callback id,
@@ -2873,13 +2986,13 @@ mod tests {
             let ObjectKind::NativeFunction(n) = object_kind(m) else {
                 panic!("subtle.{name} is not a native");
             };
-            // Nine methods are implemented natives (digest, importKey,
+            // Ten methods are implemented natives (digest, importKey,
             // exportKey, encrypt, decrypt, sign, verify, deriveBits,
-            // deriveKey): each validates its arguments synchronously
+            // deriveKey, generateKey): each validates its arguments synchronously
             // and throws a TypeError, never the not-supported throw.
-            // The three left over (generateKey, wrapKey, unwrapKey)
-            // stay NotSupportedError stubs.
-            let implemented = !matches!(name, "generateKey" | "wrapKey" | "unwrapKey");
+            // The two left over (wrapKey, unwrapKey) stay
+            // NotSupportedError stubs.
+            let implemented = !matches!(name, "wrapKey" | "unwrapKey");
             let err = n(&mut fx.heap, stub, &[Value::Undefined])
                 .expect_err("subtle methods must throw on undefined args");
             let msg = err_msg(&err);
@@ -4164,6 +4277,118 @@ generateKey,importKey,exportKey,wrapKey,unwrapKey"
             format!("{err:?}").contains("unrecognized hash name 'SHA-999'"),
             "{err:?}"
         );
+        let _ = inv;
+    }
+
+    #[test]
+    fn generate_key_aes_gcm_is_interoperable_with_export() {
+        let (mut fx, inv) = setup_recording();
+        let len = Value::Float(128.0);
+        let a0 = algo_dict(&mut fx, "AES-GCM", &[("length", len)]);
+        let a1 = Value::Bool(true);
+        let a2 = str_array(&mut fx, &["encrypt", "decrypt"]);
+        let key = run_subtle_op(&mut fx, &inv, "generateKey", &[a0, a1, a2]);
+        let Value::Object(k) = key else {
+            panic!("generateKey must fulfill with an object, got {key:?}");
+        };
+        assert_eq!(prop_str(&fx, &key, "type"), "secret");
+        let algo = prop(&fx, k, "algorithm");
+        assert_eq!(prop_str(&fx, &algo, "name"), "AES-GCM");
+        match prop(&fx, c_obj(&algo), "length") {
+            Value::Int(n) => assert_eq!(n, 128),
+            Value::Float(n) => assert_eq!(n, 128.0),
+            other => panic!("algorithm.length must be a number, got {other:?}"),
+        }
+        let fmt = strv(&mut fx, "raw");
+        let raw = run_subtle_op(&mut fx, &inv, "exportKey", &[fmt, key]);
+        let len = fx.heap.object_bytes(c_obj(&raw)).unwrap().len();
+        assert_eq!(len, 16, "AES-128 key material must be 16 bytes");
+        let _ = inv;
+    }
+
+    #[test]
+    fn generate_key_hmac_records_hash_and_signs() {
+        let (mut fx, inv) = setup_recording();
+        let hash = strv(&mut fx, "SHA-512");
+        let a0 = algo_dict(&mut fx, "HMAC", &[("hash", hash)]);
+        let a1 = Value::Bool(false);
+        let a2 = str_array(&mut fx, &["sign", "verify"]);
+        let key = run_subtle_op(&mut fx, &inv, "generateKey", &[a0, a1, a2]);
+        assert!(matches!(
+            prop(&fx, c_obj(&key), "extractable"),
+            Value::Bool(false)
+        ));
+        let Value::Object(k) = key else {
+            panic!("generateKey must fulfill with an object, got {key:?}");
+        };
+        let algo = prop(&fx, k, "algorithm");
+        assert_eq!(prop_str(&fx, &algo, "name"), "HMAC");
+        match prop(&fx, c_obj(&algo), "length") {
+            Value::Int(n) => assert_eq!(n, 512),
+            Value::Float(n) => assert_eq!(n, 512.0),
+            other => panic!("algorithm.length must be a number, got {other:?}"),
+        }
+        assert_eq!(
+            prop_str(&fx, &prop(&fx, c_obj(&algo), "hash"), "name"),
+            "SHA-512"
+        );
+        let hash2 = strv(&mut fx, "SHA-512");
+        let sign_algo = algo_dict(&mut fx, "HMAC", &[("hash", hash2)]);
+        let msg = strv(&mut fx, "message");
+        let sig = run_subtle_op(&mut fx, &inv, "sign", &[sign_algo, key, msg]);
+        let hash3 = strv(&mut fx, "SHA-512");
+        let verify_algo = algo_dict(&mut fx, "HMAC", &[("hash", hash3)]);
+        let ok_v = run_subtle_op(&mut fx, &inv, "verify", &[verify_algo, key, sig, msg]);
+        assert!(
+            ok_v.is_truthy(),
+            "generated HMAC key must verify its own signature"
+        );
+        let _ = inv;
+    }
+
+    #[test]
+    fn generate_key_validates_algorithm_length_and_usages() {
+        let (mut fx, inv) = setup_recording();
+        let co = crypto_obj(&fx);
+        let stub = call_subtle(&mut fx, &co);
+        let usages = str_array(&mut fx, &["encrypt"]);
+        let bad_name = strv(&mut fx, "RSA-OAEP");
+        let err = drive_native(
+            &mut fx,
+            &stub,
+            "generateKey",
+            &[bad_name, Value::Bool(false), usages],
+        )
+        .expect_err("unsupported algorithm must throw");
+        assert!(
+            format!("{err:?}").contains("unrecognized algorithm name"),
+            "{err:?}"
+        );
+        let len = Value::Float(129.0);
+        let bad_len = algo_dict(&mut fx, "AES-GCM", &[("length", len)]);
+        let usages2 = str_array(&mut fx, &["encrypt"]);
+        let err = drive_native(
+            &mut fx,
+            &stub,
+            "generateKey",
+            &[bad_len, Value::Bool(true), usages2],
+        )
+        .expect_err("AES-129 must throw");
+        assert!(
+            format!("{err:?}").contains("between 128 and 256"),
+            "{err:?}"
+        );
+        let h = strv(&mut fx, "SHA-256");
+        let hmac = algo_dict(&mut fx, "HMAC", &[("hash", h)]);
+        let wrong = str_array(&mut fx, &["encrypt"]);
+        let err = drive_native(
+            &mut fx,
+            &stub,
+            "generateKey",
+            &[hmac, Value::Bool(true), wrong],
+        )
+        .expect_err("HMAC must reject encrypt usage");
+        assert!(format!("{err:?}").contains("usage"), "{err:?}");
         let _ = inv;
     }
 }
