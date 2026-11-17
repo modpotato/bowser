@@ -552,6 +552,9 @@ pub fn remove_context(id: ContextId) {
     // Blob pending-read hosts and their armed read timers (see
     // `bindings_blob`).
     crate::bindings_blob::remove_blob_context(id);
+    // File/FileReader hosts and their armed read timers (see
+    // `bindings_file`).
+    crate::bindings_file::remove_file_context(id);
     // Intersection-observer hosts (see `bindings_intersection`).
     crate::bindings_intersection::remove_intersection_context(id);
     // TreeWalker/NodeIterator walker tables (see `bindings_treewalk`).
@@ -5957,6 +5960,15 @@ fn install_web_apis_inner(
         apis.event_loop.clone(),
         apis.invoker.clone(),
     )?;
+    // `File`/`FileReader`: blob-backed named files and async reads
+    // (see `bindings_file`).
+    crate::bindings_file::install_file(
+        heap,
+        global,
+        ContextId(id),
+        apis.event_loop.clone(),
+        apis.invoker.clone(),
+    )?;
     // `Range` plus a v1 single-range `Selection` (see
     // `bindings_range`).
     crate::bindings_range::install_range(heap, global, ContextId(id))?;
@@ -6356,6 +6368,11 @@ impl<'a> BindingRunner<'a> {
                 // under their own id base (see
                 // `bindings_messagechannel`).
                 if crate::bindings_messagechannel::try_run_message_task(self.heap, ctx, task) {
+                    return true;
+                }
+                // `FileReader` read completions ride the timer heap under
+                // their own id base (see `bindings_file`).
+                if crate::bindings_file::try_run_file_task(self.heap, ctx, task) {
                     return true;
                 }
                 if crate::bindings_xhr::try_run_xhr_task(self.heap, ctx, task) {

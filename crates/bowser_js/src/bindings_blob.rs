@@ -921,6 +921,43 @@ pub(crate) fn is_blob_value(heap: &Heap, v: Value) -> bool {
 /// stopped the read.
 type BlobBody = Result<(Vec<u8>, Option<String>), NativeError>;
 
+/// Register bytes owned by a sibling binding as a Blob payload on an
+/// existing object. `File` instances inherit `Blob.prototype`, so they
+/// must carry the same hidden identity slots as a Blob: without them the
+/// inherited `arrayBuffer()`/`text()`/`size` would fail on a File even
+/// though the object Really Is A Blob. The payload is cloned into this
+/// context's bounded table; `remove_blob_context` reclaims it.
+pub(crate) fn attach_blob_payload(
+    heap: &mut Heap,
+    ctx: ContextId,
+    target: Gc<Object>,
+    bytes: &[u8],
+    ty: &str,
+) -> Result<(), NativeError> {
+    let handle = host(ctx.0, |h| {
+        if h.blobs.len() >= MAX_BLOBS_PER_CTX {
+            return Err(err_type("Blob: this context exceeds the live blob cap"));
+        }
+        if h.total_bytes.saturating_add(bytes.len()) > MAX_TOTAL_BLOB_BYTES {
+            return Err(err_type("Blob: this context exceeds the total byte cap"));
+        }
+        let handle = h.next_handle();
+        h.blobs.insert(handle, bytes.to_vec());
+        h.total_bytes += bytes.len();
+        Ok(handle)
+    })??;
+    let ty_value = Value::Str(heap.alloc_str(ty)?);
+    with_temp_root(heap, ty_value, |heap| {
+        with_temp_root(heap, Value::Object(target), |heap| {
+            def_hidden(heap, target, BLOB_CTX_KEY, Value::Int(ctx.0 as i32))?;
+            def_hidden(heap, target, BLOB_ID_KEY, Value::Int(handle as i32))?;
+            def_hidden(heap, target, BLOB_SIZE_KEY, js_num(bytes.len() as f64))?;
+            def_hidden(heap, target, BLOB_TYPE_KEY, ty_value)?;
+            Ok(())
+        })
+    })
+}
+
 /// The payload bytes and processed `type` of a real Blob, for
 /// sibling modules that accept a Blob where the platform must
 /// serialize it (`fetch`'s `init.body`). `None` for a non-Blob

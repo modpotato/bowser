@@ -90,6 +90,8 @@ mod bindings_encoding;
 /// object shape the DOM event machinery already uses
 /// (see `bindings_event`).
 mod bindings_event;
+/// `File` and `FileReader`: blob-backed file objects and async reads.
+mod bindings_file;
 /// Web `FormData`: name/value pairs, copy-on-construct form walks,
 /// and the full iteration surface (see `bindings_form_data`).
 mod bindings_form_data;
