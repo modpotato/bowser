@@ -685,6 +685,18 @@ impl PageVm {
         self.web_apis.as_ref().map(|w| w.ctx)
     }
 
+    /// Notify the page's `matchMedia` lists that the viewport changed.
+    /// No-op when this realm has no web APIs installed. Returns the number
+    /// of listener invocations performed (a list with three change
+    /// listeners contributes three).
+    pub fn dispatch_media_change(&mut self, w: f32, h: f32) -> usize {
+        let Some(ctx) = self.web_api_context() else {
+            return 0;
+        };
+        self.vm
+            .dispatch_media_change(bowser_js::ContextId(ctx), w, h)
+    }
+
     /// Dispatch a trusted `load` (or `error`) event at an `<img>`
     /// element: the headless pump's late-image drain calls this after
     /// image completions, so late-image `load` listeners run. Returns

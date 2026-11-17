@@ -1345,8 +1345,9 @@ fn move_focus_in_order(
     scrolled
 }
 
-/// Resize the viewport to `(w, h)` CSS px, invalidating layout and paint
-/// (style is unaffected by a pure size change in v1: no media queries).
+/// Resize the viewport to `(w, h)` CSS px, invalidating layout and paint,
+/// and notifying page `matchMedia` lists. (Author stylesheets are not
+/// re-evaluated here: viewport-relative CSS lengths are resolved at layout.)
 fn apply_resize(tab: &mut Tab, w: f32, h: f32) {
     tab.viewport = Size { w, h };
     // A resize re-bases every box: full layout via the helper, so a
@@ -1354,6 +1355,9 @@ fn apply_resize(tab: &mut Tab, w: f32, h: f32) {
     // old viewport's geometry and discard this dirt (F1).
     tab.mark_layout_dirty_full();
     tab.dirty.paint = true;
+    if let Some(page_vm) = tab.page_vm_mut() {
+        page_vm.dispatch_media_change(w, h);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10455,6 +10459,47 @@ mod tests {
             vec![sc],
             "no second scroll event from the script pump"
         );
+    }
+
+    #[test]
+    fn resize_dispatches_match_media_change_events() {
+        use bowser_js::Value;
+        let (doc, _) = Document::parse_html(b"<html><body></body></html>");
+        let doc = Rc::new(RefCell::new(doc));
+        let url = bowser_url::parse("http://example.com/", None).expect("test url");
+        let mut page_vm = crate::script::PageVm::new_for_document(doc.clone(), &url, "test", &[])
+            .expect("install web apis");
+        page_vm
+            .eval(
+                "var seen = [];\
+                 matchMedia('(min-width: 900px)').addEventListener('change', function (e) {\
+                     seen.push(e.matches + ':' + e.media);\
+                 });",
+            )
+            .expect("register media listener");
+        let mut tab = test_tab();
+        tab.install_document(doc, page_vm);
+
+        // Crossing the boundary fires once; a same-size resize is a no-op.
+        apply_resize(&mut tab, 900.0, 600.0);
+        apply_resize(&mut tab, 900.0, 600.0);
+        apply_resize(&mut tab, 899.0, 600.0);
+
+        let page_vm = tab.page_vm_mut().expect("page vm");
+        assert_eq!(
+            page_vm
+                .eval("innerWidth === 899 && innerHeight === 600")
+                .expect("read viewport"),
+            Value::Bool(true),
+            "resize publishes the new viewport to window.innerWidth/innerHeight"
+        );
+        match page_vm.eval("seen.join(',')").expect("read seen") {
+            Value::Str(s) => assert_eq!(
+                s.as_wtf8(),
+                "true:(min-width: 900px),false:(min-width: 900px)"
+            ),
+            v => panic!("seen.join must be a string, got {v:?}"),
+        }
     }
 
     #[test]

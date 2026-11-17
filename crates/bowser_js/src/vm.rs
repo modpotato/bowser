@@ -16391,6 +16391,36 @@ impl Vm {
         &mut self.heap
     }
 
+    /// Notify page `matchMedia` lists that the viewport changed. Returns
+    /// the number of listener invocations performed (a list with three
+    /// change listeners contributes three). The caller owns the
+    /// width/height values (the engine has no viewport of its own);
+    /// lists whose media condition is unchanged are skipped.
+    pub fn dispatch_media_change(
+        &mut self,
+        ctx: crate::bindings::ContextId,
+        w: f32,
+        h: f32,
+    ) -> usize {
+        // Keep the window size getters in step with the media lists:
+        // a resize must change `innerWidth` and `matchMedia().matches`
+        // in the same task, as it does in the browser.
+        crate::bindings::set_web_apis_viewport(ctx.0, w, h);
+        // Fire through the hidden global native, not directly: the
+        // listener is page bytecode and needs the engine's ACTIVE
+        // interpreter set, which `eval` establishes. Width/height cross
+        // as bit patterns so NaN and infinities are preserved.
+        let source = format!(
+            "globalThis[\"\u{0}bowser:fireMedia\"]({}, {});",
+            w.to_bits(),
+            h.to_bits()
+        );
+        match self.eval(&source) {
+            Ok(Value::Int(n)) if n >= 0 => n as usize,
+            _ => 0,
+        }
+    }
+
     /// The shared event loop.
     pub fn event_loop(&self) -> Rc<EventLoop> {
         Rc::clone(&self.interp.event_loop)

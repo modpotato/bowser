@@ -15,15 +15,15 @@
 //! production the seed is the same value `window.innerWidth` /
 //! `innerHeight` report, so the two surfaces agree.
 //!
-//! # No resize pump
+//! # Embedder-driven resize
 //!
-//! The engine has no resize/orientation-change event source: nothing
-//! mutates the page viewport after install. Consequently the viewport
-//! this module evaluates against changes **only** when the embedder
-//! calls [`dispatch_media_change`] — which is also the only path that
-//! fires `"change"` events. A page that never gets a dispatch observes a
-//! constant viewport, exactly like a browser window that is never
-//! resized. This is the documented embedder-driven divergence.
+//! The engine has no independent resize/orientation-change event source:
+//! the viewport this module evaluates against changes **only** when the
+//! embedder calls [`dispatch_media_change`] (the app's real resize path
+//! does, in the same task as its viewport and layout updates). That is
+//! also the only path that fires `"change"` events. A page that never
+//! gets a dispatch observes a constant viewport; this is the documented
+//! embedder-driven divergence.
 //!
 //! # Listener storage and GC
 //!
@@ -60,6 +60,19 @@
 //! * A non-callable listener is silently ignored rather than throwing
 //!   (WebIDL would coerce it to `null` and ignore it as well, so this
 //!   matches observable behaviour).
+//! * The hidden fire native resolves its context from the receiver's
+//!   hidden `CTX_KEY`, never from a page-supplied argument, and is
+//!   installed non-enumerable/non-writable/non-configurable. A page that
+//!   stashes and calls it on a foreign receiver gets a `TypeError`; it
+//!   cannot forge another realm's viewport or change events. The eval
+//!   stub embeds the key as a literal (not via `String.fromCharCode`), so
+//!   clobbering that builtin cannot silence resize dispatch.
+//! * Listener type arguments must already be the string `"change"`;
+//!   ToString coercion of an object with `toString` is not performed.
+//!   Missing callback arguments are silent no-ops rather than WebIDL
+//!   arity `TypeError`s. `onchange`'s getter returns the first registered
+//!   change listener even when it was registered through
+//!   `addEventListener` (Chrome reports `null` in that case).
 
 // wiring: add "mod bindings_media;" to lib.rs; call
 //   bindings_media::install_media(heap, global, ctx, invoker, viewport)
@@ -73,7 +86,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use bowser_css::parse_media_query_string;
+use bowser_css::{MediaQuery, parse_media_query_string};
 
 use crate::bindings::{
     ApiError, CTX_KEY, ContextId, JsInvoker, arg_to_string, def_accessor, def_native, err_type,
@@ -92,6 +105,12 @@ use crate::wtf8::Wtf8;
 /// is what keeps a list (and its listeners) alive after page script
 /// drops its own reference.
 pub(crate) const MEDIA_HOLDER_KEY: &str = "\u{0}bowser:media-lists";
+
+/// Hidden global native used by the embedder's resize path. Calling it
+/// through `Vm::eval` runs the listener dispatch with the engine's
+/// `ACTIVE` interpreter set, so bytecode listeners can re-enter the VM
+/// (the same reason the page event loop pumps through `FIRE_TASK_KEY`).
+pub(crate) const FIRE_MEDIA_KEY: &str = "\u{0}bowser:fireMedia";
 
 /// Hidden property on a `MediaQueryList` naming the [`ContextId`] whose
 /// viewport its `matches` getter reads.
@@ -130,6 +149,9 @@ struct MediaListEntry {
     /// The query string, kept Rust-side so a dispatch does not have to
     /// read (and stringify) the hidden property.
     query: String,
+    /// Parsed once at construction; resize dispatches test this instead
+    /// of re-parsing every registered query on every viewport change.
+    parsed: MediaQuery,
 }
 
 /// Per-page media-query state, keyed by [`ContextId`].
@@ -138,7 +160,7 @@ struct MediaHost {
     invoker: std::rc::Rc<RefCell<dyn JsInvoker>>,
     /// The viewport `matches` is evaluated against. Seeded at install
     /// and changed only by [`dispatch_media_change`] (see the module
-    /// docs' "No resize pump" section).
+    /// docs' "Embedder-driven resize" section).
     viewport_w: f32,
     viewport_h: f32,
     /// Every list created through this context, in creation order.
@@ -179,11 +201,7 @@ pub fn install_media(
     // collector keeps them (and their listeners) alive. See the module
     // docs' "Listener storage and GC" section.
     let holder = heap.new_dense_array()?;
-    heap.define_property_str(
-        global,
-        MEDIA_HOLDER_KEY,
-        Property::data(Value::Object(holder)),
-    )?;
+    locked_data(heap, global, MEDIA_HOLDER_KEY, Value::Object(holder))?;
 
     HOSTS.with(|hosts| {
         hosts.borrow_mut().insert(
@@ -198,7 +216,34 @@ pub fn install_media(
     });
 
     def_native(heap, global, "matchMedia", n_match_media)?;
+    locked_native(heap, global, FIRE_MEDIA_KEY, n_fire_media_change)?;
     Ok(())
+}
+
+/// Coerce one trusted `u32` argument passed by the hidden fire native.
+fn u32_arg(args: &[Value], idx: usize) -> Result<u32, NativeError> {
+    let value = args.get(idx).copied().unwrap_or(Value::Undefined);
+    let n = crate::builtin_object_array::to_number(value)?;
+    if !n.is_finite() || n < 0.0 || n > u32::MAX as f64 || n.fract() != 0.0 {
+        return Err(NativeError::TypeError(
+            "media change: invalid u32 argument".into(),
+        ));
+    }
+    Ok(n as u32)
+}
+
+/// Hidden native behind `Vm::dispatch_media_change`. The width and
+/// height arrive as raw IEEE-754 bit patterns (`u32`) so non-finite
+/// values survive the JS-number hop unchanged. The context is bound to
+/// the receiver's realm, as in `n_fire_task`: a page that stashes the
+/// native cannot drive another context's viewport or forge its events.
+fn n_fire_media_change(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let ctx = ctx_of(heap, this)?;
+    let w = f32::from_bits(u32_arg(args, 0)?);
+    let h = f32::from_bits(u32_arg(args, 1)?);
+    Ok(Value::Int(
+        dispatch_media_change(heap, ContextId(ctx), w, h) as i32,
+    ))
 }
 
 /// Tear down a context's media-query state; call alongside
@@ -282,7 +327,7 @@ pub fn dispatch_media_change(heap: &mut Heap, ctx: ContextId, new_w: f32, new_h:
     let mut fired = 0usize;
     for entry in &lists {
         let list = entry.list;
-        let matches = parse_media_query_string(&entry.query).matches(viewport_w, viewport_h);
+        let matches = entry.parsed.matches(viewport_w, viewport_h);
         // Transition check against the value stored on the list. A list
         // that never matched and still does not is silent, which is what
         // keeps a dispatch after an unrelated resize from waking every
@@ -291,14 +336,17 @@ pub fn dispatch_media_change(heap: &mut Heap, ctx: ContextId, new_w: f32, new_h:
         if last == matches {
             continue;
         }
-        let _ =
-            heap.define_property_str(list, MQL_MATCHES_KEY, Property::data(Value::Bool(matches)));
+        let _ = locked_data(heap, list, MQL_MATCHES_KEY, Value::Bool(matches));
         let Ok(event) = make_change_event(heap, list, &entry.query, matches) else {
             // Allocation failure: the transition is recorded, the event
             // is dropped. Never report a half-built event.
             continue;
         };
         let event = Value::Object(event);
+        // Hold the event as a temporary root across every invoke: a
+        // listener can allocate through the invoker, and the house
+        // `run_event_dispatch` pattern does the same for its event.
+        let event_root = heap.protect(event);
         // Copy the listener handles out before invoking: a listener may
         // add or remove listeners, which rewrites the hidden array.
         let listeners = listener_snapshot(heap, list);
@@ -312,6 +360,7 @@ pub fn dispatch_media_change(heap: &mut Heap, ctx: ContextId, new_w: f32, new_h:
                 .call(heap, func, Value::Object(list), &[event]);
             fired += 1;
         }
+        heap.release_temp(event_root);
     }
     fired
 }
@@ -320,8 +369,54 @@ pub fn dispatch_media_change(heap: &mut Heap, ctx: ContextId, new_w: f32, new_h:
 // Small helpers
 // ---------------------------------------------------------------------------
 
+/// Hidden data slots are locked: a page that can `delete` the holder or
+/// rewrite a list's tracked query would let a dispatch reach a dead
+/// `Gc` handle or compare against the wrong condition. The engine's
+/// internal `define_property_str` still overwrites them on reinstall,
+/// matching the CTX_KEY precedent in `bindings.rs`.
 fn def(heap: &mut Heap, obj: Gc<Object>, name: &str, val: Value) -> Result<(), AllocError> {
-    heap.define_property_str(obj, name, Property::data(val))
+    locked_data(heap, obj, name, val)
+}
+
+fn locked_data(heap: &mut Heap, obj: Gc<Object>, name: &str, val: Value) -> Result<(), AllocError> {
+    heap.define_property_str(
+        obj,
+        name,
+        Property {
+            value: val,
+            writable: false,
+            enumerable: false,
+            configurable: false,
+        },
+    )
+}
+
+/// Locked native for the embedder's hidden dispatch trampoline: page
+/// script cannot replace or delete it, so a resize always reaches the
+/// real native. (The native is gated by the private key, not by an
+/// armed flag; direct calls from page code are harmless — they only
+/// recompute this context's media state.)
+fn locked_native(
+    heap: &mut Heap,
+    obj: Gc<Object>,
+    name: &str,
+    f: crate::value::NativeFn,
+) -> Result<(), AllocError> {
+    def_native(heap, obj, name, f)?;
+    let val = heap
+        .get_property(obj, Wtf8::from_str(name))
+        .map(|p| p.value)
+        .ok_or(AllocError)?;
+    heap.define_property_str(
+        obj,
+        name,
+        Property {
+            value: val,
+            writable: false,
+            enumerable: false,
+            configurable: false,
+        },
+    )
 }
 
 /// Run `f` against the calling context's [`MediaHost`].
@@ -480,7 +575,8 @@ fn n_match_media(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, 
     // The viewport this list starts out matching against. Read before
     // any allocation so the host borrow never spans one.
     let (w, h) = host(ctx, |host| (host.viewport_w, host.viewport_h))?;
-    let initial_matches = parse_media_query_string(&query).matches(w, h);
+    let parsed = parse_media_query_string(&query);
+    let initial_matches = parsed.matches(w, h);
     // The holder that roots every list for this context, reached through
     // the receiver (the global). `None` means the page deleted the
     // hidden slot; the list is still built below, it just is not
@@ -521,7 +617,11 @@ fn n_match_media(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, 
         heap.dense_push(holder, Value::Object(list))
             .map_err(|_| NativeError::OutOfMemory)?;
         host(ctx, |host| {
-            host.lists.push(MediaListEntry { list, query });
+            host.lists.push(MediaListEntry {
+                list,
+                query,
+                parsed,
+            });
         })?;
     }
     Ok(Value::Object(list))
@@ -576,13 +676,33 @@ fn n_onchange_set(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value,
     Ok(Value::Undefined)
 }
 
+/// Resolve the callback argument for both registration spellings.
+///
+/// `addListener(cb)` passes the callback first; `addEventListener(type,
+/// cb, options)` passes the event type first. Only `"change"` is a
+/// registered event type on a `MediaQueryList`, so a two-argument call
+/// with any other type is ignored, as in the browser.
+fn listener_arg(args: &[Value]) -> Value {
+    if args.len() >= 2 {
+        let is_change = match args[0] {
+            Value::Str(ref s) => s.as_wtf8().is_ascii() && s.as_wtf8().as_ascii_str() == "change",
+            _ => false,
+        };
+        if !is_change {
+            return Value::Undefined;
+        }
+        return args[1];
+    }
+    args.first().copied().unwrap_or(Value::Undefined)
+}
+
 /// `addEventListener("change", cb)` / `addListener(cb)`: append `cb` to
 /// the hidden listener array unless it is already there.
 fn n_add_listener(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
     let Value::Object(obj) = this else {
         return Err(err_type("addEventListener called on invalid receiver"));
     };
-    let cb = args.first().copied().unwrap_or(Value::Undefined);
+    let cb = listener_arg(args);
     // A non-callable listener is a no-op, not an error (see divergences).
     if !is_callable(cb) {
         return Ok(Value::Undefined);
@@ -614,7 +734,7 @@ fn n_remove_listener(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Val
     let Value::Object(obj) = this else {
         return Err(err_type("removeEventListener called on invalid receiver"));
     };
-    let cb = args.first().copied().unwrap_or(Value::Undefined);
+    let cb = listener_arg(args);
     let Some(arr) = listeners_of(heap, obj) else {
         return Ok(Value::Undefined);
     };
@@ -656,6 +776,7 @@ mod tests {
     use super::*;
     use crate::bindings::InvokeError;
     use crate::value::NativeFn;
+    use std::cell::Cell;
     use std::rc::Rc;
 
     fn probe_a(_heap: &mut Heap, _this: Value, _args: &[Value]) -> Result<Value, NativeError> {
@@ -666,13 +787,16 @@ mod tests {
         Ok(Value::Undefined)
     }
 
-    /// A listener that calls the real `matches` getter on its own
-    /// receiver (used to check the ordering of a dispatch).
+    /// A stand-in for a listener; the invoker's hook reads `matches`
+    /// on its receiver (used to check the ordering of a dispatch).
     fn probe_reader(_heap: &mut Heap, _this: Value, _args: &[Value]) -> Result<Value, NativeError> {
         Ok(Value::Undefined)
     }
 
     /// Runs inside `call`, so a test can act from within a listener.
+    /// The fake records every invocation before running the hook; hooks
+    /// can read `matches` on the receiver or mutate the listener list
+    /// exactly as a dispatched listener would.
     type OnCall = Option<Box<dyn FnMut(&mut Heap, Value)>>;
 
     /// Records `(function, this, args)` for every invocation, and runs
@@ -681,6 +805,7 @@ mod tests {
     struct FakeInvoker {
         calls: RefCell<Vec<(Value, Value, Vec<Value>)>>,
         on_call: RefCell<OnCall>,
+        fail: Cell<bool>,
     }
 
     impl JsInvoker for FakeInvoker {
@@ -694,6 +819,9 @@ mod tests {
             self.calls.borrow_mut().push((func, this, args.to_vec()));
             if let Some(f) = self.on_call.borrow_mut().as_mut() {
                 f(heap, this);
+            }
+            if self.fail.get() {
+                return Err(InvokeError("listener threw".into()));
             }
             Ok(Value::Undefined)
         }
@@ -1151,9 +1279,10 @@ mod tests {
         let list = match_media(&mut fx, "(min-width: 2000px)");
         // Register through the modern spelling, observe through the
         // legacy one: one backing list.
-        n_add_listener(&mut fx.heap, list, &[a]).unwrap();
+        let ty = Value::Str(fx.heap.alloc_str("change").unwrap());
+        n_add_listener(&mut fx.heap, list, &[ty, a]).unwrap();
         assert_eq!(n_onchange_get(&mut fx.heap, list, &[]).unwrap(), a);
-        n_remove_listener(&mut fx.heap, list, &[a]).unwrap();
+        n_remove_listener(&mut fx.heap, list, &[ty, a]).unwrap();
         assert_eq!(listener_count(&fx, list), 0);
     }
 
@@ -1317,8 +1446,8 @@ mod tests {
 
     #[test]
     fn listener_removed_inside_dispatch_does_not_break_iteration() {
-        // Dispatch snapshots the listener list before invoking, so a
-        // callback that removes listeners cannot shift the iteration.
+        // The dispatch snapshots the listener array before invoking: a
+        // callback that removes the NEXT listener cannot shift the loop.
         let mut fx = setup();
         let a = callable(&mut fx, probe_a);
         let b = callable(&mut fx, probe_b);
@@ -1326,11 +1455,88 @@ mod tests {
         add_listener(&mut fx, list, a);
         add_listener(&mut fx, list, b);
 
+        let removed = Rc::new(Cell::new(false));
+        let removed_in_invoker = removed.clone();
+        fx.invoker.borrow_mut().on_call.replace(Some(Box::new(
+            move |heap: &mut Heap, this: Value| {
+                if !removed_in_invoker.get() {
+                    n_remove_listener(heap, this, &[b]).unwrap();
+                    removed_in_invoker.set(true);
+                }
+            },
+        )));
+
         let n = dispatch_media_change(&mut fx.heap, fx.ctx, 2000.0, 600.0);
-        assert_eq!(n, 2, "both listeners ran from the snapshot");
-        // Removing afterwards leaves the list empty.
-        remove_listener(&mut fx, list, a);
-        remove_listener(&mut fx, list, b);
-        assert_eq!(listener_count(&fx, list), 0);
+        assert_eq!(n, 2, "both functions ran from the pre-dispatch snapshot");
+        assert_eq!(fired_funcs(&fx), vec![a, b]);
+        assert_eq!(listener_count(&fx, list), 1, "the live list lost b only");
+    }
+
+    #[test]
+    fn throwing_listener_does_not_prevent_later_listeners() {
+        let mut fx = setup();
+        let a = callable(&mut fx, probe_a);
+        let b = callable(&mut fx, probe_b);
+        let list = match_media(&mut fx, "(min-width: 2000px)");
+        add_listener(&mut fx, list, a);
+        add_listener(&mut fx, list, b);
+        fx.invoker.borrow_mut().fail.set(true);
+
+        assert_eq!(
+            dispatch_media_change(&mut fx.heap, fx.ctx, 2000.0, 600.0),
+            2
+        );
+        assert_eq!(fired_funcs(&fx), vec![a, b]);
+    }
+
+    #[test]
+    fn hidden_slots_are_locked_against_page_writes() {
+        let mut fx = setup();
+        let holder = fx
+            .heap
+            .get_property(fx.global, Wtf8::from_str(MEDIA_HOLDER_KEY))
+            .expect("holder exists");
+        assert!(!holder.writable && !holder.enumerable && !holder.configurable);
+        let fire = fx
+            .heap
+            .get_property(fx.global, Wtf8::from_str(FIRE_MEDIA_KEY))
+            .expect("fire native exists");
+        assert!(!fire.writable && !fire.enumerable && !fire.configurable);
+
+        let list = obj_of(match_media(&mut fx, "(min-width: 100px)"));
+        for key in [
+            MQL_CTX_KEY,
+            MQL_QUERY_KEY,
+            MQL_MATCHES_KEY,
+            MQL_LISTENERS_KEY,
+        ] {
+            let prop = fx
+                .heap
+                .get_property(list, Wtf8::from_str(key))
+                .unwrap_or_else(|| panic!("missing hidden slot {key}"));
+            assert!(
+                !prop.writable && !prop.enumerable && !prop.configurable,
+                "hidden slot {key} must be locked"
+            );
+        }
+    }
+
+    #[test]
+    fn fire_native_is_realm_bound() {
+        let mut fx = setup();
+        let foreign = fx
+            .heap
+            .alloc_object(Object::new(ObjectKind::Ordinary))
+            .unwrap();
+        let bits = |v: f32| Value::Float(f64::from(v.to_bits()));
+        assert!(
+            n_fire_media_change(
+                &mut fx.heap,
+                Value::Object(foreign),
+                &[bits(1000.0), bits(600.0)],
+            )
+            .is_err(),
+            "a foreign receiver must not resolve a context"
+        );
     }
 }

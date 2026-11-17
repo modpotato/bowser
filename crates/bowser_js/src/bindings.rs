@@ -1109,6 +1109,17 @@ pub struct PendingSmoothScroll {
     pub relative: bool,
 }
 
+/// Publish a resize to the page's `window.innerWidth`/`innerHeight`
+/// getters. Called by the embedder's viewport-change path; the JS
+/// bindings otherwise have no viewport of their own (the default is
+/// 800x600). Keeping this here lets `WebApis.viewport` stay private
+/// while the app layer can drive a real resize.
+pub fn set_web_apis_viewport(ctx: u32, w: f32, h: f32) {
+    if let Some(apis) = web_apis(ContextId(ctx)) {
+        apis.borrow_mut().viewport = Viewport { w, h };
+    }
+}
+
 /// Attach the embedder's shared [`ScrollState`] to the web APIs
 /// installed as `ctx` (a handle from [`install_page_web_apis`]): from
 /// then on the page's scroll API reads and writes the tab's offset.
