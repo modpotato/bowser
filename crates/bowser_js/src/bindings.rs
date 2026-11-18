@@ -5421,6 +5421,22 @@ fn install_web_apis_inner(
             // `Node.contains`, required by upstream testdriver.js's
             // click interception check.
             def_native(heap, element_proto, "contains", n_contains)?;
+            // `Node.isConnected` / `compareDocumentPosition`: the shared
+            // wrapper prototype covers elements, text nodes, and the
+            // document wrapper (whose prototype is `element_proto` too).
+            def_accessor(
+                heap,
+                element_proto,
+                "isConnected",
+                n_is_connected_get,
+                n_readonly_set,
+            )?;
+            def_native(
+                heap,
+                element_proto,
+                "compareDocumentPosition",
+                n_compare_document_position,
+            )?;
             // CSSOM View geometry: measured against the layout tree the
             // embedder publishes via `share_layout_tree` (all zeros /
             // `null` until the first layout). Read-only per spec.
@@ -9574,6 +9590,143 @@ fn n_contains(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, Nat
         cur = doc.parent(n);
     }
     Ok(Value::Bool(false))
+}
+
+/// DOM `Node` position bit masks (DOM Standard § 4.4).
+const DOCUMENT_POSITION_DISCONNECTED: u16 = 1;
+const DOCUMENT_POSITION_PRECEDING: u16 = 2;
+const DOCUMENT_POSITION_FOLLOWING: u16 = 4;
+const DOCUMENT_POSITION_CONTAINS: u16 = 8;
+const DOCUMENT_POSITION_CONTAINED_BY: u16 = 16;
+const DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: u16 = 32;
+
+/// Ancestor chain, nearest first, ending at the tree root.
+fn node_ancestor_chain(doc: &Document, node: NodeId) -> Vec<NodeId> {
+    let mut chain = vec![node];
+    while let Some(parent) = doc.parent(*chain.last().expect("non-empty chain")) {
+        chain.push(parent);
+    }
+    chain
+}
+
+/// `Node.prototype.isConnected`: whether this node's root is the live
+/// document node. A detached node (even one with children) reports false.
+fn n_is_connected_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = target_node(heap, this, &rc.borrow())?;
+    let doc = rc.borrow().live_document()?;
+    let doc = doc.borrow();
+    let connected = node_ancestor_chain(&doc, node)
+        .last()
+        .copied()
+        .is_some_and(|root| root == doc.root());
+    Ok(Value::Bool(connected))
+}
+
+/// Resolve a wrapper argument to a node id. Document wrappers have no
+/// `NODE_KEY`, so they resolve to the document node; a forged object
+/// without either hidden key is rejected (the `contains` precedent).
+fn compare_position_arg(heap: &Heap, value: Value, apis: &WebApis) -> Result<NodeId, NativeError> {
+    let Value::Object(obj) = value else {
+        return Err(err_type("compareDocumentPosition: argument is not a node"));
+    };
+    if heap.get_property(obj, Wtf8::from_str(NODE_KEY)).is_none()
+        && heap.get_property(obj, Wtf8::from_str(CTX_KEY)).is_some()
+    {
+        return target_node(heap, value, apis);
+    }
+    node_id_of_wrapper(heap, obj, apis)
+        .ok_or_else(|| err_type("compareDocumentPosition: argument is not a node"))
+}
+
+/// `Node.prototype.compareDocumentPosition(other)`: the DOM bit mask.
+///
+/// Two nodes in different trees are disconnected; the spec leaves the
+/// preceding/following bit implementation-specific, so this engine uses
+/// arena allocation order (`NodeId::index`), which is stable and symmetric
+/// across both directions. Within a tree,
+/// ancestor/descendant and sibling ordering are computed from the DOM
+/// parent/child links (no arena-index ordering shortcut, which would
+/// break after a re-parent).
+fn n_compare_document_position(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = target_node(heap, this, &rc.borrow())?;
+    let other = compare_position_arg(
+        heap,
+        args.first().copied().unwrap_or(Value::Undefined),
+        &rc.borrow(),
+    )?;
+    if node == other {
+        return Ok(Value::Int(0));
+    }
+    let doc = rc.borrow().live_document()?;
+    let doc = doc.borrow();
+    let a_chain = node_ancestor_chain(&doc, node);
+    let b_chain = node_ancestor_chain(&doc, other);
+    if a_chain.last() != b_chain.last() {
+        // Different roots: the directional bit is implementation-specific.
+        // Arena indices are stable for the document's lifetime, so using
+        // them keeps the two directions symmetric.
+        let direction = if node.index() < other.index() {
+            DOCUMENT_POSITION_PRECEDING
+        } else {
+            DOCUMENT_POSITION_FOLLOWING
+        };
+        return Ok(Value::Int(
+            (DOCUMENT_POSITION_DISCONNECTED | DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC | direction)
+                as i32,
+        ));
+    }
+    if a_chain.contains(&other) {
+        // `other` is an ancestor of `node`: `node` follows it and is
+        // contained by it (chain entries include the node itself).
+        return Ok(Value::Int(
+            (DOCUMENT_POSITION_FOLLOWING | DOCUMENT_POSITION_CONTAINED_BY) as i32,
+        ));
+    }
+    if b_chain.contains(&node) {
+        // `node` is an ancestor of `other`: it precedes and contains it.
+        return Ok(Value::Int(
+            (DOCUMENT_POSITION_PRECEDING | DOCUMENT_POSITION_CONTAINS) as i32,
+        ));
+    }
+    // Nearest common ancestor: the two branches are its children. Compare
+    // their positions in the (document-ordered) child list.
+    let common = a_chain
+        .iter()
+        .copied()
+        .find(|id| b_chain.contains(id))
+        .expect("shared root implies a common ancestor");
+    let a_branch = a_chain
+        .iter()
+        .position(|id| *id == common)
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| a_chain.get(i))
+        .copied();
+    let b_branch = b_chain
+        .iter()
+        .position(|id| *id == common)
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| b_chain.get(i))
+        .copied();
+    let (Some(a_branch), Some(b_branch)) = (a_branch, b_branch) else {
+        return Ok(Value::Int(DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC as i32));
+    };
+    let children = doc.children(common);
+    let a_pos = children.iter().position(|id| *id == a_branch);
+    let b_pos = children.iter().position(|id| *id == b_branch);
+    let mask = match (a_pos, b_pos) {
+        (Some(a), Some(b)) if a < b => DOCUMENT_POSITION_FOLLOWING,
+        (Some(_), Some(_)) => DOCUMENT_POSITION_PRECEDING,
+        // Template-contents edges are skipped by `children()`; fail
+        // closed with the implementation-specific bit alone.
+        _ => DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC,
+    };
+    Ok(Value::Int(mask as i32))
 }
 
 /// `Element.focus()` v1: spec-plausible no-op. Real focus semantics
@@ -59180,6 +59333,106 @@ mod tests {
             snap_str(&mut vm, "performance.now() <= performance.now();"),
             "true"
         );
+    }
+
+    #[test]
+    fn node_is_connected_tracks_the_live_document_tree() {
+        let (mut vm, ctx, _doc) = snap_page_vm(
+            "<html><body><div id='a'><span id='b'>x</span></div>\
+             <div id='d'></div></body></html>",
+        );
+        assert_eq!(snap_str(&mut vm, "document.isConnected;"), "true");
+        assert_eq!(
+            snap_str(&mut vm, "document.getElementById('a').isConnected;"),
+            "true"
+        );
+        assert_eq!(
+            snap_str(
+                &mut vm,
+                "document.getElementById('b').childNodes[0].isConnected;"
+            ),
+            "true"
+        );
+        // A detached element and a detached text node report false.
+        snap_str(
+            &mut vm,
+            "globalThis.__det = document.createElement('p'); \
+             globalThis.__detText = document.createTextNode('loose'); 0",
+        );
+        assert_eq!(snap_str(&mut vm, "__det.isConnected;"), "false");
+        assert_eq!(snap_str(&mut vm, "__detText.isConnected;"), "false");
+        // Appending the detached subtree via the live tree makes the whole
+        // subtree connected (the walk is to the root, not a cached flag).
+        snap_str(
+            &mut vm,
+            "__det.appendChild(__detText); document.body.appendChild(__det); 0",
+        );
+        assert_eq!(snap_str(&mut vm, "__det.isConnected;"), "true");
+        assert_eq!(snap_str(&mut vm, "__detText.isConnected;"), "true");
+        // Removing it disconnects the subtree again.
+        snap_str(&mut vm, "document.body.removeChild(__det); 0");
+        assert_eq!(snap_str(&mut vm, "__det.isConnected;"), "false");
+        assert_eq!(snap_str(&mut vm, "__detText.isConnected;"), "false");
+        // Read-only: assignment does not change the value.
+        snap_str(&mut vm, "document.getElementById('a').isConnected = false;");
+        assert_eq!(
+            snap_str(&mut vm, "document.getElementById('a').isConnected;"),
+            "true"
+        );
+        remove_context(ContextId(ctx));
+    }
+
+    #[test]
+    fn node_compare_document_position_covers_ancestors_siblings_and_detached() {
+        let (mut vm, ctx, _doc) = snap_page_vm(
+            "<html><body><div id='a'><span id='b'>x</span><span id='c'>y</span></div>\
+             <div id='d'></div></body></html>",
+        );
+        snap_str(
+            &mut vm,
+            "globalThis.__a = document.getElementById('a'); \
+             globalThis.__b = document.getElementById('b'); \
+             globalThis.__c = document.getElementById('c'); \
+             globalThis.__d = document.getElementById('d'); \
+             globalThis.__det = document.createElement('p'); 0",
+        );
+        // Self, ancestor/descendant (both directions), siblings, document.
+        assert_eq!(snap_str(&mut vm, "__a.compareDocumentPosition(__a);"), "0");
+        assert_eq!(snap_str(&mut vm, "__a.compareDocumentPosition(__b);"), "10");
+        assert_eq!(snap_str(&mut vm, "__b.compareDocumentPosition(__a);"), "20");
+        assert_eq!(snap_str(&mut vm, "__b.compareDocumentPosition(__c);"), "4");
+        assert_eq!(snap_str(&mut vm, "__c.compareDocumentPosition(__b);"), "2");
+        assert_eq!(
+            snap_str(&mut vm, "document.compareDocumentPosition(__a);"),
+            "10"
+        );
+        assert_eq!(
+            snap_str(&mut vm, "__a.compareDocumentPosition(document);"),
+            "20"
+        );
+        // Different trees: disconnected bit plus deterministic following.
+        assert_eq!(
+            snap_str(&mut vm, "__det.compareDocumentPosition(__a);"),
+            "37"
+        );
+        assert_eq!(
+            snap_str(&mut vm, "__a.compareDocumentPosition(__det);"),
+            "35"
+        );
+        // Document order is recomputed from live child links after a move.
+        snap_str(&mut vm, "__a.insertBefore(__c, __b); 0");
+        assert_eq!(snap_str(&mut vm, "__c.compareDocumentPosition(__b);"), "4");
+        assert_eq!(snap_str(&mut vm, "__b.compareDocumentPosition(__c);"), "2");
+        // Wrong argument type throws instead of comparing as the document.
+        assert_eq!(
+            snap_str(
+                &mut vm,
+                "(() => { try { __a.compareDocumentPosition(1); return 'no'; } \
+                 catch (e) { return e instanceof TypeError ? 'type' : 'other'; } })();"
+            ),
+            "type"
+        );
+        remove_context(ContextId(ctx));
     }
 
     #[test]
