@@ -380,6 +380,8 @@ fn subtle_stub(heap: &mut Heap, ctx: Option<ContextId>) -> Result<Gc<Object>, Na
                     "deriveBits" => n_subtle_derive_bits,
                     "deriveKey" => n_subtle_derive_key,
                     "generateKey" => n_subtle_generate_key,
+                    "wrapKey" => n_subtle_wrap_key,
+                    "unwrapKey" => n_subtle_unwrap_key,
                     _ => n_subtle_unsupported,
                 }
             } else {
@@ -1607,6 +1609,235 @@ fn n_subtle_derive_key(heap: &mut Heap, this: Value, args: &[Value]) -> Result<V
             "{op}: derived keys of type '{name_str}' are not supported in this engine"
         ))),
     }
+}
+
+/// `crypto.subtle.wrapKey(format, key, wrappingKey, wrapAlgorithm)`.
+///
+/// v1 supports the `raw` export format with an AES-GCM wrapping key:
+/// the key's raw bytes are sealed exactly as `encrypt` seals a payload,
+/// and the fulfillment carries `ciphertext || tag` in an `ArrayBuffer`.
+/// AES-KW and non-`raw` formats are rejected synchronously (documented
+/// divergence: Chrome supports them). A non-extractable key rejects
+/// asynchronously with `InvalidAccessError`, matching `exportKey`.
+fn n_subtle_wrap_key(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    const OP: &str = "wrapKey";
+    let ctx = ctx_of_digest(heap, this)?;
+    let format = arg_string(heap, args.first().copied(), OP)?;
+    if format != "raw" {
+        return Err(NativeError::TypeError(
+            "wrapKey only supports the 'raw' format in this engine".into(),
+        ));
+    }
+    let (_, _, key_material) =
+        key_handle_of(heap, args.get(1).copied().unwrap_or(Value::Undefined), OP)?;
+    if !key_material.extractable {
+        return Ok(Value::Object(arm_subtle_op(
+            heap,
+            ctx,
+            OpOutcome::Rejected {
+                name: "InvalidAccessError",
+                message: "key is not extractable".into(),
+            },
+            OP,
+        )?));
+    }
+    let (_, _, wrapping_material) =
+        key_handle_of(heap, args.get(2).copied().unwrap_or(Value::Undefined), OP)?;
+    if !wrapping_material.usages.iter().any(|u| u == "wrapKey") {
+        return Err(NativeError::TypeError(format!(
+            "{OP}: the wrapping key's usages do not permit wrapKey"
+        )));
+    }
+    if wrapping_material.name != "AES-GCM" {
+        return Err(NativeError::TypeError(format!(
+            "{OP}: only AES-GCM wrapping keys are supported in this engine"
+        )));
+    }
+    let (iv, ad) = read_gcm_params(heap, args.get(3).copied().unwrap_or(Value::Undefined), OP)?;
+    let (ct, tag) = match wrapping_material.bytes.len() {
+        16 => Aes128Gcm::new(&key16(&wrapping_material.bytes))
+            .seal(&iv, &ad, &key_material.bytes)
+            .map_err(map_seal_length_error)?,
+        32 => Aes256Gcm::new(&key32(&wrapping_material.bytes))
+            .seal(&iv, &ad, &key_material.bytes)
+            .map_err(map_seal_length_error)?,
+        len => {
+            return Err(NativeError::TypeError(format!(
+                "{OP}: AES-GCM requires a 16 or 32-byte key (got {len})"
+            )));
+        }
+    };
+    let mut wrapped = ct;
+    wrapped.extend_from_slice(&tag);
+    let thenable = arm_subtle_op(heap, ctx, OpOutcome::Bytes(wrapped), OP)?;
+    Ok(Value::Object(thenable))
+}
+
+/// Validate the algorithm/usages metadata an `unwrapKey` call supplies.
+/// Web Crypto performs these checks synchronously, before the (async)
+/// unwrap, so a bad algorithm or usage list throws even when the
+/// ciphertext is corrupt. Mirrors the per-family checks in
+/// [`n_subtle_import_key`] without touching that already-landed path.
+fn validate_unwrapped_meta(
+    heap: &Heap,
+    algo_v: Value,
+    usages: &[String],
+    op: &str,
+) -> Result<(String, Option<String>), NativeError> {
+    let algo = resolve_algorithm_string(heap, algo_v)?;
+    let mut hash = None;
+    match algo.as_str() {
+        "AES-GCM" => {
+            for u in usages {
+                if !matches!(u.as_str(), "encrypt" | "decrypt" | "wrapKey" | "unwrapKey") {
+                    return Err(NativeError::TypeError(format!(
+                        "{op}: usages contains an invalid usage for AES-GCM ('{u}')"
+                    )));
+                }
+            }
+        }
+        "HMAC" => {
+            hash = read_optional_hash(heap, algo_v, op)?;
+            for u in usages {
+                if !matches!(u.as_str(), "sign" | "verify") {
+                    return Err(NativeError::TypeError(format!(
+                        "{op}: usages contains an invalid usage for HMAC ('{u}')"
+                    )));
+                }
+            }
+        }
+        "HKDF" => {
+            for u in usages {
+                if !matches!(u.as_str(), "deriveKey" | "deriveBits") {
+                    return Err(NativeError::TypeError(format!(
+                        "{op}: usages contains an invalid usage for HKDF ('{u}')"
+                    )));
+                }
+            }
+        }
+        _ => {
+            return Err(NativeError::TypeError(format!(
+                "Unrecognized algorithm name '{algo}'"
+            )));
+        }
+    }
+    Ok((algo, hash))
+}
+
+/// Post-unwrap raw-key length check: rejects the async `unwrapKey`
+/// promise with OperationError when the authenticated plaintext is not
+/// valid key material. Kept separate from [`validate_unwrapped_meta`]
+/// because it needs the plaintext bytes.
+fn validate_unwrapped_bytes(name: &str, bytes: &[u8], op: &str) -> Result<(), NativeError> {
+    match name {
+        "AES-GCM" => {
+            if !matches!(bytes.len(), 16 | 24 | 32) {
+                return Err(NativeError::TypeError(format!(
+                    "{op}: AES-GCM requires a 16, 24, or 32-byte raw key"
+                )));
+            }
+        }
+        "HMAC" => {
+            if bytes.is_empty() || bytes.len() > 512 {
+                return Err(NativeError::TypeError(format!(
+                    "{op}: HMAC requires a non-empty raw key of at most 512 bytes"
+                )));
+            }
+        }
+        "HKDF" => {
+            if bytes.is_empty() {
+                return Err(NativeError::TypeError(format!(
+                    "{op}: HKDF requires a non-empty raw key"
+                )));
+            }
+        }
+        _ => unreachable!("validated by validate_unwrapped_meta"),
+    }
+    Ok(())
+}
+
+/// `crypto.subtle.unwrapKey(format, wrappedKey, unwrappingKey,
+/// unwrapAlgorithm, unwrappedKeyAlgorithm, extractable, usages)`.
+///
+/// The inverse of [`n_subtle_wrap_key`]: AES-GCM opens the wrapped
+/// bytes, the plaintext is validated as a raw key of the requested
+/// family, and the fulfillment carries a hosted `CryptoKey` handle.
+/// Authentication failure rejects asynchronously with `OperationError`
+/// (the same shape as `decrypt`); argument errors throw synchronously.
+fn n_subtle_unwrap_key(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    const OP: &str = "unwrapKey";
+    let ctx = ctx_of_digest(heap, this)?;
+    let format = arg_string(heap, args.first().copied(), OP)?;
+    if format != "raw" {
+        return Err(NativeError::TypeError(
+            "unwrapKey only supports the 'raw' format in this engine".into(),
+        ));
+    }
+    let wrapped = buffer_source_bytes(heap, args.get(1).copied().unwrap_or(Value::Undefined), OP)?;
+    let (_, _, unwrapping_material) =
+        key_handle_of(heap, args.get(2).copied().unwrap_or(Value::Undefined), OP)?;
+    if !unwrapping_material.usages.iter().any(|u| u == "unwrapKey") {
+        return Err(NativeError::TypeError(format!(
+            "{OP}: the unwrapping key's usages do not permit unwrapKey"
+        )));
+    }
+    if unwrapping_material.name != "AES-GCM" {
+        return Err(NativeError::TypeError(format!(
+            "{OP}: only AES-GCM unwrapping keys are supported in this engine"
+        )));
+    }
+    let (iv, ad) = read_gcm_params(heap, args.get(3).copied().unwrap_or(Value::Undefined), OP)?;
+    // Web Crypto validates the unwrapped-key descriptor synchronously,
+    // before the unwrap; do the same so bad usages/algorithm throw even
+    // when the ciphertext is corrupt.
+    let usages = read_usages(heap, args.get(6).copied().unwrap_or(Value::Undefined), OP)?;
+    let (algo, hash) = validate_unwrapped_meta(
+        heap,
+        args.get(4).copied().unwrap_or(Value::Undefined),
+        &usages,
+        OP,
+    )?;
+    let extractable = args.get(5).copied().unwrap_or(Value::Undefined).is_truthy();
+    let mut reject = || {
+        Ok(Value::Object(arm_subtle_op(
+            heap,
+            ctx,
+            OpOutcome::Rejected {
+                name: "OperationError",
+                message: "unwrapping failed".into(),
+            },
+            OP,
+        )?))
+    };
+    if wrapped.len() < 16 {
+        return reject();
+    }
+    let (ct, tag) = wrapped.split_at(wrapped.len() - 16);
+    let mut tag_arr = [0u8; 16];
+    tag_arr.copy_from_slice(tag);
+    let plain = match unwrapping_material.bytes.len() {
+        16 => Aes128Gcm::new(&key16(&unwrapping_material.bytes)).open(&iv, &ad, ct, &tag_arr),
+        32 => Aes256Gcm::new(&key32(&unwrapping_material.bytes)).open(&iv, &ad, ct, &tag_arr),
+        len => {
+            return Err(NativeError::TypeError(format!(
+                "{OP}: AES-GCM requires a 16 or 32-byte key (got {len})"
+            )));
+        }
+    };
+    let plain = match plain {
+        Ok(p) => p,
+        Err(bowser_net::crypto::Error::AuthenticationFailed) => return reject(),
+        Err(e) => return Err(map_seal_length_error(e)),
+    };
+    // A well-authenticated but structurally invalid unwrapped key rejects
+    // the promise (it is not a synchronous argument error): Web Crypto
+    // surfaces this as OperationError from the async algorithm.
+    if validate_unwrapped_bytes(&algo, &plain, OP).is_err() {
+        return reject();
+    }
+    let id = insert_hosted_key(ctx, plain, extractable, algo, usages, hash)?;
+    let thenable = arm_subtle_op(heap, ctx, OpOutcome::Key(id), OP)?;
+    Ok(Value::Object(thenable))
 }
 
 /// `crypto.subtle.exportKey(format, key)`: `"raw"` exports the hosted
@@ -2958,6 +3189,238 @@ mod tests {
     // -- subtle stub -------------------------------------------------------
 
     #[test]
+    fn wrap_unwrap_key_round_trip_and_unwrapped_key_is_usable() {
+        let (mut fx, inv) = setup_recording();
+        let raw_fmt = strv(&mut fx, "raw");
+        let hmac_raw = ab_hex_of(
+            &mut fx,
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+        );
+        let hash = strv(&mut fx, "SHA-256");
+        let hmac_algo = algo_dict(&mut fx, "HMAC", &[("hash", hash)]);
+        let usages = str_array(&mut fx, &["sign", "verify"]);
+        let extractable = Value::Bool(true);
+        let hmac_key = run_subtle_op(
+            &mut fx,
+            &inv,
+            "importKey",
+            &[raw_fmt, hmac_raw, hmac_algo, extractable, usages],
+        );
+        let wrap_raw = ab_hex_of(&mut fx, "feffe9928665731c6d6a8f9467308308");
+        let gcm_algo = algo_dict(&mut fx, "AES-GCM", &[]);
+        let wrap_usages = str_array(&mut fx, &["wrapKey", "unwrapKey"]);
+        let wrap_key = run_subtle_op(
+            &mut fx,
+            &inv,
+            "importKey",
+            &[raw_fmt, wrap_raw, gcm_algo, extractable, wrap_usages],
+        );
+        let iv = ab_hex_of(&mut fx, "cafebabefacedbaddecaf888");
+        let params = algo_dict(&mut fx, "AES-GCM", &[("iv", iv)]);
+        let wrapped = run_subtle_op(
+            &mut fx,
+            &inv,
+            "wrapKey",
+            &[raw_fmt, hmac_key, wrap_key, params],
+        );
+        // 32-byte plaintext + 16-byte GCM tag.
+        assert_eq!(ab_hex(&fx.heap, &wrapped).len(), 96);
+        let iv2 = ab_hex_of(&mut fx, "cafebabefacedbaddecaf888");
+        let params2 = algo_dict(&mut fx, "AES-GCM", &[("iv", iv2)]);
+        let hash2 = strv(&mut fx, "SHA-256");
+        let hmac_algo2 = algo_dict(&mut fx, "HMAC", &[("hash", hash2)]);
+        let usages2 = str_array(&mut fx, &["sign", "verify"]);
+        let unwrapped = run_subtle_op(
+            &mut fx,
+            &inv,
+            "unwrapKey",
+            &[
+                raw_fmt,
+                wrapped,
+                wrap_key,
+                params2,
+                hmac_algo2,
+                extractable,
+                usages2,
+            ],
+        );
+        // The unwrapped key is hosted and exportable: its raw bytes
+        // match the original, and it can sign through the real HMAC path.
+        let exported = run_subtle_op(&mut fx, &inv, "exportKey", &[raw_fmt, unwrapped]);
+        assert_eq!(
+            ab_hex(&fx.heap, &exported),
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        );
+        let msg = strv(&mut fx, "payload");
+        let sign_algo = algo_dict(&mut fx, "HMAC", &[]);
+        let sig = run_subtle_op(&mut fx, &inv, "sign", &[sign_algo, unwrapped, msg]);
+        assert_eq!(ab_hex(&fx.heap, &sig).len(), 64);
+    }
+
+    #[test]
+    fn unwrap_key_rejects_a_tampered_ciphertext_and_bad_key_usages() {
+        let (mut fx, inv) = setup_recording();
+        let raw_fmt = strv(&mut fx, "raw");
+        let wrap_raw = ab_hex_of(&mut fx, "feffe9928665731c6d6a8f9467308308");
+        let gcm_algo = algo_dict(&mut fx, "AES-GCM", &[]);
+        let extractable = Value::Bool(true);
+        let wrap_usages = str_array(&mut fx, &["wrapKey", "unwrapKey"]);
+        let wrap_key = run_subtle_op(
+            &mut fx,
+            &inv,
+            "importKey",
+            &[raw_fmt, wrap_raw, gcm_algo, extractable, wrap_usages],
+        );
+        let mut wrapped = vec![0u8; 33];
+        wrapped[5] ^= 0xff;
+        let wrapped_v = ab_of(&mut fx, &wrapped);
+        let iv = ab_hex_of(&mut fx, "cafebabefacedbaddecaf888");
+        let params = algo_dict(&mut fx, "AES-GCM", &[("iv", iv)]);
+        let plain_algo = algo_dict(&mut fx, "AES-GCM", &[]);
+        let usages = str_array(&mut fx, &["encrypt"]);
+        let out = arm_rejection_probe(
+            &mut fx,
+            &inv,
+            "unwrapKey",
+            &[
+                raw_fmt,
+                wrapped_v,
+                wrap_key,
+                params,
+                plain_algo,
+                extractable,
+                usages,
+            ],
+        );
+        let err = settled_err(&fx, &out);
+        assert!(prop_str(&fx, &err, "name") == "OperationError", "{err:?}");
+        // Non-raw format is a synchronous TypeError.
+        let spki = strv(&mut fx, "spki");
+        let err = drive_subtle_native(
+            &mut fx,
+            "wrapKey",
+            &[spki, Value::Undefined, Value::Undefined, Value::Undefined],
+        )
+        .expect_err("spki must be rejected");
+        assert!(format!("{err:?}").contains("raw"), "{err:?}");
+        // A wrapping key without wrapKey usage cannot wrap.
+        let enc_raw = ab_hex_of(&mut fx, "feffe9928665731c6d6a8f9467308308");
+        let enc_algo = algo_dict(&mut fx, "AES-GCM", &[]);
+        let enc_usages = str_array(&mut fx, &["encrypt"]);
+        let encrypt_only = run_subtle_op(
+            &mut fx,
+            &inv,
+            "importKey",
+            &[raw_fmt, enc_raw, enc_algo, extractable, enc_usages],
+        );
+        let err = drive_subtle_native(
+            &mut fx,
+            "wrapKey",
+            &[raw_fmt, encrypt_only, encrypt_only, Value::Undefined],
+        )
+        .expect_err("missing usage must throw");
+        assert!(format!("{err:?}").contains("wrapKey"), "{err:?}");
+        // Web Crypto validates the unwrapped-key descriptor synchronously:
+        // a bad algorithm throws even though the ciphertext is corrupt.
+        let bad_algo = algo_dict(&mut fx, "NOT-A-REAL-ALGORITHM", &[]);
+        let err = drive_subtle_native(
+            &mut fx,
+            "unwrapKey",
+            &[
+                raw_fmt,
+                wrapped_v,
+                wrap_key,
+                params,
+                bad_algo,
+                extractable,
+                usages,
+            ],
+        )
+        .expect_err("bad unwrapped algorithm must throw synchronously");
+        assert!(
+            format!("{err:?}").contains("Unrecognized algorithm name"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn unwrap_key_rejects_an_invalid_unwrapped_key_length() {
+        let (mut fx, inv) = setup_recording();
+        let raw_fmt = strv(&mut fx, "raw");
+        let wrap_raw = ab_hex_of(&mut fx, "feffe9928665731c6d6a8f9467308308");
+        let gcm_algo = algo_dict(&mut fx, "AES-GCM", &[]);
+        let extractable = Value::Bool(true);
+        let wrap_usages = str_array(&mut fx, &["wrapKey", "unwrapKey"]);
+        let wrap_key = run_subtle_op(
+            &mut fx,
+            &inv,
+            "importKey",
+            &[raw_fmt, wrap_raw, gcm_algo, extractable, wrap_usages],
+        );
+        // A 31-byte HMAC key is valid raw material for HMAC, but an
+        // invalid length once unwrapped as an AES-GCM key.
+        let hmac_raw = ab_of(&mut fx, &[0x5a; 31]);
+        let hash = strv(&mut fx, "SHA-256");
+        let hmac_algo = algo_dict(&mut fx, "HMAC", &[("hash", hash)]);
+        let hmac_usages = str_array(&mut fx, &["sign"]);
+        let short_hmac_key = run_subtle_op(
+            &mut fx,
+            &inv,
+            "importKey",
+            &[raw_fmt, hmac_raw, hmac_algo, extractable, hmac_usages],
+        );
+        let iv = ab_hex_of(&mut fx, "cafebabefacedbaddecaf888");
+        let params = algo_dict(&mut fx, "AES-GCM", &[("iv", iv)]);
+        let wrapped = run_subtle_op(
+            &mut fx,
+            &inv,
+            "wrapKey",
+            &[raw_fmt, short_hmac_key, wrap_key, params],
+        );
+        let bad_len_algo = algo_dict(&mut fx, "AES-GCM", &[]);
+        let usages = str_array(&mut fx, &["encrypt"]);
+        let out = arm_rejection_probe(
+            &mut fx,
+            &inv,
+            "unwrapKey",
+            &[
+                raw_fmt,
+                wrapped,
+                wrap_key,
+                params,
+                bad_len_algo,
+                extractable,
+                usages,
+            ],
+        );
+        let err = settled_err(&fx, &out);
+        assert!(prop_str(&fx, &err, "name") == "OperationError", "{err:?}");
+    }
+
+    #[test]
+    fn wrap_key_obeys_extractability() {
+        let (mut fx, inv) = setup_recording();
+        let raw_fmt = strv(&mut fx, "raw");
+        let secret_raw = ab_hex_of(&mut fx, "000102030405060708090a0b0c0d0e0f");
+        let gcm_algo = algo_dict(&mut fx, "AES-GCM", &[]);
+        let usages = str_array(&mut fx, &["encrypt", "wrapKey"]);
+        let secret = run_subtle_op(
+            &mut fx,
+            &inv,
+            "importKey",
+            &[raw_fmt, secret_raw, gcm_algo, Value::Bool(false), usages],
+        );
+        let iv = ab_hex_of(&mut fx, "cafebabefacedbaddecaf888");
+        let params = algo_dict(&mut fx, "AES-GCM", &[("iv", iv)]);
+        let out = arm_rejection_probe(&mut fx, &inv, "wrapKey", &[raw_fmt, secret, secret, params]);
+        let err = settled_err(&fx, &out);
+        assert!(
+            prop_str(&fx, &err, "name") == "InvalidAccessError",
+            "{err:?}"
+        );
+    }
+
+    #[test]
     fn subtle_methods_all_throw_not_supported() {
         let fx = setup();
         let mut fx = fx;
@@ -2986,29 +3449,17 @@ mod tests {
             let ObjectKind::NativeFunction(n) = object_kind(m) else {
                 panic!("subtle.{name} is not a native");
             };
-            // Ten methods are implemented natives (digest, importKey,
-            // exportKey, encrypt, decrypt, sign, verify, deriveBits,
-            // deriveKey, generateKey): each validates its arguments synchronously
-            // and throws a TypeError, never the not-supported throw.
-            // The two left over (wrapKey, unwrapKey) stay
-            // NotSupportedError stubs.
-            let implemented = !matches!(name, "wrapKey" | "unwrapKey");
+            // All twelve methods are implemented natives now: each
+            // validates its arguments synchronously and throws a
+            // TypeError, never the not-supported throw.
             let err = n(&mut fx.heap, stub, &[Value::Undefined])
                 .expect_err("subtle methods must throw on undefined args");
             let msg = err_msg(&err);
-            if implemented {
-                assert!(
-                    !msg.contains("The user agent does not support this operation"),
-                    "{name}: {msg}"
-                );
-                assert!(!msg.contains("NotSupportedError"), "{name}: {msg}");
-            } else {
-                assert!(
-                    msg.contains("The user agent does not support this operation"),
-                    "{name}: {msg}"
-                );
-                assert!(msg.contains("NotSupportedError"), "{name}: {msg}");
-            }
+            assert!(
+                !msg.contains("The user agent does not support this operation"),
+                "{name}: {msg}"
+            );
+            assert!(!msg.contains("NotSupportedError"), "{name}: {msg}");
         }
     }
 
