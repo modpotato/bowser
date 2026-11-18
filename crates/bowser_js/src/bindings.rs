@@ -6133,6 +6133,8 @@ fn install_web_apis_inner(
     // `CSS.escape`: adds `escape` to the parse shim's `CSS` namespace
     // (see `bindings_css_escape`).
     crate::bindings_css_escape::install_css_escape(heap, global, ctx)?;
+    // Navigator detail accessors on the base `navigator` object.
+    crate::bindings_navigator_details::install_navigator_details(heap, global, ctx)?;
     // `customElements` registry + lifecycle callbacks (see `bindings_custom_el`).
     crate::bindings_custom_el::install_custom_el(
         heap,
