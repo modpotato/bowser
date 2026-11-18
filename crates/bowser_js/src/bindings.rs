@@ -574,6 +574,9 @@ pub fn remove_context(id: ContextId) {
     // Pending `crypto.subtle.digest` deliveries (see `bindings_crypto`).
     crate::bindings_crypto::remove_subtle_context(id);
     crate::bindings_messagechannel::remove_messagechannel_context(id);
+    // BroadcastChannel delivery timers and channel hosts (see
+    // `bindings_broadcast`).
+    crate::bindings_broadcast::remove_broadcast_context(id);
     // `ReadableStream` hosts and their pending read deliveries (see
     // `bindings_readablestream`).
     crate::bindings_readablestream::remove_stream_context(id);
@@ -5982,6 +5985,15 @@ fn install_web_apis_inner(
         apis.event_loop.clone(),
         apis.invoker.clone(),
     )?;
+    // `BroadcastChannel`: same-name channels with asynchronous, cloned
+    // message delivery (see `bindings_broadcast`).
+    crate::bindings_broadcast::install_broadcast(
+        heap,
+        global,
+        ContextId(id),
+        apis.event_loop.clone(),
+        apis.invoker.clone(),
+    )?;
     // `File`/`FileReader`: blob-backed named files and async reads
     // (see `bindings_file`).
     crate::bindings_file::install_file(
@@ -6436,6 +6448,11 @@ impl<'a> BindingRunner<'a> {
                 // under their own id base (see
                 // `bindings_messagechannel`).
                 if crate::bindings_messagechannel::try_run_message_task(self.heap, ctx, task) {
+                    return true;
+                }
+                // BroadcastChannel deliveries ride the same timer heap
+                // under their own id base (see `bindings_broadcast`).
+                if crate::bindings_broadcast::try_run_broadcast_task(self.heap, ctx, task) {
                     return true;
                 }
                 // `ReadableStream` read deliveries ride the same timer

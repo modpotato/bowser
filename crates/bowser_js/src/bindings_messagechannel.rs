@@ -463,7 +463,7 @@ fn data_clone_error(what: &str) -> NativeError {
 /// as a temporary GC root until the whole payload is built: a later
 /// allocation inside the recursion can collect, and the Rust-side
 /// recursion stack (`on_stack`) is untraced.
-fn clone_message_payload(heap: &mut Heap, v: Value) -> Result<Value, NativeError> {
+pub(crate) fn clone_message_payload(heap: &mut Heap, v: Value) -> Result<Value, NativeError> {
     let base = heap.protect(v);
     let mut on_stack = std::collections::HashSet::new();
     let out = clone_value(heap, v, &mut on_stack, 0);

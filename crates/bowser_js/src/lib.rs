@@ -73,6 +73,8 @@ mod bindings_abort;
 /// `Blob` construction, `slice`/`text`/`arrayBuffer` reads, and
 /// object-URL-adjacent part collection (see `bindings_blob`).
 mod bindings_blob;
+/// `BroadcastChannel` cross-document messaging bindings.
+mod bindings_broadcast;
 /// `<canvas>` 2D context bindings: `getContext("2d")` records
 /// commands into the paint-side registry (see `bowser_paint::canvas`).
 mod bindings_canvas;
