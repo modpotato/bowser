@@ -5689,6 +5689,20 @@ fn install_web_apis_inner(
                 "createRange",
                 crate::bindings_range::n_document_create_range,
             )?;
+            // `document.createTreeWalker`/`createNodeIterator` factories
+            // share the `bindings_treewalk` construct path with the globals.
+            def_native(
+                heap,
+                doc_obj,
+                "createTreeWalker",
+                crate::bindings_treewalk::n_document_create_tree_walker,
+            )?;
+            def_native(
+                heap,
+                doc_obj,
+                "createNodeIterator",
+                crate::bindings_treewalk::n_document_create_node_iterator,
+            )?;
             apis.gc_roots.borrow_mut().document_wrapper = Some(doc_obj);
             // `head`, `body`, `documentElement`, `title` as data properties;
             // refreshed by `after_dom_mutation` on every binding-mediated

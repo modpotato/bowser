@@ -1230,6 +1230,39 @@ fn n_node_iterator_ctor(
     construct(heap, this, args, ctx, "NodeIterator", true)
 }
 
+/// The realm id for a factory call on a `document` wrapper. Factories are
+/// plain method calls (no `new.target`), so unlike [`ctor_ctx`] this reads
+/// the receiver's own registry id — the same path every other document
+/// native takes.
+fn factory_ctx(heap: &Heap, this: Value, method: &str) -> Result<u32, NativeError> {
+    let apis = crate::bindings::apis_rc(heap, this)
+        .map_err(|_| err_type(format!("{method}: context is gone")))?;
+    Ok(apis.borrow().context_id().0)
+}
+
+/// `document.createTreeWalker(root, options?)`. The factory is installed on
+/// the document wrapper in `bindings.rs` next to `createRange`; it shares
+/// the exact construct path with `new TreeWalker(...)`, including the
+/// options dictionary and the hidden-slot layout.
+pub(crate) fn n_document_create_tree_walker(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let ctx = factory_ctx(heap, this, "createTreeWalker")?;
+    construct(heap, this, args, ctx, "TreeWalker", false)
+}
+
+/// `document.createNodeIterator(root, options?)`.
+pub(crate) fn n_document_create_node_iterator(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let ctx = factory_ctx(heap, this, "createNodeIterator")?;
+    construct(heap, this, args, ctx, "NodeIterator", true)
+}
+
 /// The realm id for the construct path: `new.target` when the VM
 /// constructs (the install stamps this property on the ctor), else the
 /// receiver's own registry id (direct native calls; the DOMParser
@@ -2914,6 +2947,106 @@ mod tests {
             call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
             wrapper_for(&mut fx, c),
             "the moved node is out of view, so the scan reseeds past the root"
+        );
+    }
+
+    /// The `document` wrapper: the factory natives are installed on it
+    /// by `install_web_apis`, next to `createRange`.
+    fn doc_val(fx: &Fx) -> Value {
+        fx.heap
+            .get_property(fx.global, Wtf8::from_str("document"))
+            .expect("document installed")
+            .value
+    }
+
+    #[test]
+    fn document_create_tree_walker_factory_matches_the_constructor() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        let b = node_by_tag(&fx, "span");
+        let root = wrapper_for(&mut fx, a);
+        let doc = doc_val(&fx);
+        let walker = call(&mut fx, doc, "createTreeWalker", &[root, Value::Undefined])
+            .expect("document.createTreeWalker");
+        let Value::Object(wo) = walker else {
+            panic!("factory must return an object");
+        };
+        let Value::Object(co) = ctor_val(&fx, "TreeWalker") else {
+            panic!("TreeWalker constructor installed");
+        };
+        let proto = fx
+            .heap
+            .get_property(co, Wtf8::from_str("prototype"))
+            .expect("prototype")
+            .value;
+        assert_eq!(
+            fx.heap.get(wo).prototype,
+            proto,
+            "factory walkers are instanceof TreeWalker"
+        );
+        assert_eq!(get(&mut fx, walker, "root").unwrap(), root);
+        assert_eq!(
+            call(&mut fx, walker, "nextNode", &[]).unwrap(),
+            wrapper_for(&mut fx, b),
+        );
+    }
+
+    #[test]
+    fn document_create_node_iterator_factory_advances_in_document_order() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        let b = node_by_tag(&fx, "span");
+        let root = wrapper_for(&mut fx, a);
+        let doc = doc_val(&fx);
+        let it = call(
+            &mut fx,
+            doc,
+            "createNodeIterator",
+            &[root, Value::Undefined],
+        )
+        .expect("document.createNodeIterator");
+        // The first step of a fresh iterator is the root itself.
+        assert_eq!(
+            call(&mut fx, it, "nextNode", &[]).unwrap(),
+            root,
+            "fresh iterator yields its root first"
+        );
+        assert_eq!(
+            call(&mut fx, it, "nextNode", &[]).unwrap(),
+            wrapper_for(&mut fx, b),
+        );
+    }
+
+    #[test]
+    fn document_factory_honors_what_to_show_and_filter() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        let b = node_by_tag(&fx, "span");
+        let root = wrapper_for(&mut fx, a);
+        let filter = filter_object(&mut fx, Value::Int(FILTER_ACCEPT));
+        let options = opts(
+            &mut fx,
+            &[
+                ("whatToShow", Value::Float(SHOW_ELEMENT as f64)),
+                ("filter", filter),
+            ],
+        );
+        let doc = doc_val(&fx);
+        let walker =
+            call(&mut fx, doc, "createTreeWalker", &[root, options]).expect("factory with options");
+        assert_eq!(
+            get(&mut fx, walker, "whatToShow").unwrap(),
+            Value::Float(SHOW_ELEMENT as f64)
+        );
+        assert_eq!(
+            call(&mut fx, walker, "nextNode", &[]).unwrap(),
+            wrapper_for(&mut fx, b),
+            "element-only mask yields span#b (the text child of span is masked out)"
+        );
+        let em = node_by_tag(&fx, "em");
+        assert_eq!(
+            call(&mut fx, walker, "nextNode", &[]).unwrap(),
+            wrapper_for(&mut fx, em),
         );
     }
 }
