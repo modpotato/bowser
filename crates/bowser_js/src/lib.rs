@@ -89,6 +89,9 @@ mod bindings_custom_el;
 /// document and hands back descriptor objects reading from it (see
 /// `bindings_dom_parse`).
 mod bindings_dom_parse;
+/// `DataTransfer`/`DataTransferItem(List)`: the HTML drag data store
+/// (see `bindings_dtl`).
+mod bindings_dtl;
 /// `TextEncoder`/`TextDecoder` per the WHATWG Encoding Standard, installed
 /// on the page global next to the URL bindings.
 mod bindings_encoding;
@@ -96,6 +99,9 @@ mod bindings_encoding;
 /// object shape the DOM event machinery already uses
 /// (see `bindings_event`).
 mod bindings_event;
+/// `EventSource` (server-sent events) client with worker-backed streaming
+/// delivery (see `bindings_eventsource`).
+mod bindings_eventsource;
 /// `File` and `FileReader`: blob-backed file objects and async reads.
 mod bindings_file;
 /// Web `FormData`: name/value pairs, copy-on-construct form walks,

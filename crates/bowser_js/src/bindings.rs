@@ -564,6 +564,10 @@ pub fn remove_context(id: ContextId) {
     // XMLHttpRequest hosts: pending timers are cancelled and completed
     // responses dropped (see `bindings_xhr`).
     crate::bindings_xhr::remove_xhr_context(id);
+    // EventSource worker/queue hosts (see `bindings_eventsource`).
+    crate::bindings_eventsource::remove_eventsource_context(id);
+    // Drag data stores (see `bindings_dtl`).
+    crate::bindings_dtl::remove_dtl_context(id);
     // AbortSignal hosts and their pending timeout signals (see
     // `bindings_abort`).
     crate::bindings_abort::remove_abort_context(id);
@@ -6012,6 +6016,17 @@ fn install_web_apis_inner(
         apis.event_loop.clone(),
         apis.invoker.clone(),
     )?;
+    // `DataTransfer` drag data store (see `bindings_dtl`).
+    crate::bindings_dtl::install_dtl(heap, global, ContextId(id))?;
+    // `EventSource` (server-sent events) with worker-backed delivery
+    // (see `bindings_eventsource`).
+    crate::bindings_eventsource::install_eventsource(
+        heap,
+        global,
+        ContextId(id),
+        apis.event_loop.clone(),
+        apis.invoker.clone(),
+    )?;
     // `AbortController`/`AbortSignal` constructors (see `bindings_abort`).
     crate::bindings_abort::install_abort(
         heap,
@@ -6432,6 +6447,10 @@ impl<'a> BindingRunner<'a> {
                     return true;
                 }
                 if crate::bindings_xhr::try_run_xhr_task(self.heap, ctx, task) {
+                    return true;
+                }
+                // EventSource stream deliveries (see `bindings_eventsource`).
+                if crate::bindings_eventsource::try_run_eventsource_task(self.heap, ctx, task) {
                     return true;
                 }
                 let cb = self
