@@ -25,6 +25,7 @@ mod propatom;
 mod selector;
 pub mod supports;
 mod token;
+pub mod typed_om;
 mod value;
 
 pub use cascade::{
@@ -49,6 +50,10 @@ pub use selector::{
 };
 pub use token::Token;
 pub use token::serialize_tokens;
+pub use typed_om::{
+    CssKeywordValue, CssStyleValue, CssUnitValue, CssUnparsedValue, TypedOmError, Unit,
+    UnitCategory, format_number, keyword_value, unit_value,
+};
 pub use value::{
     AttrData, BasicShape, CalcSizeBasis, ClipPath, Color, CounterData, CssValue, LengthUnit,
     RepeatMode, Shadow, ShapeRadius, StepPosition, TimingFunction, TransformContext,

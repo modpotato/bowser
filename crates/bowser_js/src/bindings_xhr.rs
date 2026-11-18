@@ -1103,10 +1103,15 @@ fn n_send(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeE
     let method = read_hidden_str(heap, inst, XHR_METHOD_KEY).unwrap_or_default();
     let url = read_hidden_str(heap, inst, XHR_URL_KEY).unwrap_or_default();
     let mut body = body_bytes(heap, args.first().copied().unwrap_or(Value::Undefined))?;
+    let mut body_content_type: Option<String> = None;
+    if let Some((_, ty)) = &body {
+        body_content_type = ty.clone();
+    }
     if matches!(method.as_str(), "GET" | "HEAD") {
         body = None;
+        body_content_type = None;
     }
-    if let Some(b) = &body
+    if let Some((b, _)) = &body
         && b.len() > MAX_REQUEST_BYTES
     {
         return Err(err_type(format!(
@@ -1116,8 +1121,13 @@ fn n_send(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeE
     // Header pairs, plus the spec's default Content-Type for the methods
     // that carry a body.
     let mut header_pairs = header_pairs_of(heap, inst);
-    let carries_body = matches!(method.as_str(), "POST" | "PUT" | "PATCH")
-        && body.as_ref().is_some_and(|b| !b.is_empty());
+    // Multipart bodies carry a load-bearing `boundary` parameter in
+    // `body_content_type`; a FormData body must get its Content-Type
+    // header regardless of the method (e.g. `send(fd)` after
+    // `open("DELETE", ...)`). Strings keep the spec's method gate.
+    let carries_body = (body_content_type.is_some()
+        || matches!(method.as_str(), "POST" | "PUT" | "PATCH"))
+        && body.as_ref().is_some_and(|(b, _)| !b.is_empty());
     if carries_body
         && !header_pairs
             .iter()
@@ -1125,7 +1135,7 @@ fn n_send(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeE
     {
         header_pairs.push((
             "Content-Type".to_string(),
-            "text/plain;charset=UTF-8".to_string(),
+            body_content_type.unwrap_or_else(|| "text/plain;charset=UTF-8".to_string()),
         ));
     }
     // Concurrency cap before any state lands.
@@ -1177,7 +1187,7 @@ fn n_send(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeE
         method,
         url,
         header_pairs,
-        body,
+        body.map(|(bytes, _)| bytes),
         Arc::clone(&cancel),
     );
     Ok(Value::Undefined)
@@ -1281,14 +1291,20 @@ fn header_pairs_of(heap: &Heap, inst: Gc<Object>) -> Vec<(String, String)> {
 /// byte span (clamped against a detached or shrunk buffer — the
 /// `getRandomValues` resolution discipline, never a read into freed
 /// bytes). `null`/`undefined` mean "no body".
-fn body_bytes(heap: &mut Heap, arg: Value) -> Result<Option<Vec<u8>>, NativeError> {
+type BodyBytes = (Vec<u8>, Option<String>);
+
+fn body_bytes(heap: &mut Heap, arg: Value) -> Result<Option<BodyBytes>, NativeError> {
     match arg {
         Value::Undefined | Value::Null => Ok(None),
-        Value::Str(s) => Ok(Some(s.as_wtf8().to_utf8_lossy().into_owned().into_bytes())),
+        Value::Str(s) => Ok(Some((
+            s.as_wtf8().to_utf8_lossy().into_owned().into_bytes(),
+            None,
+        ))),
         Value::Object(o) => match object_kind(o) {
-            ObjectKind::ArrayBuffer => Ok(Some(
+            ObjectKind::ArrayBuffer => Ok(Some((
                 heap.object_bytes(o).map(<[u8]>::to_vec).unwrap_or_default(),
-            )),
+                None,
+            ))),
             ObjectKind::TypedArrayView { .. } => {
                 let Some((buffer, byte_offset, len_elems, etype)) = typed_array_parts(heap, o)
                 else {
@@ -1303,15 +1319,24 @@ fn body_bytes(heap: &mut Heap, arg: Value) -> Result<Option<Vec<u8>>, NativeErro
                     .min(buf_len.saturating_sub(byte_offset)) as usize;
                 let start = byte_offset as usize;
                 let end = start + span;
-                Ok(Some(
+                Ok(Some((
                     heap.object_bytes(buffer)
                         .map(|b| b[start..end].to_vec())
                         .unwrap_or_default(),
+                    None,
+                )))
+            }
+            _ => {
+                // FormData: multipart/form-data through the sibling seam.
+                if let Some(r) = crate::bindings_form_data::multipart_body_of(heap, arg) {
+                    let body = r?;
+                    let ty = body.content_type();
+                    return Ok(Some((body.bytes, Some(ty))));
+                }
+                Err(err_type(
+                    "Failed to execute 'send' on 'XMLHttpRequest': The provided value is not of type '(ArrayBufferView or ArrayBuffer or string)'.",
                 ))
             }
-            _ => Err(err_type(
-                "Failed to execute 'send' on 'XMLHttpRequest': The provided value is not of type '(ArrayBufferView or ArrayBuffer or string)'.",
-            )),
         },
         _ => Err(err_type(
             "Failed to execute 'send' on 'XMLHttpRequest': The provided value is not of type '(ArrayBufferView or ArrayBuffer or string)'.",

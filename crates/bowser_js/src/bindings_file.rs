@@ -588,6 +588,26 @@ fn file_bytes_of(heap: &Heap, v: Value) -> Result<(u32, FileData), NativeError> 
     Ok((ctx, data))
 }
 
+/// The name of a real `File` instance, for sibling modules that need to
+/// name a part after it (`FormData`'s multipart serializer, whose spec
+/// default filename is the `File`'s `name`). `None` for anything that is
+/// not a `File` — a plain `Blob` has no name, and the caller decides the
+/// fallback (`"blob"`).
+///
+/// The name is read from this module's host table, never off the
+/// instance: `File.prototype.name` is an inherited getter, so a page can
+/// shadow it with a data property and the wire would carry the lie.
+pub(crate) fn file_name_of(heap: &Heap, v: Value) -> Option<String> {
+    let Value::Object(o) = v else {
+        return None;
+    };
+    let ctx = int_slot(heap, o, FILE_CTX_KEY).or_else(|| int_slot(heap, o, CTX_KEY))?;
+    let id = int_slot(heap, o, FILE_ID_KEY)?;
+    with_host(ctx, |h| h.files.get(&id).map(|d| d.name.clone()))
+        .ok()
+        .flatten()
+}
+
 /// schedule a read: reserve the pending slot, arm a zero-delay timer,
 /// then fire `loadstart` synchronously on the reader.
 fn begin_read(

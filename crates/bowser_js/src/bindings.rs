@@ -578,6 +578,13 @@ pub fn remove_context(id: ContextId) {
     crate::bindings_performance::remove_performance_context(id);
     // `XMLSerializer` prototypes (see `bindings_xml`).
     crate::bindings_xml::remove_xml_context(id);
+    // `customElements` registry and queued lifecycle callbacks (see
+    // `bindings_custom_el`).
+    crate::bindings_custom_el::remove_custom_el_context(id);
+    // Web Locks hosts and queued lock requests (see `bindings_web_locks`).
+    crate::bindings_web_locks::remove_web_locks_context(id);
+    // `CSS.escape` context state (stateless, see `bindings_css_escape`).
+    crate::bindings_css_escape::remove_css_escape_context(id);
     crate::bindings_storage::remove_storage_context(id);
     // Canvas 2D contexts the page created: drop the Rust-side state,
     // the paint-side node bindings, and the registry lists (the
@@ -6114,9 +6121,33 @@ fn install_web_apis_inner(
     // on the document wrapper (see the FontFace/FontFaceSet section).
     install_fonts(heap, global, doc_obj, &mut apis, id)?;
 
-    let _ = register_context(id, apis);
+    // The registry Rc is authoritative after registration; use it for
+    // installers that need the invoker/event loop below (the local `apis`
+    // was moved into the registry).
+    let registered = register_context(id, apis);
 
     let ctx = ContextId(id);
+    // These islands resolve the context registry at install time
+    // (`customElements` subscribes to DOM mutations), so they must be
+    // installed AFTER `register_context`.
+    // `CSS.escape`: adds `escape` to the parse shim's `CSS` namespace
+    // (see `bindings_css_escape`).
+    crate::bindings_css_escape::install_css_escape(heap, global, ctx)?;
+    // `customElements` registry + lifecycle callbacks (see `bindings_custom_el`).
+    crate::bindings_custom_el::install_custom_el(
+        heap,
+        global,
+        ctx,
+        registered.borrow().invoker.clone(),
+    )?;
+    // `navigator.locks` Web Locks API (see `bindings_web_locks`).
+    crate::bindings_web_locks::install_web_locks(
+        heap,
+        global,
+        ctx,
+        registered.borrow().event_loop.clone(),
+        registered.borrow().invoker.clone(),
+    )?;
     // Storage/history/`Response` extensions; the global already carries
     // the web API surface installed above.
     crate::bindings_storage::install_storage(heap, global, ctx)?;
@@ -6391,6 +6422,11 @@ impl<'a> BindingRunner<'a> {
                 // `FileReader` read completions ride the timer heap under
                 // their own id base (see `bindings_file`).
                 if crate::bindings_file::try_run_file_task(self.heap, ctx, task) {
+                    return true;
+                }
+                // Web Locks request deliveries ride the same timer
+                // heap (see `bindings_web_locks`).
+                if crate::bindings_web_locks::try_run_web_locks_task(self.heap, ctx, task) {
                     return true;
                 }
                 if crate::bindings_xhr::try_run_xhr_task(self.heap, ctx, task) {
@@ -6899,6 +6935,7 @@ pub fn pump_page_event_loop(vm: &mut Vm, ctx: u32) -> Vec<String> {
     // drained tasks: the spec's "notify mutation observers"
     // checkpoint (see `bindings_mutation_obs`).
     crate::bindings_mutation_obs::run_pending_mutation_callbacks(vm.heap_mut(), ContextId(ctx));
+    crate::bindings_custom_el::run_pending_custom_el_callbacks(vm.heap_mut(), ContextId(ctx));
     errors.append(&mut apis.borrow_mut().task_errors);
     errors
 }
@@ -6938,6 +6975,7 @@ pub fn pump_page_event_loop_with_budget(
     // checkpoint as the full pump, run even when the budget ran out
     // (queued records must not wait on unrelated pending tasks).
     crate::bindings_mutation_obs::run_pending_mutation_callbacks(vm.heap_mut(), ContextId(ctx));
+    crate::bindings_custom_el::run_pending_custom_el_callbacks(vm.heap_mut(), ContextId(ctx));
     errors.append(&mut apis.borrow_mut().task_errors);
     (errors, drained)
 }
@@ -6968,6 +7006,7 @@ pub fn drain_page_microtasks(vm: &mut Vm, ctx: u32) -> Vec<String> {
     // Mutation-observer flush at the between-scripts microtask
     // checkpoint (see `bindings_mutation_obs`).
     crate::bindings_mutation_obs::run_pending_mutation_callbacks(vm.heap_mut(), ContextId(ctx));
+    crate::bindings_custom_el::run_pending_custom_el_callbacks(vm.heap_mut(), ContextId(ctx));
     errors.append(&mut apis.borrow_mut().task_errors);
     errors
 }
@@ -18103,8 +18142,8 @@ type InitBody = Option<(Vec<u8>, Option<String>)>;
 /// Read the init `body` value into bytes per the brief's v1 policy:
 /// `Str` → UTF-8 bytes; typed-array view / `ArrayBuffer` → raw bytes;
 /// `Blob` → bytes from the blob host table (via the
-/// `bindings_blob` seam); `FormData` → not supported (explicit
-/// `TypeError`, Chrome-divergent but honest); absent / `null` /
+/// `bindings_blob` seam); `FormData` → `multipart/form-data` bytes
+/// through `bindings_form_data::multipart_body_of`; absent / `null` /
 /// `undefined` → no body. Also returns the blob's `type` for the
 /// default content-type decision (when the init sets none).
 fn parse_init_body(heap: &mut Heap, body_arg: Value) -> Result<InitBody, NativeError> {
@@ -18135,23 +18174,21 @@ fn parse_init_body(heap: &mut Heap, body_arg: Value) -> Result<InitBody, NativeE
                         let (bytes, ty) = r?;
                         return Ok(Some((bytes, ty)));
                     }
-                    // FormData: explicit unsupported (documented).
-                    if heap
-                        .get_property(o, Wtf8::from_str("\u{0}bowser:form-data:entries"))
-                        .is_some()
-                    {
-                        return Err(err_type(
-                            "fetch: FormData body is not supported (use a string, ArrayBuffer, or Blob)",
-                        ));
+                    // FormData: serialize to multipart/form-data through
+                    // the sibling module's seam (see `bindings_form_data`).
+                    if let Some(r) = crate::bindings_form_data::multipart_body_of(heap, body_arg) {
+                        let body = r?;
+                        let ty = body.content_type();
+                        return Ok(Some((body.bytes, Some(ty))));
                     }
                     Err(err_type(
-                        "fetch: body must be a string, ArrayBuffer, typed-array view, or Blob",
+                        "fetch: body must be a string, ArrayBuffer, typed-array view, Blob, or FormData",
                     ))
                 }
             }
         }
         _ => Err(err_type(
-            "fetch: body must be a string, ArrayBuffer, typed-array view, or Blob",
+            "fetch: body must be a string, ArrayBuffer, typed-array view, Blob, or FormData",
         )),
     }
 }
@@ -18242,11 +18279,12 @@ fn typed_array_bytes_of(heap: &Heap, v: Value) -> Result<Vec<u8>, NativeError> {
 /// * `headers`: a storage `Headers` instance (read via its frozen
 ///   snapshot) or a plain record object; duplicates combine with
 ///   `", "`; names validated as tokens, values as field-values.
-/// * `body`: `Str` / `ArrayBuffer` / typed-array view / `Blob`.
-///   `GET`/`HEAD` with a body throws `TypeError` (Chrome and the spec
-///   throw for a non-null body on a no-body method; a silent drop was
-///   a v1 divergence, removed). `FormData` throws `TypeError` (v1
-///   unsupported, message printed plainly). A detached `ArrayBuffer`
+/// * `body`: `Str` / `ArrayBuffer` / typed-array view / `Blob` /
+///   `FormData` (serialized as `multipart/form-data` through the
+///   `bindings_form_data` seam). `GET`/`HEAD` with a body throws
+///   `TypeError` (Chrome and the spec throw for a non-null body on a
+///   no-body method; a silent drop was a v1 divergence, removed).
+///   A detached `ArrayBuffer`
 ///   or view throws (Chrome's "The provided ArrayBuffer is
 ///   detached").
 /// * `signal`: an already-aborted signal rejects the returned promise

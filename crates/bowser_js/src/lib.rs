@@ -79,6 +79,12 @@ mod bindings_canvas;
 /// `crypto.getRandomValues`/`randomUUID`: CSPRNG-backed WebCrypto
 /// surface over `bowser_net::crypto` (see `bindings_crypto`).
 mod bindings_crypto;
+/// `CSS.escape`: serialize a string as a CSS identifier, added to the
+/// realm's existing `CSS` namespace object (see `bindings_css_escape`).
+mod bindings_css_escape;
+/// `customElements` registry and lifecycle callback delivery (see
+/// `bindings_custom_el`).
+mod bindings_custom_el;
 /// `DOMParser.parseFromString`: parses HTML into a detached
 /// document and hands back descriptor objects reading from it (see
 /// `bindings_dom_parse`).
@@ -150,6 +156,8 @@ mod bindings_treewalk;
 mod bindings_xhr;
 
 mod bindings_url;
+/// `navigator.locks` Web Locks API (see `bindings_web_locks`).
+mod bindings_web_locks;
 /// `XMLSerializer`: serialize a live DOM node back into XML syntax.
 mod bindings_xml;
 /// Clock-at-read CSS Transitions engine for discrete properties

@@ -2259,4 +2259,661 @@ mod tests {
             Value::Null
         );
     }
+    // -- acceptNode exceptions ------------------------------------------------
+
+    /// A `NodeFilter` object whose `acceptNode` is `f` (the
+    /// `filter_object` builder generalized: a plain `NativeFn` cannot
+    /// capture, so every behaviour-specific filter is a module-local fn).
+    fn filter_with(fx: &mut Fx, f: NativeFn) -> Value {
+        let obj = fx
+            .heap
+            .alloc_object(Object::new(ObjectKind::Ordinary))
+            .unwrap();
+        let acc = fx
+            .heap
+            .alloc_object(Object::new(ObjectKind::NativeFunction(f)))
+            .unwrap();
+        fx.heap
+            .define_property_str(obj, "acceptNode", Property::data(Value::Object(acc)))
+            .unwrap();
+        Value::Object(obj)
+    }
+
+    /// `(label, is_element)` for the node a wrapper targets: the
+    /// element's tag name, or a `#kind` label for everything else. The
+    /// test filters use it to log probes and to answer by node kind.
+    fn describe(heap: &mut Heap, wrapper: Value) -> (String, bool) {
+        let Value::Object(obj) = wrapper else {
+            return ("?".to_string(), false);
+        };
+        let Some(Value::Int(h)) = heap
+            .get_property(obj, Wtf8::from_str(NODE_HANDLE_KEY))
+            .map(|p| p.value)
+        else {
+            return ("?".to_string(), false);
+        };
+        let Ok(rc) = crate::bindings::apis_rc(heap, wrapper) else {
+            return ("?".to_string(), false);
+        };
+        let g = rc.borrow();
+        let Some(id) = g.node_of_handle(h as u32) else {
+            return ("?".to_string(), false);
+        };
+        let Ok(doc) = g.live_document() else {
+            return ("?".to_string(), false);
+        };
+        match doc.borrow().kind(id) {
+            NodeKind::Element(el) => (el.tag_name.as_str().to_string(), true),
+            NodeKind::Text(_) => ("#text".to_string(), false),
+            NodeKind::Comment(_) => ("#comment".to_string(), false),
+            NodeKind::Document => ("#document".to_string(), false),
+            NodeKind::DocumentType(_) => ("#doctype".to_string(), false),
+            NodeKind::DocumentFragment => ("#fragment".to_string(), false),
+            NodeKind::ProcessingInstruction { .. } => ("#pi".to_string(), false),
+        }
+    }
+
+    /// How the recording filter answers each probed node.
+    #[derive(Clone, Copy)]
+    enum ProbeRule {
+        /// `FILTER_ACCEPT` for every probe.
+        AcceptAll,
+        /// `FILTER_REJECT` for every element, `FILTER_ACCEPT` otherwise.
+        RejectElements,
+    }
+
+    thread_local! {
+        /// Every node label a recording filter was asked about, in order.
+        static PROBED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        /// The recording filter's current verdict rule.
+        static PROBE_RULE: RefCell<ProbeRule> = const { RefCell::new(ProbeRule::AcceptAll) };
+    }
+
+    fn recording_accept(
+        heap: &mut Heap,
+        _this: Value,
+        args: &[Value],
+    ) -> Result<Value, NativeError> {
+        let node = args.first().copied().unwrap_or(Value::Null);
+        let (label, is_element) = describe(heap, node);
+        PROBED.with(|p| p.borrow_mut().push(label));
+        let rule = PROBE_RULE.with(|r| *r.borrow());
+        Ok(Value::Int(match rule {
+            ProbeRule::AcceptAll => FILTER_ACCEPT,
+            ProbeRule::RejectElements if is_element => FILTER_REJECT,
+            ProbeRule::RejectElements => FILTER_ACCEPT,
+        }))
+    }
+
+    /// A `NodeFilter` that logs every node it is asked about (and starts
+    /// with an empty log, so a test can pin exactly what it saw).
+    fn recording_filter(fx: &mut Fx, rule: ProbeRule) -> Value {
+        PROBE_RULE.with(|r| *r.borrow_mut() = rule);
+        PROBED.with(|p| p.borrow_mut().clear());
+        filter_with(fx, recording_accept as NativeFn)
+    }
+
+    /// Take (and clear) the probe log.
+    fn probed() -> Vec<String> {
+        PROBED.with(|p| std::mem::take(&mut *p.borrow_mut()))
+    }
+
+    /// A filter that always throws (the filter-exception fixtures).
+    fn throwing_filter(fx: &mut Fx) -> Value {
+        fn boom(_heap: &mut Heap, _this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+            Err(NativeError::TypeError("filter boom".into()))
+        }
+        filter_with(fx, boom as NativeFn)
+    }
+
+    /// Accepts every node except text, where it throws — so a walk can be
+    /// driven into a mid-walk filter failure at a known position.
+    fn throw_on_text(heap: &mut Heap, _this: Value, args: &[Value]) -> Result<Value, NativeError> {
+        let (label, _) = describe(heap, args.first().copied().unwrap_or(Value::Null));
+        if label == "#text" {
+            Err(NativeError::TypeError("text probe boom".into()))
+        } else {
+            Ok(Value::Int(FILTER_ACCEPT))
+        }
+    }
+
+    #[test]
+    fn accept_node_error_propagates_and_position_stays_put() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        let f = throwing_filter(&mut fx);
+        let o = opts(&mut fx, &[("filter", f)]);
+        let w = new_treewalker(&mut fx, a, Some(o));
+        // The failure is a step error, not a silent skip: it surfaces
+        // verbatim and repeats for the same position.
+        for _ in 0..2 {
+            let err = call(&mut fx, w, "nextNode", &[]).unwrap_err();
+            assert!(
+                matches!(err, NativeError::TypeError(ref m) if m == "filter boom"),
+                "{err:?}"
+            );
+        }
+        assert_eq!(
+            get(&mut fx, w, "currentNode").expect("currentNode"),
+            wrapper_for(&mut fx, a),
+            "the failed probe must not move currentNode"
+        );
+        assert_eq!(
+            call(&mut fx, w, "previousNode", &[]).expect("previousNode"),
+            Value::Null,
+            "still at the root, so nothing precedes it"
+        );
+    }
+
+    #[test]
+    fn accept_node_jsthrown_value_keeps_its_identity() {
+        fn throw_value(
+            _heap: &mut Heap,
+            _this: Value,
+            _args: &[Value],
+        ) -> Result<Value, NativeError> {
+            Err(NativeError::JsThrown(Value::Int(7)))
+        }
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        // A JS-level throw crossing the native boundary must keep the
+        // thrown value so the VM can rethrow the original object.
+        let f = filter_with(&mut fx, throw_value as NativeFn);
+        let o = opts(&mut fx, &[("filter", f)]);
+        let w = new_treewalker(&mut fx, a, Some(o));
+        let err = call(&mut fx, w, "nextNode", &[]).unwrap_err();
+        assert!(
+            matches!(err, NativeError::JsThrown(Value::Int(7))),
+            "{err:?}"
+        );
+        // Same shape through the iterator's logical walk.
+        let f2 = filter_with(&mut fx, throw_value as NativeFn);
+        let o2 = opts(&mut fx, &[("filter", f2)]);
+        let it = new_iterator(&mut fx, a, Some(o2));
+        let err = call(&mut fx, it, "nextNode", &[]).unwrap_err();
+        assert!(
+            matches!(err, NativeError::JsThrown(Value::Int(7))),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn accept_node_removed_after_construction_fails_closed_and_recovers() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        let b = node_by_tag(&fx, "span");
+        let f = filter_object(&mut fx, Value::Int(FILTER_ACCEPT));
+        let Value::Object(fobj) = f else {
+            panic!("filter object")
+        };
+        let o = opts(&mut fx, &[("filter", f)]);
+        let w = new_treewalker(&mut fx, a, Some(o));
+        // `acceptNode` is re-read per probe (module docs): deleting it
+        // fails the step closed instead of silently accepting.
+        assert!(
+            fx.heap.delete_property(fobj, Wtf8::from_str("acceptNode")),
+            "acceptNode was an own property"
+        );
+        let err = call(&mut fx, w, "nextNode", &[]).unwrap_err();
+        assert!(
+            matches!(err, NativeError::TypeError(ref m)
+                if m.contains("member acceptNode is not callable")),
+            "{err:?}"
+        );
+        // Restoring a callable resumes the same walk from the same
+        // position: the failed probe moved nothing.
+        let acc = fx
+            .heap
+            .alloc_object(Object::new(ObjectKind::NativeFunction(
+                stub_accept as NativeFn,
+            )))
+            .unwrap();
+        fx.heap
+            .define_property_str(fobj, "acceptNode", Property::data(Value::Object(acc)))
+            .unwrap();
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("nextNode after repair"),
+            wrapper_for(&mut fx, b),
+            "the walk resumes at span#b"
+        );
+    }
+
+    #[test]
+    fn accept_node_replaced_with_a_non_callable_fails_closed() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        let b = node_by_tag(&fx, "span");
+        let f = filter_object(&mut fx, Value::Int(FILTER_ACCEPT));
+        let Value::Object(fobj) = f else {
+            panic!("filter object")
+        };
+        let o = opts(&mut fx, &[("filter", f)]);
+        let w = new_treewalker(&mut fx, a, Some(o));
+        fx.heap
+            .define_property_str(fobj, "acceptNode", Property::data(Value::Int(42)))
+            .unwrap();
+        let err = call(&mut fx, w, "nextNode", &[]).unwrap_err();
+        assert!(
+            matches!(err, NativeError::TypeError(ref m)
+                if m.contains("member acceptNode is not callable")),
+            "{err:?}"
+        );
+        // Not a "bad verdict" error: the callable check runs before the
+        // call, so a non-callable member cannot be stepped over.
+        assert_eq!(
+            get(&mut fx, w, "currentNode").expect("currentNode"),
+            wrapper_for(&mut fx, a)
+        );
+        let acc = fx
+            .heap
+            .alloc_object(Object::new(ObjectKind::NativeFunction(
+                stub_accept as NativeFn,
+            )))
+            .unwrap();
+        fx.heap
+            .define_property_str(fobj, "acceptNode", Property::data(Value::Object(acc)))
+            .unwrap();
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("nextNode after repair"),
+            wrapper_for(&mut fx, b)
+        );
+    }
+
+    #[test]
+    fn filter_throw_leaves_the_reference_and_cursor_where_they_were() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        let b = node_by_tag(&fx, "span");
+        // Iterator: the reference is parked by real steps, then a text
+        // probe throws — the reference must stay on span#b.
+        let f = filter_with(&mut fx, throw_on_text as NativeFn);
+        let o = opts(&mut fx, &[("filter", f)]);
+        let it = new_iterator(&mut fx, a, Some(o));
+        assert_eq!(
+            call(&mut fx, it, "nextNode", &[]).expect("root step"),
+            wrapper_for(&mut fx, a)
+        );
+        assert_eq!(
+            call(&mut fx, it, "nextNode", &[]).expect("span step"),
+            wrapper_for(&mut fx, b)
+        );
+        let err = call(&mut fx, it, "nextNode", &[]).unwrap_err();
+        assert!(
+            matches!(err, NativeError::TypeError(ref m) if m == "text probe boom"),
+            "{err:?}"
+        );
+        assert_eq!(
+            get(&mut fx, it, "referenceNode").expect("referenceNode"),
+            wrapper_for(&mut fx, b),
+            "the throwing step left the reference alone"
+        );
+        // Walker half: currentNode likewise stays on span#b.
+        let f2 = filter_with(&mut fx, throw_on_text as NativeFn);
+        let o2 = opts(&mut fx, &[("filter", f2)]);
+        let w = new_treewalker(&mut fx, a, Some(o2));
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("walker span step"),
+            wrapper_for(&mut fx, b)
+        );
+        let err = call(&mut fx, w, "nextNode", &[]).unwrap_err();
+        assert!(
+            matches!(err, NativeError::TypeError(ref m) if m == "text probe boom"),
+            "{err:?}"
+        );
+        assert_eq!(
+            get(&mut fx, w, "currentNode").expect("currentNode"),
+            wrapper_for(&mut fx, b)
+        );
+    }
+
+    // -- whatToShow vs filter ordering ---------------------------------------
+
+    #[test]
+    fn what_to_show_zero_never_reaches_the_filter() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        // The mask is consulted before the filter, so an empty mask means
+        // the user filter is never invoked at all.
+        let f = recording_filter(&mut fx, ProbeRule::AcceptAll);
+        let o = opts(&mut fx, &[("whatToShow", Value::Int(0)), ("filter", f)]);
+        let w = new_treewalker(&mut fx, a, Some(o));
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
+            Value::Null
+        );
+        assert!(probed().is_empty(), "mask 0 short-circuits the filter");
+        // The same ordering holds for the logical walk.
+        let f2 = recording_filter(&mut fx, ProbeRule::AcceptAll);
+        let o2 = opts(&mut fx, &[("whatToShow", Value::Int(0)), ("filter", f2)]);
+        let it = new_iterator(&mut fx, a, Some(o2));
+        assert_eq!(
+            call(&mut fx, it, "nextNode", &[]).expect("nextNode"),
+            Value::Null
+        );
+        assert!(probed().is_empty(), "same rule for the iterator");
+    }
+
+    #[test]
+    fn mask_is_applied_before_the_filter() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        let b = node_by_tag(&fx, "span");
+        let c = node_by_tag(&fx, "em");
+        let f = recording_filter(&mut fx, ProbeRule::AcceptAll);
+        let o = opts(
+            &mut fx,
+            &[
+                ("whatToShow", Value::Int(SHOW_ELEMENT as i32)),
+                ("filter", f),
+            ],
+        );
+        let w = new_treewalker(&mut fx, a, Some(o));
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
+            wrapper_for(&mut fx, b)
+        );
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
+            wrapper_for(&mut fx, c)
+        );
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
+            Value::Null
+        );
+        assert_eq!(
+            probed(),
+            vec!["span".to_string(), "em".to_string()],
+            "masked-out text/comment nodes are never shown to the filter"
+        );
+    }
+
+    #[test]
+    fn filter_accept_cannot_surface_a_masked_out_kind() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        let b = node_by_tag(&fx, "span");
+        let c = node_by_tag(&fx, "em");
+        let (b_text, c_text, tail) = {
+            let doc = fx.doc.borrow();
+            let b_text = doc.children(b)[0];
+            let c_text = doc.children(c)[0];
+            let tail = *doc
+                .children(a)
+                .iter()
+                .find(|n| matches!(doc.kind(**n), NodeKind::Text(_)))
+                .expect("tail text");
+            (b_text, c_text, tail)
+        };
+        // A filter that accepts everything cannot widen the mask: with
+        // SHOW_TEXT only text nodes surface.
+        let f = recording_filter(&mut fx, ProbeRule::AcceptAll);
+        let o = opts(
+            &mut fx,
+            &[("whatToShow", Value::Int(SHOW_TEXT as i32)), ("filter", f)],
+        );
+        let w = new_treewalker(&mut fx, a, Some(o));
+        for expect in [b_text, c_text, tail] {
+            assert_eq!(
+                call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
+                wrapper_for(&mut fx, expect),
+                "only text nodes are in view"
+            );
+        }
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
+            Value::Null
+        );
+        assert_eq!(
+            probed(),
+            vec![
+                "#text".to_string(),
+                "#text".to_string(),
+                "#text".to_string()
+            ],
+            "elements never reach the filter under SHOW_TEXT"
+        );
+    }
+
+    #[test]
+    fn a_masked_out_reject_cannot_prune_but_a_shown_one_does() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        let b = node_by_tag(&fx, "span");
+        let (b_text, tail) = {
+            let doc = fx.doc.borrow();
+            let b_text = doc.children(b)[0];
+            let tail = *doc
+                .children(a)
+                .iter()
+                .find(|n| matches!(doc.kind(**n), NodeKind::Text(_)))
+                .expect("tail text");
+            (b_text, tail)
+        };
+        // Under SHOW_TEXT span#b is invisible to the filter, so its
+        // reject-elements rule never runs: the text inside still surfaces
+        // (mask-failed nodes are transparent, they do not prune).
+        let f = recording_filter(&mut fx, ProbeRule::RejectElements);
+        let o = opts(
+            &mut fx,
+            &[("whatToShow", Value::Int(SHOW_TEXT as i32)), ("filter", f)],
+        );
+        let w = new_treewalker(&mut fx, a, Some(o));
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
+            wrapper_for(&mut fx, b_text),
+            "span#b is never probed, so its subtree cannot be pruned"
+        );
+        assert_eq!(probed(), vec!["#text".to_string()]);
+        // Widen the mask and the same rule does prune: span#b and em#c now
+        // reach the filter, are rejected, and their text leaves the walk
+        // (the tail text is the first acceptance past both subtrees).
+        let f2 = recording_filter(&mut fx, ProbeRule::RejectElements);
+        let o2 = opts(
+            &mut fx,
+            &[
+                ("whatToShow", Value::Int((SHOW_ELEMENT | SHOW_TEXT) as i32)),
+                ("filter", f2),
+            ],
+        );
+        let w2 = new_treewalker(&mut fx, a, Some(o2));
+        assert_eq!(
+            call(&mut fx, w2, "nextNode", &[]).expect("nextNode"),
+            wrapper_for(&mut fx, tail),
+            "both rejected subtrees were pruned"
+        );
+        assert_eq!(
+            probed(),
+            vec!["span".to_string(), "em".to_string(), "#text".to_string()],
+            "span/em are probed and pruned; their own text nodes never are"
+        );
+    }
+
+    // -- detached current recovery -------------------------------------------
+
+    #[test]
+    fn detached_current_makes_previous_node_null_rather_than_rewinding() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        let b = node_by_tag(&fx, "span");
+        let tail = {
+            let doc = fx.doc.borrow();
+            *doc.children(a)
+                .iter()
+                .find(|n| matches!(doc.kind(**n), NodeKind::Text(_)))
+                .expect("tail text")
+        };
+        let b_text = {
+            let doc = fx.doc.borrow();
+            doc.children(b)[0]
+        };
+        let w = new_treewalker(&mut fx, a, None);
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
+            wrapper_for(&mut fx, b)
+        );
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
+            wrapper_for(&mut fx, b_text)
+        );
+        fx.doc.borrow_mut().remove_child(a, b);
+        let back = call(&mut fx, w, "previousNode", &[]).expect("previousNode");
+        let tail_w = wrapper_for(&mut fx, tail);
+        assert_eq!(
+            back,
+            Value::Null,
+            "a detached current has nothing before it to walk back to"
+        );
+        assert_ne!(
+            back, tail_w,
+            "and the conservative arm does not rewind to the end of the tree"
+        );
+    }
+
+    #[test]
+    fn detached_current_makes_every_lateral_and_child_step_null() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        let b = node_by_tag(&fx, "span");
+        let w = new_treewalker(&mut fx, a, None);
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
+            wrapper_for(&mut fx, b)
+        );
+        let b_w = wrapper_for(&mut fx, b);
+        fx.doc.borrow_mut().remove_child(a, b);
+        for m in [
+            "nextSibling",
+            "previousSibling",
+            "firstChild",
+            "lastChild",
+            "parentNode",
+        ] {
+            assert_eq!(
+                call(&mut fx, w, m, &[]).expect(m),
+                Value::Null,
+                "{m} on a detached current"
+            );
+        }
+        // Those steps must not have moved the cursor either.
+        assert_eq!(
+            get(&mut fx, w, "currentNode").expect("currentNode"),
+            b_w,
+            "the current node never moved"
+        );
+    }
+
+    #[test]
+    fn detached_current_recovers_at_next_node_and_the_walk_continues() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        let b = node_by_tag(&fx, "span");
+        let c = node_by_tag(&fx, "em");
+        let (c_text, comment, tail) = {
+            let doc = fx.doc.borrow();
+            let c_text = doc.children(c)[0];
+            let comment = *doc
+                .children(a)
+                .iter()
+                .find(|n| matches!(doc.kind(**n), NodeKind::Comment(_)))
+                .expect("comment child");
+            let tail = *doc
+                .children(a)
+                .iter()
+                .find(|n| matches!(doc.kind(**n), NodeKind::Text(_)))
+                .expect("tail text");
+            (c_text, comment, tail)
+        };
+        let w = new_treewalker(&mut fx, a, None);
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
+            wrapper_for(&mut fx, b)
+        );
+        fx.doc.borrow_mut().remove_child(a, b);
+        // The recovery reseeds the scan past the root, so the detached
+        // subtree is skipped entirely and the rest of the walk is intact.
+        for expect in [c, c_text, comment, tail] {
+            assert_eq!(
+                call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
+                wrapper_for(&mut fx, expect),
+                "recovered walk order"
+            );
+        }
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn detached_iterator_reference_recovers_forward_but_never_backward() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        let b = node_by_tag(&fx, "span");
+        let c = node_by_tag(&fx, "em");
+        let it = new_iterator(&mut fx, a, None);
+        assert_eq!(
+            call(&mut fx, it, "nextNode", &[]).expect("root step"),
+            wrapper_for(&mut fx, a)
+        );
+        assert_eq!(
+            call(&mut fx, it, "nextNode", &[]).expect("span step"),
+            wrapper_for(&mut fx, b)
+        );
+        fx.doc.borrow_mut().remove_child(a, b);
+        assert_eq!(
+            call(&mut fx, it, "previousNode", &[]).expect("previousNode"),
+            Value::Null,
+            "no in-view reference to walk back from"
+        );
+        assert_eq!(
+            call(&mut fx, it, "nextNode", &[]).expect("nextNode"),
+            wrapper_for(&mut fx, c),
+            "the reference reseeds at the root"
+        );
+    }
+
+    #[test]
+    fn detached_root_still_walks_its_own_subtree() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        let body = node_by_tag(&fx, "body");
+        let b = node_by_tag(&fx, "span");
+        let b_text = {
+            let doc = fx.doc.borrow();
+            doc.children(b)[0]
+        };
+        let b_w = wrapper_for(&mut fx, b);
+        let w = new_treewalker(&mut fx, a, None);
+        // The view test is root-relative, not document-relative: a root
+        // that left the document still owns its subtree.
+        fx.doc.borrow_mut().remove_child(body, a);
+        assert_eq!(call(&mut fx, w, "nextNode", &[]).expect("nextNode"), b_w);
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
+            wrapper_for(&mut fx, b_text),
+            "and the walk keeps descending inside it"
+        );
+    }
+
+    #[test]
+    fn reparented_current_out_of_the_root_reseeds_at_the_root() {
+        let mut fx = setup(HTML);
+        let a = node_by_tag(&fx, "div");
+        let b = node_by_tag(&fx, "span");
+        let c = node_by_tag(&fx, "em");
+        let body = node_by_tag(&fx, "body");
+        let w = new_treewalker(&mut fx, a, None);
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
+            wrapper_for(&mut fx, b)
+        );
+        // Moving the current node elsewhere detaches it from the walker's
+        // root even though it stays in the document.
+        fx.doc.borrow_mut().append_child(body, b);
+        assert_eq!(
+            call(&mut fx, w, "nextNode", &[]).expect("nextNode"),
+            wrapper_for(&mut fx, c),
+            "the moved node is out of view, so the scan reseeds past the root"
+        );
+    }
 }

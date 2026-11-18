@@ -44,6 +44,29 @@
 //!
 //! All output lists are sorted (tests by id, subtests by name) so two runs
 //! of the same inputs always produce byte-identical output.
+//!
+//! # Grouped summary for a human on a terminal
+//!
+//! A flat list of four hundred ids is not triage. [`group_diff`] buckets the
+//! three *actionable* lists — `fixed`, `regressed`, `new_failing` — by
+//! directory prefix ([`prefix_of`], depth chosen by the caller), so a wave
+//! that broke `css/css-tables` shows up as one row instead of eighty.
+//! `new_passing` is not grouped: a newly green test asks for nothing.
+//!
+//! [`markdown_summary`] renders that as compact markdown (a count table plus
+//! one table per non-empty bucket) from a [`DiffSummary`] alone.
+//! [`markdown_diff`] takes the two runs instead and adds the two counts that
+//! need both input sets — `disappeared` and subtest flips. Neither prints a
+//! zero it did not compute: `markdown_summary` omits those rows entirely.
+//!
+//! Group row ids are capped at [`MAX_IDS_PER_GROUP`] with an "and N more"
+//! remainder; the count column always reports the true size. Cells are
+//! escaped for markdown (a `|` or a newline in a test id cannot forge a
+//! column or a row), because report documents are untrusted input.
+//!
+//! Both renderers are pure functions of their inputs, so the output is
+//! byte-stable across runs and safe to paste into a triage note or a PR
+//! comment.
 
 use std::collections::BTreeMap;
 
@@ -258,6 +281,303 @@ fn subtest_statuses(result: &HarnessResult) -> BTreeMap<&str, &SubtestStatus> {
         .iter()
         .map(|s| (s.name.as_str(), &s.status))
         .collect()
+}
+
+/// Path depth used by the CLI when it does not ask for another one.
+///
+/// One directory: `/css/css-transforms/x.html` groups under `/css`. A depth
+/// of 2 separates `/css/css-transforms` from `/css/css-tables`, which is the
+/// useful view when a wave is confined to one suite. Either is legitimate,
+/// so the depth is a caller decision and this is only the default the
+/// top-level triage table uses.
+pub const DEFAULT_PREFIX_DEPTH: usize = 1;
+
+/// How many member ids a markdown group row spells out before it stops
+/// enumerating and reports a remainder.
+///
+/// A bucket of four hundred new failures is not readable as a comma list,
+/// and the count plus the prefix is the actionable part; the ids are there
+/// only to give a human a starting point.
+pub const MAX_IDS_PER_GROUP: usize = 8;
+
+/// The directory prefix a test id belongs to, `depth` levels deep.
+///
+/// The last path segment is treated as the test file and never contributes
+/// to the prefix, so a test at the tree root (`/a.html`) groups under `/`
+/// and not under `/a.html`. Prefixes always get a leading `/`, so the two id
+/// spellings the parsers tolerate (`dom/a.html` and `/dom/a.html`) land in
+/// one group instead of splitting a run against itself. A `depth` of 0 is
+/// the whole-run bucket: every test groups under `/`.
+///
+/// Deeper than the tree is clamped rather than an error: `depth` 5 over
+/// `/css/css-transforms/x.html` is `/css/css-transforms`. Ids are otherwise
+/// read verbatim — nothing here normalizes or reorders the members.
+pub fn prefix_of(test_id: &str, depth: usize) -> String {
+    // Everything before the last slash is directory structure. An id ending
+    // in `/` is a directory-shaped id, so its own last segment is a
+    // directory too. No slash (or only a leading one) means the root.
+    let dirs = match test_id.rfind('/') {
+        Some(i) if test_id.ends_with('/') => &test_id[..i + 1],
+        Some(0) | None => "",
+        Some(i) => &test_id[..i],
+    };
+
+    let mut prefix = String::new();
+    let mut taken = 0;
+    for seg in dirs.split('/') {
+        // Leading and doubled slashes produce empty segments; they are not
+        // directory names and must not eat one level of `depth`.
+        if seg.is_empty() {
+            continue;
+        }
+        if taken == depth {
+            break;
+        }
+        prefix.push('/');
+        prefix.push_str(seg);
+        taken += 1;
+    }
+    if prefix.is_empty() {
+        // Spell the root like a path so it sorts and reads as one.
+        prefix.push('/');
+    }
+    prefix
+}
+
+/// Test ids sharing one directory prefix.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrefixGroup {
+    /// The shared prefix, always starting with `/`; `/` is the tree root.
+    pub prefix: String,
+    /// Member test ids, sorted.
+    pub tests: Vec<String>,
+}
+
+impl PrefixGroup {
+    /// How many tests are in the group.
+    pub fn len(&self) -> usize {
+        self.tests.len()
+    }
+
+    /// Whether the group has no members. Only reachable on a hand-built
+    /// value: [`group_by_prefix`] never emits an empty group.
+    pub fn is_empty(&self) -> bool {
+        self.tests.is_empty()
+    }
+}
+
+/// The three actionable buckets, grouped by test path prefix.
+///
+/// `new_passing` is deliberately absent: a newly green test calls for no
+/// action, so grouping it would lengthen the triage table without making it
+/// more useful. [`DiffSummary::total_changed`] still counts it and the
+/// markdown header still reports its size, so it cannot go unnoticed.
+///
+/// Groups are ordered by size, largest first, ties broken by prefix. That is
+/// the reading order for triage, and it is still deterministic, so two runs
+/// over the same inputs render byte-identically.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupedDiff {
+    /// Tests that went from failing to passing.
+    pub fixed: Vec<PrefixGroup>,
+    /// Tests that went from passing to failing.
+    pub regressed: Vec<PrefixGroup>,
+    /// Tests absent from the baseline that fail now.
+    pub new_failing: Vec<PrefixGroup>,
+}
+
+impl GroupedDiff {
+    /// Whether none of the three buckets has any test.
+    pub fn is_empty(&self) -> bool {
+        self.fixed.is_empty() && self.regressed.is_empty() && self.new_failing.is_empty()
+    }
+
+    /// Total tests across the three grouped buckets. Equal to the sum of the
+    /// corresponding [`DiffSummary`] lists, and so always less than
+    /// [`DiffSummary::total_changed`] whenever anything new is passing.
+    pub fn total_tests(&self) -> usize {
+        self.fixed
+            .iter()
+            .chain(&self.regressed)
+            .chain(&self.new_failing)
+            .map(PrefixGroup::len)
+            .sum()
+    }
+}
+
+/// Group `ids` by [`prefix_of`] at `depth`.
+///
+/// Groups come back largest first (ties by prefix) with each group's ids
+/// sorted, so the result depends only on the set of ids, never on their
+/// order or on how the caller assembled them.
+pub fn group_by_prefix(ids: &[String], depth: usize) -> Vec<PrefixGroup> {
+    let mut by_prefix: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for id in ids {
+        by_prefix
+            .entry(prefix_of(id, depth))
+            .or_default()
+            .push(id.clone());
+    }
+
+    let mut groups: Vec<PrefixGroup> = by_prefix
+        .into_iter()
+        .map(|(prefix, mut tests)| {
+            tests.sort();
+            PrefixGroup { prefix, tests }
+        })
+        .collect();
+    // Total order: sizes differ and break the tie, or prefixes differ and
+    // sort — no two groups share a prefix, so this never leaves two rows
+    // interchangeable.
+    groups.sort_by(|a, b| {
+        b.tests
+            .len()
+            .cmp(&a.tests.len())
+            .then_with(|| a.prefix.cmp(&b.prefix))
+    });
+    groups
+}
+
+/// Group the three actionable buckets of `diff` by test path prefix.
+pub fn group_diff(diff: &DiffSummary, depth: usize) -> GroupedDiff {
+    GroupedDiff {
+        fixed: group_by_prefix(&diff.fixed, depth),
+        regressed: group_by_prefix(&diff.regressed, depth),
+        new_failing: group_by_prefix(&diff.new_failing, depth),
+    }
+}
+
+/// Render `diff` as compact markdown: a count table, then one table per
+/// non-empty actionable bucket grouped by path prefix.
+///
+/// The output ends with a single newline, so a CLI can hand it straight to
+/// `print!`. Counts cover all four buckets; `disappeared` and subtest flips
+/// are not knowable from a [`DiffSummary`] alone, so they are absent here
+/// and only appear in [`markdown_diff`].
+pub fn markdown_summary(diff: &DiffSummary, depth: usize) -> String {
+    render_markdown(diff, depth, None, None)
+}
+
+/// Render a full comparison of two runs as compact markdown, including the
+/// `disappeared` and subtest-flip counts that need both runs.
+///
+/// Everything else matches [`markdown_summary`], including the grouping: same
+/// `depth` in, same tables out for the shared part.
+pub fn markdown_diff(baseline: &ReportSet, current: &ReportSet, depth: usize) -> String {
+    let diff = diff_reports(baseline, current);
+    let gone = disappeared(baseline, current).len();
+    let flips = subtest_deltas(baseline, current).len();
+    render_markdown(&diff, depth, Some(gone), Some(flips))
+}
+
+fn render_markdown(
+    diff: &DiffSummary,
+    depth: usize,
+    gone: Option<usize>,
+    flips: Option<usize>,
+) -> String {
+    let grouped = group_diff(diff, depth);
+    let mut out = String::from("## WPT diff summary\n\n| bucket | tests |\n| --- | ---: |\n");
+    for (label, count) in [
+        ("fixed", diff.fixed.len()),
+        ("regressed", diff.regressed.len()),
+        ("new-failing", diff.new_failing.len()),
+        ("new-passing", diff.new_passing.len()),
+    ] {
+        out.push_str(&format!("| {label} | {count} |\n"));
+    }
+    // Only the caller that had both runs can say these two; printing a zero
+    // it never computed would be a lie.
+    for (label, count) in [("disappeared", gone), ("subtest flips", flips)] {
+        if let Some(count) = count {
+            out.push_str(&format!("| {label} | {count} |\n"));
+        }
+    }
+
+    let mut any = false;
+    for (title, groups) in [
+        ("fixed", &grouped.fixed),
+        ("regressed", &grouped.regressed),
+        ("new-failing", &grouped.new_failing),
+    ] {
+        if groups.is_empty() {
+            continue;
+        }
+        any = true;
+        let tests: usize = groups.iter().map(PrefixGroup::len).sum();
+        out.push_str(&format!(
+            "\n### {title} ({tests} {} in {} {})\n\n\
+             | prefix | tests | ids |\n| --- | ---: | --- |\n",
+            if tests == 1 { "test" } else { "tests" },
+            groups.len(),
+            if groups.len() == 1 { "group" } else { "groups" },
+        ));
+        for group in groups {
+            out.push_str(&format!(
+                "| {} | {} | {} |\n",
+                code_or_plain(&group.prefix),
+                group.len(),
+                ids_cell(&group.tests),
+            ));
+        }
+    }
+    if !any {
+        out.push_str("\nNo fixed, regressed, or new-failing tests.\n");
+    }
+    out
+}
+
+/// The `ids` cell of a group row: at most [`MAX_IDS_PER_GROUP`] ids, with a
+/// remainder when the group is larger.
+fn ids_cell(tests: &[String]) -> String {
+    let shown = tests.len().min(MAX_IDS_PER_GROUP);
+    let mut cell = String::new();
+    for (i, id) in tests[..shown].iter().enumerate() {
+        if i > 0 {
+            cell.push_str(", ");
+        }
+        cell.push_str(&md_cell(id));
+    }
+    if tests.len() > shown {
+        cell.push_str(&format!(" and {} more", tests.len() - shown));
+    }
+    cell
+}
+
+/// Render `s` as a markdown code span when that is safe, and as a plainly
+/// escaped cell otherwise.
+///
+/// A code span reads better for a path, but a backtick inside the value
+/// would close the span early and leave the rest of the cell (including a
+/// `|`, once unescaped) to be read as markdown, so those values fall back to
+/// [`md_cell`].
+fn code_or_plain(s: &str) -> String {
+    if s.contains('`') {
+        md_cell(s)
+    } else {
+        format!("`{}`", md_cell(s))
+    }
+}
+
+/// Make `s` safe for one markdown table cell.
+///
+/// Test ids come from report documents, so they are attacker-shaped input as
+/// far as this renderer is concerned: an unescaped `|` would open a new
+/// column and a newline would break the row (and could forge a following
+/// row). Control characters have no readable form in a cell and become the
+/// replacement character.
+fn md_cell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '|' => out.push_str("\\|"),
+            '\\' => out.push_str("\\\\"),
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if c.is_control() => out.push('\u{FFFD}'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -616,5 +936,283 @@ mod tests {
         );
         // The other direction lists nothing.
         assert!(disappeared(&ReportSet::new(), &base).is_empty());
+    }
+
+    // ---- grouped / markdown summary ------------------------------------
+    //
+    // The fixtures above build runs out of native report documents, so
+    // these tests exercise the same parse path production does rather than
+    // hand-built `ReportSet`s wherever the shape allows it.
+
+    #[test]
+    fn prefix_of_walks_directory_levels() {
+        let id = "/css/css-transforms/2d-rotate-001.html";
+        assert_eq!(prefix_of(id, 0), "/");
+        assert_eq!(prefix_of(id, 1), "/css");
+        assert_eq!(prefix_of(id, 2), "/css/css-transforms");
+        // The final segment is the test file, never an extra level.
+        assert_eq!(prefix_of(id, 3), "/css/css-transforms");
+        assert_eq!(prefix_of(id, 99), "/css/css-transforms");
+        // A test at the tree root has no directory at all.
+        assert_eq!(prefix_of("/a.html", 1), "/");
+        assert_eq!(prefix_of("a.html", 1), "/");
+    }
+
+    #[test]
+    fn prefix_of_is_spelling_and_shape_robust() {
+        // The parsers tolerate both id spellings; the grouping must not
+        // split a run against itself over a leading slash.
+        assert_eq!(prefix_of("/dom/a.html", 1), prefix_of("dom/a.html", 1));
+        // A directory-shaped id: its own last segment is a directory.
+        assert_eq!(prefix_of("/dom/sub/", 2), "/dom/sub");
+        assert_eq!(prefix_of("/dom/sub/", 3), "/dom/sub");
+        // Doubled slash is not an empty directory level eating `depth`.
+        assert_eq!(prefix_of("/dom//a.html", 1), "/dom");
+        assert_eq!(DEFAULT_PREFIX_DEPTH, 1);
+    }
+
+    #[test]
+    fn groups_order_by_size_then_prefix() {
+        let ids: Vec<String> = [
+            "/svg/a.html",
+            "/css/a.html",
+            "/css/b.html",
+            "/dom/a.html",
+            "/dom/b.html",
+            "/css/c.html",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+
+        let groups = group_by_prefix(&ids, 1);
+        let prefixes: Vec<&str> = groups.iter().map(|g| g.prefix.as_str()).collect();
+        // Two groups of three (ties by prefix), then the lone test.
+        assert_eq!(prefixes, vec!["/css", "/dom", "/svg"]);
+        assert_eq!(groups[0].len(), 3);
+        assert_eq!(
+            groups[0].tests,
+            vec!["/css/a.html", "/css/b.html", "/css/c.html"]
+        );
+        assert_eq!(groups[2].len(), 1);
+        assert!(!groups[0].is_empty());
+        assert_eq!(PrefixGroup::default().len(), 0);
+        assert!(PrefixGroup::default().is_empty());
+    }
+
+    #[test]
+    fn grouping_is_independent_of_input_order() {
+        let forward = ["/css/a.html", "/dom/a.html", "/css/b.html", "/svg/a.html"];
+        let mut backward = forward;
+        backward.reverse();
+        let to_ids = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>();
+
+        assert_eq!(
+            group_by_prefix(&to_ids(&forward), 1),
+            group_by_prefix(&to_ids(&backward), 1)
+        );
+    }
+
+    #[test]
+    fn empty_diff_groups_and_renders_cleanly() {
+        let diff = DiffSummary::default();
+        let grouped = group_diff(&diff, 1);
+        assert!(grouped.is_empty());
+        assert_eq!(grouped.total_tests(), 0);
+
+        let md = markdown_summary(&diff, 1);
+        assert!(md.starts_with("## WPT diff summary\n"));
+        assert!(md.contains("| fixed | 0 |\n"));
+        assert!(md.contains("No fixed, regressed, or new-failing tests.\n"));
+        // A single trailing newline: a CLI can `print!` it directly.
+        assert!(md.ends_with("tests.\n"));
+        assert!(!md.ends_with("\n\n"));
+    }
+
+    #[test]
+    fn markdown_summary_pins_the_table_shape() {
+        let base = set(&[report("/dom/a.html", "OK", &[("one", "FAIL")])]);
+        let cur = set(&[report("/dom/a.html", "OK", &[])]);
+
+        assert_eq!(
+            markdown_summary(&diff_reports(&base, &cur), 1),
+            "## WPT diff summary\n\n\
+             | bucket | tests |\n\
+             | --- | ---: |\n\
+             | fixed | 1 |\n\
+             | regressed | 0 |\n\
+             | new-failing | 0 |\n\
+             | new-passing | 0 |\n\
+             \n\
+             ### fixed (1 test in 1 group)\n\
+             \n\
+             | prefix | tests | ids |\n\
+             | --- | ---: | --- |\n\
+             | `/dom` | 1 | /dom/a.html |\n"
+        );
+    }
+
+    #[test]
+    fn grouped_buckets_cover_exactly_the_three_actionable_lists() {
+        let base = set(&[
+            report("/fixed/a.html", "OK", &[("one", "FAIL")]),
+            report("/regressed/a.html", "OK", &[("one", "PASS")]),
+            report("/stable/a.html", "OK", &[("one", "PASS")]),
+        ]);
+        let cur = set(&[
+            report("/fixed/a.html", "OK", &[("one", "PASS")]),
+            report("/regressed/a.html", "OK", &[("one", "FAIL")]),
+            report("/stable/a.html", "OK", &[("one", "PASS")]),
+            report("/newfail/a.html", "OK", &[("one", "FAIL")]),
+            report("/newpass/a.html", "OK", &[]),
+        ]);
+
+        let diff = diff_reports(&base, &cur);
+        let grouped = group_diff(&diff, 1);
+        let prefixes = |groups: &[PrefixGroup]| -> Vec<String> {
+            groups.iter().map(|g| g.prefix.clone()).collect()
+        };
+        assert_eq!(prefixes(&grouped.fixed), vec!["/fixed"]);
+        assert_eq!(prefixes(&grouped.regressed), vec!["/regressed"]);
+        assert_eq!(prefixes(&grouped.new_failing), vec!["/newfail"]);
+        // new-passing is counted by the summary but never grouped.
+        assert_eq!(diff.new_passing, vec!["/newpass/a.html"]);
+        assert_eq!(grouped.total_tests(), 3);
+        assert_eq!(diff.total_changed(), 4);
+    }
+
+    #[test]
+    fn markdown_summary_omits_counts_it_cannot_know() {
+        // `disappeared` and subtest flips need both runs, which a bare
+        // `DiffSummary` no longer has: printing a zero would be a lie.
+        let diff = DiffSummary {
+            fixed: vec!["/css/a.html".into()],
+            ..DiffSummary::default()
+        };
+        let md = markdown_summary(&diff, 1);
+        assert!(!md.contains("disappeared"));
+        assert!(!md.contains("subtest flips"));
+    }
+
+    #[test]
+    fn markdown_diff_reports_disappeared_and_subtest_flips() {
+        let base = set(&[
+            report("/css/a.html", "OK", &[("one", "FAIL")]),
+            report("/gone.html", "OK", &[("one", "PASS")]),
+        ]);
+        let cur = set(&[report("/css/a.html", "OK", &[("one", "PASS")])]);
+
+        let md = markdown_diff(&base, &cur, 1);
+        assert!(md.contains("| disappeared | 1 |\n"));
+        assert!(md.contains("| subtest flips | 1 |\n"));
+        assert!(md.contains("| fixed | 1 |\n"));
+        // The shared part matches the summary renderer exactly.
+        let diff = diff_reports(&base, &cur);
+        let summary = markdown_summary(&diff, 1);
+        for line in summary.lines() {
+            assert!(md.contains(line), "markdown_diff lost line {line:?}");
+        }
+        // A clean run lists no disappeared tests at all.
+        let clean = markdown_diff(&cur, &cur, 1);
+        assert!(clean.contains("| disappeared | 0 |\n"));
+        assert!(clean.contains("| subtest flips | 0 |\n"));
+    }
+
+    #[test]
+    fn markdown_escapes_hostile_ids() {
+        // Test ids are report input: a pipe would open a new column and a
+        // newline would forge a following row.
+        let diff = DiffSummary {
+            regressed: vec![
+                "/a|b.html".into(),
+                "/tab\tnl\nc.html".into(),
+                "/bell\u{7}.html".into(),
+            ],
+            ..DiffSummary::default()
+        };
+        let md = markdown_summary(&diff, 1);
+        assert!(md.contains("/a\\|b.html"), "pipe unescaped: {md}");
+        assert!(md.contains("/tab nl c.html"), "control chars kept: {md}");
+        assert!(md.contains("/bell\u{FFFD}.html"), "bell kept: {md}");
+        // No cell ever emits a raw control character, so no row is forged
+        // and no tab-aligned column breaks.
+        for line in md.lines() {
+            assert!(!line.contains('\t'), "tab survived in {line:?}");
+            assert!(!line.contains('\u{7}'), "bell survived in {line:?}");
+        }
+        let rows: Vec<&str> = md.lines().filter(|l| l.starts_with('|')).collect();
+        assert!(rows.len() >= 5, "every row stayed one line: {rows:?}");
+    }
+
+    #[test]
+    fn prefix_cells_fall_back_when_a_backtick_would_close_the_span() {
+        // A directory can legitimately carry a backtick; a naive code span
+        // would close early and leak a raw `|` into the cell.
+        let diff = DiffSummary {
+            regressed: vec!["/we`ird/a|b.html".into()],
+            ..DiffSummary::default()
+        };
+        let md = markdown_summary(&diff, 1);
+        assert!(
+            md.contains("| /we`ird | 1 |"),
+            "expected the plain fallback: {md}"
+        );
+        assert!(!md.contains("`/we`ird`"), "span was closed early: {md}");
+        // The id cell never used a code span, so it was already escaped.
+        assert!(md.contains("/we`ird/a\\|b.html"), "id unescaped: {md}");
+        // A normal prefix still reads as a code span.
+        let plain = markdown_summary(
+            &DiffSummary {
+                regressed: vec!["/css/a.html".into()],
+                ..DiffSummary::default()
+            },
+            1,
+        );
+        assert!(plain.contains("| `/css` | 1 |"));
+    }
+
+    #[test]
+    fn long_groups_truncate_their_id_list() {
+        let over = MAX_IDS_PER_GROUP + 2;
+        let ids: Vec<String> = (0..over).map(|i| format!("/css/t{i:02}.html")).collect();
+        let diff = DiffSummary {
+            new_failing: ids.clone(),
+            ..DiffSummary::default()
+        };
+
+        let grouped = group_diff(&diff, 1);
+        assert_eq!(grouped.new_failing.len(), 1);
+        assert_eq!(grouped.new_failing[0].len(), over);
+
+        let md = markdown_summary(&diff, 1);
+        assert!(md.contains(&format!(" and {} more |", over - MAX_IDS_PER_GROUP)));
+        // The last two ids are the ones dropped from the cell.
+        assert!(!md.contains("t08.html"));
+        assert!(!md.contains("t09.html"));
+        assert!(md.contains("t07.html"));
+        // The count column still reports the whole group.
+        assert!(md.contains(&format!("| `/css` | {over} |")));
+    }
+
+    #[test]
+    fn markdown_output_is_byte_identical_across_insertion_orders() {
+        let forward = [
+            report("/css/a.html", "OK", &[("one", "FAIL")]),
+            report("/dom/b.html", "OK", &[("one", "PASS")]),
+            report("/svg/c.html", "OK", &[]),
+        ];
+        let mut backward = forward.clone();
+        backward.reverse();
+
+        let base = set(&[report("/css/a.html", "OK", &[("one", "PASS")])]);
+        let a = markdown_diff(&base, &set(&forward), 1);
+        let b = markdown_diff(&base, &set(&backward), 1);
+        assert_eq!(a, b);
+        // Depth only changes the grouping, never the counts.
+        let shallow = markdown_diff(&base, &set(&forward), 1);
+        let deep = markdown_diff(&base, &set(&forward), 2);
+        assert!(shallow.contains("| regressed | 1 |\n"));
+        assert!(deep.contains("| regressed | 1 |\n"));
+        assert_eq!(shallow, a);
     }
 }

@@ -4,9 +4,11 @@
 //! reports every test as a driver failure. That is expected: the point right
 //! now is manifest handling, filtering, and report plumbing.
 //!
-//! `--diff BASE CUR` is the other mode: compare two saved report
-//! files and print what changed between them (tests fixed,
-//! regressed, or newly failing, plus per-subtest greenness flips).
+//! `diff BASE CUR` and its older spelling `--diff BASE CUR` are the other
+//! mode: compare two saved report files and print what changed between them
+//! (tests fixed, regressed, or newly failing, plus per-subtest greenness
+//! flips). Both run the same comparison; `diff` writes a Markdown document
+//! for an issue or a CI summary, `--diff` writes a plain-text summary.
 //! Exit status is 0 when nothing regressed, 1 when a test regressed
 //! or is newly failing, 2 on a usage, IO, or parse error.
 //!
@@ -14,6 +16,7 @@
 //! bowser-wpt-run --wpt-root ../wpt --list --kind testharness --include dom/
 //! bowser-wpt-run --manifest ../wpt/MANIFEST.json --include css/
 //! bowser-wpt-run --diff old-report.json new-report.json
+//! bowser-wpt-run diff old-report.json new-report.json
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -27,14 +30,34 @@ use bowser_wpt::report_diff::{
 use bowser_wpt::results::{HarnessResult, parse_wptreport};
 use bowser_wpt::runner::{RunConfig, Runner};
 
+/// Which rendering of the same comparison a diff invocation asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffMode {
+    /// `--diff`: the plain-text summary.
+    Human,
+    /// `diff`: a Markdown document.
+    Markdown,
+}
+
+impl DiffMode {
+    /// The flag or subcommand name, for error messages.
+    fn label(self) -> &'static str {
+        match self {
+            DiffMode::Human => "--diff",
+            DiffMode::Markdown => "diff",
+        }
+    }
+}
+
 fn usage() -> ! {
     eprintln!(
-        "usage: bowser-wpt-run (--diff BASE CUR | --wpt-root DIR | --manifest FILE) [options]\n\
+        "usage: bowser-wpt-run (diff BASE CUR | --diff BASE CUR | --wpt-root DIR | --manifest FILE) [options]\n\
          \n\
          modes:\n  \
-         --diff BASE CUR     compare two report files and print what changed\n  \
-                             (exit: 0 = no regressions, 1 = regressions or\n  \
-                             new failures, 2 = usage or IO error)\n\
+         diff BASE CUR       compare two report files and print a Markdown report\n  \
+         --diff BASE CUR     compare two report files and print a plain-text summary\n  \
+                             (both take the same exit codes: 0 = no regressions,\n  \
+                             1 = regressions or new failures, 2 = usage or IO error)\n\
          \n\
          options (manifest mode)\n  \
          --list               print \"<id> <kind>\" for every selected test and exit\n  \
@@ -91,6 +114,49 @@ fn load_report(path: &Path) -> Result<LoadedReport, String> {
             path.display()
         )),
     }
+}
+
+/// Both loaded runs plus the three computed views of their delta.
+///
+/// [`compare`] builds this once and both output modes render it, so the
+/// plain summary and the Markdown report cannot disagree about what
+/// changed — they differ only in how the change is written down.
+#[derive(Debug)]
+struct Comparison {
+    base: LoadedReport,
+    cur: LoadedReport,
+    diff: DiffSummary,
+    gone: Vec<String>,
+    flips: Vec<SubtestDelta>,
+}
+
+/// Load both report files and compute every view of the delta.
+///
+/// Warnings about malformed wptreport entries go to stderr: they explain
+/// why a test looks absent, and neither output mode has a natural place
+/// for that caveat in its body.
+fn compare(base_path: &Path, cur_path: &Path) -> Result<Comparison, String> {
+    let base = load_report(base_path)?;
+    let cur = load_report(cur_path)?;
+    for (path, run) in [(base_path, &base), (cur_path, &cur)] {
+        if run.skipped_entries > 0 {
+            eprintln!(
+                "warning: {}: skipped {} malformed wptreport entries; they take no part in the comparison",
+                path.display(),
+                run.skipped_entries
+            );
+        }
+    }
+    let diff = diff_reports(&base.set, &cur.set);
+    let gone = disappeared(&base.set, &cur.set);
+    let flips = subtest_deltas(&base.set, &cur.set);
+    Ok(Comparison {
+        base,
+        cur,
+        diff,
+        gone,
+        flips,
+    })
 }
 
 /// The count rows of the human summary.
@@ -172,40 +238,158 @@ fn verdict_line(diff: &DiffSummary) -> String {
     }
 }
 
-/// Compare two report files and print the human summary.
+/// Stands in for the body of a section with no entries.
+const MD_EMPTY: &str = "_none_";
+
+/// Wrap `text` in a backtick code span that survives embedded backticks.
 ///
-/// Exit codes: 0 when nothing regressed, 1 when a test regressed or is
-/// newly failing, 2 when a file cannot be read or parsed. Both files
-/// are parsed before the first line of output, so a broken input
-/// never yields a half-printed verdict.
-fn run_diff(base_path: &Path, cur_path: &Path) -> i32 {
-    let base = match load_report(base_path) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("{e}");
-            return 2;
-        }
-    };
-    let cur = match load_report(cur_path) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("{e}");
-            return 2;
-        }
-    };
-    for (path, run) in [(base_path, &base), (cur_path, &cur)] {
-        if run.skipped_entries > 0 {
-            eprintln!(
-                "warning: {}: skipped {} malformed wptreport entries; they take no part in the comparison",
-                path.display(),
-                run.skipped_entries
-            );
+/// A run of `n` backticks inside the text needs a fence of at least
+/// `n + 1`, and CommonMark wants the padding spaces when the text itself
+/// starts or ends with a backtick.
+fn code_span(text: &str) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in text.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
         }
     }
+    let fence = "`".repeat(longest + 1);
+    if text.starts_with('`') || text.ends_with('`') {
+        format!("{fence} {text} {fence}")
+    } else {
+        format!("{fence}{text}{fence}")
+    }
+}
 
-    let diff = diff_reports(&base.set, &cur.set);
-    let gone = disappeared(&base.set, &cur.set);
-    let flips = subtest_deltas(&base.set, &cur.set);
+/// One table cell: a code span with pipes escaped.
+///
+/// A table splits on `|`, and GitHub's table extension says to escape it
+/// "including inside other inline spans" — the backslash is removed on
+/// render even within a code span, so the pipe still shows up literally.
+fn md_cell(text: &str) -> String {
+    code_span(text).replace('|', "\\|")
+}
+
+/// The sentence the Markdown ends with.
+///
+/// The plain summary names the exit code; a document pasted into an issue
+/// should not, so this says what happened and leaves the status to CI.
+fn markdown_verdict(diff: &DiffSummary) -> String {
+    if diff.regressed.is_empty() && diff.new_failing.is_empty() {
+        "no regressions".to_owned()
+    } else {
+        format!(
+            "{} regressed, {} new failing",
+            diff.regressed.len(),
+            diff.new_failing.len()
+        )
+    }
+}
+
+/// One `## <heading> (n)` section listing code-spanned test ids, or
+/// [`MD_EMPTY`] when the bucket is empty.
+fn md_list_section(out: &mut Vec<String>, heading: &str, ids: &[String]) {
+    out.push(String::new());
+    out.push(format!("## {heading} ({})", ids.len()));
+    out.push(String::new());
+    if ids.is_empty() {
+        out.push(MD_EMPTY.to_owned());
+        return;
+    }
+    for id in ids {
+        out.push(format!("- {}", code_span(id)));
+    }
+}
+
+/// The whole Markdown document for a comparison, one line per element.
+///
+/// Line-oriented so the caller can assert on individual rows and a human
+/// reading two reports sees a stable diff, rather than one blob.
+fn markdown_document(base_path: &Path, cur_path: &Path, cmp: &Comparison) -> Vec<String> {
+    let mut out = vec![
+        "# WPT report diff".to_owned(),
+        String::new(),
+        "| run | file | tests |".to_owned(),
+        "| --- | --- | --- |".to_owned(),
+        format!(
+            "| baseline | {} | {} |",
+            md_cell(&base_path.display().to_string()),
+            cmp.base.set.len()
+        ),
+        format!(
+            "| current | {} | {} |",
+            md_cell(&cur_path.display().to_string()),
+            cmp.cur.set.len()
+        ),
+        String::new(),
+        "## Summary".to_owned(),
+        String::new(),
+        "| outcome | count |".to_owned(),
+        "| --- | --- |".to_owned(),
+    ];
+    for (label, count) in [
+        ("Fixed", cmp.diff.fixed.len()),
+        ("Regressed", cmp.diff.regressed.len()),
+        ("New failing", cmp.diff.new_failing.len()),
+        ("New passing", cmp.diff.new_passing.len()),
+        ("Disappeared", cmp.gone.len()),
+        ("Subtest flips", cmp.flips.len()),
+    ] {
+        out.push(format!("| {label} | {count} |"));
+    }
+    md_list_section(&mut out, "Fixed", &cmp.diff.fixed);
+    md_list_section(&mut out, "Regressed", &cmp.diff.regressed);
+    md_list_section(&mut out, "New failing", &cmp.diff.new_failing);
+    md_list_section(&mut out, "New passing", &cmp.diff.new_passing);
+    md_list_section(&mut out, "Disappeared", &cmp.gone);
+    out.push(String::new());
+    out.push(format!("## Subtest flips ({})", cmp.flips.len()));
+    out.push(String::new());
+    if cmp.flips.is_empty() {
+        out.push(MD_EMPTY.to_owned());
+    } else {
+        out.push("| test | subtest | baseline | current |".to_owned());
+        out.push("| --- | --- | --- | --- |".to_owned());
+        for flip in &cmp.flips {
+            out.push(format!(
+                "| {} | {} | {} | {} |",
+                md_cell(&flip.test),
+                md_cell(&flip.subtest),
+                flip.status_baseline,
+                flip.status_current
+            ));
+        }
+    }
+    out.push(String::new());
+    out.push(format!("**Result:** {}", markdown_verdict(&cmp.diff)));
+    out
+}
+
+/// Compare two report files and print the plain-text summary.
+///
+/// Exit codes: 0 when nothing regressed, 1 when a test regressed or is
+/// newly failing, 2 when a file cannot be read or parsed. Both files are
+/// loaded and every view of the delta computed before the first line of
+/// output, so a broken input never yields a half-printed verdict.
+fn run_diff(base_path: &Path, cur_path: &Path) -> i32 {
+    let cmp = match compare(base_path, cur_path) {
+        Ok(cmp) => cmp,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let Comparison {
+        base,
+        cur,
+        diff,
+        gone,
+        flips,
+    } = cmp;
 
     println!(
         "diff baseline: {} ({} tests)",
@@ -240,6 +424,24 @@ fn run_diff(base_path: &Path, cur_path: &Path) -> i32 {
     diff_exit_code(&diff)
 }
 
+/// Compare two report files and print a Markdown report: the `diff`
+/// subcommand, meant for pasting into an issue or a CI summary.
+///
+/// Same comparison and exit codes as `--diff`; only the rendering differs.
+fn run_diff_markdown(base_path: &Path, cur_path: &Path) -> i32 {
+    let cmp = match compare(base_path, cur_path) {
+        Ok(cmp) => cmp,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    for line in markdown_document(base_path, cur_path, &cmp) {
+        println!("{line}");
+    }
+    diff_exit_code(&cmp.diff)
+}
+
 fn main() {
     let mut wpt_root: Option<PathBuf> = None;
     let mut manifest_file: Option<PathBuf> = None;
@@ -251,19 +453,31 @@ fn main() {
 
     let mut args = std::env::args().skip(1).peekable();
 
-    // `--diff` is its own mode and shares nothing with manifest mode,
-    // so it is dispatched before any other option can be parsed. A
-    // `--diff` appearing anywhere else still exits 2 via the unknown-
-    // argument arm below.
-    if args.peek().is_some_and(|a| a.as_str() == "--diff") {
+    // `diff` and `--diff` are their own mode and share nothing with
+    // manifest mode, so they are dispatched before any other option can
+    // be parsed. Either name appearing anywhere else still exits 2 via the
+    // unknown-argument arm below.
+    let diff_mode = match args.peek().map(String::as_str) {
+        Some("diff") => Some(DiffMode::Markdown),
+        Some("--diff") => Some(DiffMode::Human),
+        _ => None,
+    };
+    if let Some(mode) = diff_mode {
         args.next();
         let base = args.next().unwrap_or_else(|| usage());
         let cur = args.next().unwrap_or_else(|| usage());
         if args.next().is_some() {
-            eprintln!("--diff takes exactly two report paths and no other options");
+            eprintln!(
+                "{} takes exactly two report paths and no other options",
+                mode.label()
+            );
             usage();
         }
-        std::process::exit(run_diff(Path::new(&base), Path::new(&cur)));
+        let code = match mode {
+            DiffMode::Human => run_diff(Path::new(&base), Path::new(&cur)),
+            DiffMode::Markdown => run_diff_markdown(Path::new(&base), Path::new(&cur)),
+        };
+        std::process::exit(code);
     }
     while let Some(arg) = args.next() {
         match arg.as_str() {

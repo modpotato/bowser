@@ -172,7 +172,11 @@ pub mod ml_kem_768;
 mod rand;
 pub mod x25519;
 
-pub(crate) use rand::fill_random;
+/// Operating-system entropy ([`rand`]). Public so that sibling crates
+/// needing a random identifier (`bowser_js`'s `multipart/form-data`
+/// boundary and `crypto.getRandomValues` mirror this same reader) can
+/// share one `/dev/urandom` descriptor instead of duplicating it.
+pub use rand::fill_random;
 
 #[cfg(test)]
 mod tests {
