@@ -129,6 +129,7 @@ mod bindings_performance;
 /// surface over the `bowser_dom` range core, with `document.createRange`
 /// and `window.getSelection` hooks (see `bindings_range`).
 mod bindings_range;
+mod bindings_readablestream;
 /// `ResizeObserver`: observe an element's content-box/border-box size,
 /// delivering entries on the shared timer heap after layout settles
 /// (see `bindings_resize`).

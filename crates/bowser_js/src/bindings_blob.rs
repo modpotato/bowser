@@ -1172,13 +1172,14 @@ fn n_text(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, Native
     schedule_read(heap, this, ReadKind::Text)
 }
 
-/// `Blob.prototype.stream()`: throws, because no `ReadableStream`
-/// exists in this engine. A stub returning a fake object would lie to
-/// page code that awaits it; the throw is the honest failure (the
-/// documented gap in the module docs).
-fn n_stream(_heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
-    let _ = this_object(this, "stream")?;
-    Err(err_type("Blob.stream: ReadableStream is not supported"))
+/// `Blob.prototype.stream()`: mint a `ReadableStream` whose chunks are
+/// `Uint8Array` views over this blob's bytes, closing at EOF (see
+/// `bindings_readablestream::stream_from_bytes`).
+fn n_stream(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let o = this_object(this, "stream")?;
+    let (ctx, handle) = blob_of(heap, o, "stream")?;
+    let bytes = host(ctx.0, |h| h.blobs.get(&handle).cloned())?.unwrap_or_default();
+    crate::bindings_readablestream::stream_from_bytes(heap, ctx, &bytes)
 }
 
 /// Validate the receiver, mint a callback id, arm the delay-0 timer, and

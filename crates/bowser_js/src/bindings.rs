@@ -570,6 +570,9 @@ pub fn remove_context(id: ContextId) {
     // Pending `crypto.subtle.digest` deliveries (see `bindings_crypto`).
     crate::bindings_crypto::remove_subtle_context(id);
     crate::bindings_messagechannel::remove_messagechannel_context(id);
+    // `ReadableStream` hosts and their pending read deliveries (see
+    // `bindings_readablestream`).
+    crate::bindings_readablestream::remove_stream_context(id);
     // User Timing marks/measures recorded by `performance.*` (see
     // `bindings_performance`).
     crate::bindings_performance::remove_performance_context(id);
@@ -5969,6 +5972,15 @@ fn install_web_apis_inner(
         apis.event_loop.clone(),
         apis.invoker.clone(),
     )?;
+    // `ReadableStream` plus `ReadableStreamDefaultReader`/`Controller`
+    // and byte-stream helpers (see `bindings_readablestream`).
+    crate::bindings_readablestream::install_readablestream(
+        heap,
+        global,
+        ContextId(id),
+        apis.event_loop.clone(),
+        apis.invoker.clone(),
+    )?;
     // `Range` plus a v1 single-range `Selection` (see
     // `bindings_range`).
     crate::bindings_range::install_range(heap, global, ContextId(id))?;
@@ -6368,6 +6380,12 @@ impl<'a> BindingRunner<'a> {
                 // under their own id base (see
                 // `bindings_messagechannel`).
                 if crate::bindings_messagechannel::try_run_message_task(self.heap, ctx, task) {
+                    return true;
+                }
+                // `ReadableStream` read deliveries ride the same timer
+                // heap under their own id base (see
+                // `bindings_readablestream`).
+                if crate::bindings_readablestream::try_run_stream_task(self.heap, ctx, task) {
                     return true;
                 }
                 // `FileReader` read completions ride the timer heap under
