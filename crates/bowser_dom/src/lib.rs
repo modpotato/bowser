@@ -49,6 +49,8 @@ pub mod anchor;
 
 pub mod mutation_observer;
 
+pub mod mutation_notify;
+
 pub mod range;
 
 mod event;
@@ -1109,6 +1111,12 @@ impl Document {
         self.quirks_mode = quirks_mode;
     }
 
+    /// The realm tag of this document, used to scope MutationObserver
+    /// notification hooks (see [`mutation_notify`]).
+    pub fn tag(&self) -> u32 {
+        self.tag
+    }
+
     /// The `Document` node itself (always arena index 0).
     pub fn root(&self) -> NodeId {
         NodeId {
@@ -1309,10 +1317,22 @@ impl Document {
             return;
         }
         if self.node(child).parent == Some(parent) {
+            let previous_sibling = self.node(child).prev_sibling;
+            let next_sibling = self.node(child).next_sibling;
             self.unlink(child);
             self.note_detach(child);
             self.demote_top_layer_subtree(child);
             self.mark_dirty_and_shadow_host(parent, true);
+            mutation_notify::notify(
+                self.tag,
+                mutation_notify::DomMutation::ChildList {
+                    target: parent,
+                    added: vec![],
+                    removed: vec![child],
+                    previous_sibling,
+                    next_sibling,
+                },
+            );
         }
     }
 
@@ -1429,9 +1449,23 @@ impl Document {
         if reference == Some(new_child) {
             reference = self.node(new_child).next_sibling;
         }
+        let old_prev = self.node(old_child).prev_sibling;
+        // The removal record's nextSibling is the old child's successor
+        // in the pre-mutation tree — not the retargeted insertion point.
+        let old_next = self.node(old_child).next_sibling;
         self.unlink(old_child);
         self.note_detach(old_child);
         self.demote_top_layer_subtree(old_child);
+        mutation_notify::notify(
+            self.tag,
+            mutation_notify::DomMutation::ChildList {
+                target: parent,
+                added: vec![],
+                removed: vec![old_child],
+                previous_sibling: old_prev,
+                next_sibling: old_next,
+            },
+        );
         self.insert_nodes(parent, nodes, reference);
         self.mark_dirty_and_shadow_host(parent, true);
     }
@@ -1448,12 +1482,22 @@ impl Document {
             return;
         }
         let parent = self.node(node).parent;
-        if parent.is_some() {
+        if let Some(p) = parent {
+            let previous_sibling = self.node(node).prev_sibling;
+            let next_sibling = self.node(node).next_sibling;
             self.unlink(node);
             self.note_detach(node);
             self.demote_top_layer_subtree(node);
-        }
-        if let Some(p) = parent {
+            mutation_notify::notify(
+                self.tag,
+                mutation_notify::DomMutation::ChildList {
+                    target: p,
+                    added: vec![],
+                    removed: vec![node],
+                    previous_sibling,
+                    next_sibling,
+                },
+            );
             self.mark_dirty_and_shadow_host(p, true);
         }
     }
@@ -1579,16 +1623,33 @@ impl Document {
             self.kind(node),
             NodeKind::Element(_) | NodeKind::DocumentFragment
         ) {
+            let mut removed = Vec::new();
             let mut cursor = self.node(node).first_child;
             while let Some(k) = cursor {
                 cursor = self.node(k).next_sibling;
+                removed.push(k);
                 self.unlink(k);
                 self.note_detach(k);
                 self.demote_top_layer_subtree(k);
             }
-            if !text.is_empty() {
+            let added = if text.is_empty() {
+                Vec::new()
+            } else {
                 let t = self.create_text_node(text);
                 self.link_last(node, t);
+                vec![t]
+            };
+            if !removed.is_empty() || !added.is_empty() {
+                mutation_notify::notify(
+                    self.tag,
+                    mutation_notify::DomMutation::ChildList {
+                        target: node,
+                        added,
+                        removed,
+                        previous_sibling: None,
+                        next_sibling: None,
+                    },
+                );
             }
             // Structural (children went away; `:has()` matching on
             // ancestors can change), but the element's own matching does
@@ -1603,6 +1664,7 @@ impl Document {
             self.set_text_node_data(node, text);
             return;
         }
+        let mut old_value: Option<String> = None;
         let changed = match &mut self.node_mut(node).kind {
             NodeKind::Text(_) => {
                 // Shared payloads: check-then-intern needs the `&mut`
@@ -1614,6 +1676,7 @@ impl Document {
                 if *t == text {
                     false
                 } else {
+                    old_value = Some(t.to_string());
                     *t = text.to_string();
                     true
                 }
@@ -1622,6 +1685,7 @@ impl Document {
                 if *data == text {
                     false
                 } else {
+                    old_value = Some(data.to_string());
                     *data = text.to_string();
                     true
                 }
@@ -1635,6 +1699,13 @@ impl Document {
             // Character data only: no selector matches on text, so the
             // style stage stays clean — layout and paint re-run.
             self.mark_dirty_and_shadow_host(node, false);
+            mutation_notify::notify(
+                self.tag,
+                mutation_notify::DomMutation::CharacterData {
+                    target: node,
+                    old_value,
+                },
+            );
         }
     }
 
@@ -1654,6 +1725,14 @@ impl Document {
         if same {
             return;
         }
+        let old_value = if mutation_notify::any_installed() {
+            match self.kind(node) {
+                NodeKind::Text(t) => Some(t.to_string()),
+                _ => unreachable!(),
+            }
+        } else {
+            None
+        };
         let shared = self.intern_text(text);
         if let NodeKind::Text(t) = &mut self.node_mut(node).kind {
             *t = shared;
@@ -1664,6 +1743,13 @@ impl Document {
         // subtree. Only the toggle re-runs the style stage; a content
         // change that keeps emptiness is layout/paint only.
         self.mark_dirty_and_shadow_host(node, toggles_empty);
+        mutation_notify::notify(
+            self.tag,
+            mutation_notify::DomMutation::CharacterData {
+                target: node,
+                old_value,
+            },
+        );
     }
 
     /// Replace the children of `el` with the parsed fragment `html` (the
@@ -1700,9 +1786,11 @@ impl Document {
         } else {
             el
         };
+        let mut removed = Vec::new();
         let mut cursor = self.node(target).first_child;
         while let Some(k) = cursor {
             cursor = self.node(k).next_sibling;
+            removed.push(k);
             self.unlink(k);
             self.note_detach(k);
             self.demote_top_layer_subtree(k);
@@ -1743,6 +1831,24 @@ impl Document {
         // sink's insert-if-absent would be wrong for ids colliding with
         // the rest of the document).
         self.parse_fragment_into(target, &context, html);
+        let mut added = Vec::new();
+        let mut cursor = self.node(target).first_child;
+        while let Some(k) = cursor {
+            added.push(k);
+            cursor = self.node(k).next_sibling;
+        }
+        if !removed.is_empty() || !added.is_empty() {
+            mutation_notify::notify(
+                self.tag,
+                mutation_notify::DomMutation::ChildList {
+                    target,
+                    added,
+                    removed,
+                    previous_sibling: None,
+                    next_sibling: None,
+                },
+            );
+        }
         self.note_attach_if_attached(target);
         // The subtree was rebuilt wholesale: matching and boxes change.
         self.mark_dirty_and_shadow_host(el, true);
@@ -2077,7 +2183,7 @@ impl Document {
         // the old id's atom, resolved before the write below takes
         // `&mut self`. The atom lookup is clone-free; the old code cloned
         // the old id `String` here to escape the mutable borrow.
-        let (ns, is_id, old_id_atom) = match self.element_data(el) {
+        let (ns, is_id, old_id_atom, old_attr_value) = match self.element_data(el) {
             Some(d) => {
                 let ns = d.namespace.clone();
                 let is_id = is_id_name(&ns, name);
@@ -2086,7 +2192,12 @@ impl Document {
                 } else {
                     None
                 };
-                (ns, is_id, old_id_atom)
+                let old_attr_value = if mutation_notify::any_installed() {
+                    find_attr(&d.attributes, &ns, name).map(|a| a.value.to_string())
+                } else {
+                    None
+                };
+                (ns, is_id, old_id_atom, old_attr_value)
             }
             None => return,
         };
@@ -2168,6 +2279,19 @@ impl Document {
             // stylesheet precondition before using it.
             self.mark_dirty_and_shadow_host(el, true);
             self.mark_style_localized(el);
+            let stored_name = if ns == Namespace::Html {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_string()
+            };
+            mutation_notify::notify(
+                self.tag,
+                mutation_notify::DomMutation::Attributes {
+                    target: el,
+                    name: stored_name,
+                    old_value: old_attr_value,
+                },
+            );
         }
     }
 
@@ -2193,7 +2317,7 @@ impl Document {
     fn remove_attribute_inner(&mut self, el: NodeId, name: &str, retain_top_layer: bool) {
         // Shared-borrow pre-pass (see `set_attribute`): the removed id's
         // atom, clone-free.
-        let (ns, removed_id_atom) = match self.element_data(el) {
+        let (ns, removed_id_atom, old_attr_value) = match self.element_data(el) {
             Some(d) => {
                 let ns = d.namespace.clone();
                 let removed = if is_id_name(&ns, name) {
@@ -2201,7 +2325,12 @@ impl Document {
                 } else {
                     None
                 };
-                (ns, removed)
+                let old_attr_value = if mutation_notify::any_installed() {
+                    find_attr(&d.attributes, &ns, name).map(|a| a.value.to_string())
+                } else {
+                    None
+                };
+                (ns, removed, old_attr_value)
             }
             None => return,
         };
@@ -2264,6 +2393,19 @@ impl Document {
             // The removal's restyle scope is subtree-local like a write.
             self.mark_dirty_and_shadow_host(el, true);
             self.mark_style_localized(el);
+            let stored_name = if ns == Namespace::Html {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_string()
+            };
+            mutation_notify::notify(
+                self.tag,
+                mutation_notify::DomMutation::Attributes {
+                    target: el,
+                    name: stored_name,
+                    old_value: old_attr_value,
+                },
+            );
         }
     }
 
@@ -5030,14 +5172,37 @@ impl Document {
     /// validated ownership, kinds, cycles, and document validity; `before`
     /// must be a child of `parent` or `None`.
     fn insert_nodes(&mut self, parent: NodeId, nodes: &[NodeId], before: Option<NodeId>) {
+        // MutationObserver: `previousSibling` is the node before the
+        // insertion site in the pre-mutation tree: the reference node's
+        // predecessor for insertBefore, or the parent's last child for
+        // append. Capture it before the unlink loop; for a same-parent
+        // move the anchor may itself be moved, so recompute it after the
+        // unlinks below (see `prev_sibling` assignment after the loop).
+        let mut prev_sibling = match before {
+            Some(r) => self.node(r).prev_sibling,
+            None => self.node(parent).last_child,
+        };
+        let observing = mutation_notify::any_installed();
+        let mut moved: Vec<(NodeId, NodeId, Option<NodeId>, Option<NodeId>)> = Vec::new();
         for &n in nodes {
             if let Some(old) = self.node(n).parent {
+                if observing {
+                    let prev = self.node(n).prev_sibling;
+                    let next = self.node(n).next_sibling;
+                    moved.push((n, old, prev, next));
+                }
                 self.unlink(n);
                 self.note_detach(n);
                 // A move, not a fresh attach: the old parent loses a
                 // child, so its boxes and selector matching change too.
                 self.mark_dirty_and_shadow_host(old, true);
             }
+        }
+        if let Some(r) = before {
+            // A same-parent move can detach the original predecessor;
+            // the spec records the node before the insertion point in
+            // the tree as it stands after the unlinks.
+            prev_sibling = self.node(r).prev_sibling;
         }
         match before {
             Some(r) => {
@@ -5052,6 +5217,34 @@ impl Document {
                     self.note_attach_if_attached(n);
                 }
             }
+        }
+        let tag = self.tag;
+        // One insertion record per batch. A move also produces a removal
+        // record on the old parent (spec: remove then insert are distinct
+        // mutations, even inside `insertBefore`).
+        for (n, old, prev, next) in moved {
+            mutation_notify::notify(
+                tag,
+                mutation_notify::DomMutation::ChildList {
+                    target: old,
+                    added: vec![],
+                    removed: vec![n],
+                    previous_sibling: prev,
+                    next_sibling: next,
+                },
+            );
+        }
+        if observing && !nodes.is_empty() {
+            mutation_notify::notify(
+                tag,
+                mutation_notify::DomMutation::ChildList {
+                    target: parent,
+                    added: nodes.to_vec(),
+                    removed: vec![],
+                    previous_sibling: prev_sibling,
+                    next_sibling: before,
+                },
+            );
         }
     }
 
@@ -5073,6 +5266,12 @@ impl Document {
     /// ancestor of anything, so the cycle check is O(1) for fresh nodes
     /// (the common `append_child`/`insert_before` case) instead of
     /// O(subtree).
+    /// Public form of the ancestor check, for the MutationObserver
+    /// hook's `is_descendant` predicate (see `mutation_notify`).
+    pub fn is_ancestor_or_self_pub(&self, maybe_ancestor: NodeId, node: NodeId) -> bool {
+        self.is_ancestor_or_self(maybe_ancestor, node)
+    }
+
     fn is_ancestor_or_self(&self, maybe_ancestor: NodeId, node: NodeId) -> bool {
         if maybe_ancestor == node {
             return true;

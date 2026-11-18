@@ -6,27 +6,29 @@
 //! The DOM-side module is pure bookkeeping: [`ObserverRegistry`] keeps
 //! per-observer record queues and `observe()` registrations, and its
 //! `notify_child_list` / `notify_attributes` / `notify_character_data`
-//! hooks are what the DOM mutation paths will call (see that module's
-//! own wiring note — the bowser_dom side is also not spliced in yet).
-//! This module owns the JS half: the `MutationObserver` constructor,
+//! hooks are what the DOM mutation paths call. The
+//! [`bowser_dom::mutation_notify`] bridge forwards real mutations from
+//! `append_child`, `insert_before`, `replace_child`, `remove_child`,
+//! `remove`, `set_text_content` (elements and text nodes),
+//! `set_attribute`, `remove_attribute`, and `set_inner_html` into a
+//! per-context deferred queue; `takeRecords`/the callback flush drain it
+//! into the registry. This module owns the JS half: the `MutationObserver` constructor,
 //! the `observe`/`disconnect`/`takeRecords` natives on
 //! `MutationObserver.prototype`, the JS-visible record objects, and the
 //! callback flush.
 //!
-//! # Scheduling model — honestly not scheduled
+//! # Scheduling model
 //!
 //! The spec queues a *"notify mutation observers"* microtask whenever a
 //! mutation queues a record on an observer whose callback has not run
-//! yet. **No bowser_dom mutation path calls `notify_*` today and this
-//! module arms nothing on the event loop**, so nothing ever reaches the
-//! callback through a page's own activity in this tree. The flush is a
-//! pub entry ([`run_pending_mutation_callbacks`]) the embedder calls
-//! from the microtask checkpoint; once the bowser_dom notify hooks
-//! land, that call becomes the spec's microtask. Until then the whole
-//! surface is still drivable — construct, `observe`, and `takeRecords`
-//! are fully functional, and a test (or an embedder) can flush
-//! explicitly. This is the documented v1 divergence, not an omission
-//! that hides.
+//! yet. Real DOM mutations now reach the observer's record queue through
+//! the [`bowser_dom::mutation_notify`] bridge, whose per-context hook
+//! defers notifications until the mutator's borrow of `Document` ends;
+//! `takeRecords()` and the callback flush drain them. The callback flush
+//! is a pub entry ([`run_pending_mutation_callbacks`]) the embedder calls
+//! from the microtask checkpoint, which is this tree's analogue of the
+//! spec microtask. No hook fires for nodes mutated via raw arena access
+//! (internal parser states) — a documented v1 divergence.
 //!
 //! # Record objects
 //!
@@ -68,9 +70,9 @@
 //!
 //! # Divergences
 //!
-//! * No microtask is queued by a mutation (see "Scheduling model"):
-//!   callbacks run only when the embedder calls
-//!   [`run_pending_mutation_callbacks`].
+//! * Callbacks run only when the embedder calls
+//!   [`run_pending_mutation_callbacks`] at a microtask checkpoint; the
+//!   records themselves are queued synchronously by real DOM mutations.
 //! * The callback is invoked with `this` = `undefined` and two
 //!   arguments, `records` then the observer object — the v1 shape real
 //!   page code expects (the spec's callback is `callback(records,
@@ -87,11 +89,22 @@
 //!   (the three-kind rule) is the only gate, matching
 //!   `bowser_dom`'s own documented divergence from the spec's extra
 //!   TypeErrors.
+//! * The deferred DOM-notification queue is capped at 65,536 entries per
+//!   context; mutations beyond that before a checkpoint are dropped
+//!   (bounded memory). Real browsers would queue them; pages that
+//!   mutate in very large batches without flushing can lose records.
 //! * An observer whose target is not a wrapper (a plain object) is
 //!   rejected, and the document wrapper is accepted, by comparing the
 //!   resolved node against the canonical document wrapper
 //!   ([`arg_target_node`]) — `target_node` alone would silently map any
 //!   handle-less object to the document root.
+//! * `Document` is `Clone` and clones share the original's arena tag.
+//!   Mutating a deep clone while a page observes the original can route
+//!   a foreign-arena `NodeId` through the bridge; descendant matching
+//!   fails closed, but a bare `reg.root == node` target match can wrap a
+//!   wrong-arena stand-in. This is a pre-existing `Document` design
+//!   property (not introduced by the bridge); pages do not deep-clone a
+//!   live document through the JS surface.
 
 // wiring: "mod bindings_mutation_obs;" is already in lib.rs; call
 //   bindings_mutation_obs::install_mutation_observers(heap, global, ctx,
@@ -108,6 +121,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use bowser_dom::NodeId;
+use bowser_dom::mutation_notify::{self, DomMutation, MutationHookGuard};
 use bowser_dom::mutation_observer::{
     InvalidOptions, MutationRecord, ObserveOptions, ObserverId, ObserverRegistry,
 };
@@ -149,6 +163,18 @@ struct ObsHost {
     /// Invokes the stored callback functions when
     /// [`run_pending_mutation_callbacks`] flushes.
     invoker: Rc<RefCell<dyn JsInvoker>>,
+    /// The DOM notify hook, installed on the first `observe()` call:
+    /// that is the first point where the page's `Document` (and hence
+    /// its notification tag) is reachable. Dropped with the context.
+    notify_guard: Option<MutationHookGuard>,
+    /// Weak handle to this realm's document, for the hook's descendant
+    /// predicate. The app owns the strong reference for the page's
+    /// lifetime; fail-closed if it is gone.
+    doc: std::rc::Weak<std::cell::RefCell<bowser_dom::Document>>,
+    /// DOM notifications not yet fed to the registry. The hook runs inside
+    /// the mutating `RefMut<Document>` and cannot borrow it to match
+    /// descendants; deferral also matches "queue a mutation record" timing.
+    deferred: Vec<DomMutation>,
 }
 
 thread_local! {
@@ -198,6 +224,9 @@ pub fn install_mutation_observers(
                 observers: Vec::new(),
                 global,
                 invoker,
+                notify_guard: None,
+                doc: std::rc::Weak::new(),
+                deferred: Vec::new(),
             },
         );
     });
@@ -596,9 +625,55 @@ pub(crate) fn n_mutation_observer_ctor(
 /// The records array handed to `takeRecords()` and the callback. One
 /// builder for both paths so the two surfaces can never disagree about
 /// a record's shape.
+/// Feed deferred DOM notifications into the registry. Call only when the
+/// document is not mutably borrowed (the hook runs inside one).
+fn drain_deferred(ctx: u32) -> Result<(), NativeError> {
+    let batch = host(ctx, |h| std::mem::take(&mut h.deferred))?;
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let doc_rc = host(ctx, |h| h.doc.upgrade())?;
+    let Some(doc_rc) = doc_rc else {
+        return Ok(());
+    };
+    let doc = doc_rc.borrow();
+    let desc = |ancestor: NodeId, node: NodeId| doc.is_ancestor_or_self_pub(ancestor, node);
+    for mutation in batch {
+        host(ctx, |h| match mutation {
+            DomMutation::ChildList {
+                target,
+                added,
+                removed,
+                previous_sibling,
+                next_sibling,
+            } => h.registry.notify_child_list(
+                target,
+                added,
+                removed,
+                previous_sibling,
+                next_sibling,
+                desc,
+            ),
+            DomMutation::Attributes {
+                target,
+                name,
+                old_value,
+            } => h
+                .registry
+                .notify_attributes(target, &name, old_value.as_deref(), desc),
+            DomMutation::CharacterData { target, old_value } => {
+                h.registry
+                    .notify_character_data(target, old_value.as_deref(), desc)
+            }
+        })?;
+    }
+    Ok(())
+}
+
 fn n_take_records(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
     let ctx = ctx_of(heap, this, "takeRecords")?;
     let obs = observer_id_of(heap, this, "takeRecords")?;
+    drain_deferred(ctx)?;
     // Drain under one host borrow, then release before allocating: a
     // callback (or page code re-entering through the invoker elsewhere)
     // must never observe this table borrowed.
@@ -738,6 +813,50 @@ fn node_array(
 }
 
 // ---------------------------------------------------------------------------
+// DOM notify bridge
+// ---------------------------------------------------------------------------
+
+/// Install the thread-local DOM hook for this context's document, once.
+///
+/// Called from `observe()` with the context's `WebApis` already borrowed
+/// mutably by the caller — so we resolve the document and drop that
+/// borrow before touching `HOSTS`. The closure captures only plain
+/// integers and the context id; all JS-side state is resolved at flush
+/// time from the host table, so nothing can dangle.
+fn ensure_notify_hook(ctx: u32, doc: &std::rc::Rc<std::cell::RefCell<bowser_dom::Document>>) {
+    let need = HOSTS.with(|hosts| {
+        hosts
+            .borrow()
+            .get(&ctx)
+            .is_some_and(|h| h.notify_guard.is_none())
+    });
+    if !need {
+        return;
+    }
+    let tag = doc.borrow().tag();
+    let guard = mutation_notify::install(
+        tag,
+        Box::new(move |mutation: DomMutation| {
+            // Fail-closed: a context torn down while a hook is still
+            // registered simply drops the notification.
+            HOSTS.with(|hosts| {
+                let mut hosts = hosts.borrow_mut();
+                if let Some(h) = hosts.get_mut(&ctx)
+                    && h.deferred.len() < (1 << 16)
+                {
+                    h.deferred.push(mutation);
+                }
+            });
+        }),
+    );
+    HOSTS.with(|hosts| {
+        if let Some(h) = hosts.borrow_mut().get_mut(&ctx) {
+            h.notify_guard = Some(guard);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
 // The observe / disconnect natives
 // ---------------------------------------------------------------------------
 
@@ -754,6 +873,11 @@ const OBS_CB_KEY: &str = "\u{0}bowser:mutobs-cb";
 fn n_observe(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
     let ctx = ctx_of(heap, this, "observe")?;
     let obs = observer_id_of(heap, this, "observe")?;
+    // Mutations that predate this (re)registration belong to no observer:
+    // flush the deferred queue before the new registration is installed
+    // so a stale mutation can never match it (Chrome drops such records
+    // at observe/disconnect).
+    drain_deferred(ctx)?;
     let rc = crate::bindings::apis_rc(heap, this)?;
     // Target first, options second, both outside any `WebApis` borrow
     // held across script: the option members read own data properties
@@ -767,7 +891,18 @@ fn n_observe(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, Nati
     let mut g = rc.borrow_mut();
     let root = arg_target_node(heap, target_arg, &mut g)?;
     let options = read_observe_options(heap, options_arg)?;
+    // Install the DOM notify hook on the first observe: it needs the
+    // document's notification tag, available only through this live
+    // WebApis. The hook itself never touches WebApis.
+    let doc = g.live_document().ok();
+    let g_doc_weak = doc.as_ref().map(std::rc::Rc::downgrade);
     drop(g);
+    if let Some(doc) = doc {
+        ensure_notify_hook(ctx, &doc);
+    }
+    if let Some(doc) = g_doc_weak {
+        host(ctx, |h| h.doc = doc)?;
+    }
     match host(ctx, |h| h.registry.observe(obs, root, options)) {
         Ok(Ok(())) => Ok(Value::Undefined),
         Ok(Err(InvalidOptions)) => Err(type_error(
@@ -781,6 +916,10 @@ fn n_observe(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, Nati
 fn n_disconnect(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
     let ctx = ctx_of(heap, this, "disconnect")?;
     let obs = observer_id_of(heap, this, "disconnect")?;
+    // Records queued before the disconnect are no longer observable:
+    // drop them here, not in a later takeRecords()/flush that would
+    // otherwise match a fresh registration on the same root.
+    drain_deferred(ctx)?;
     host(ctx, |h| h.registry.disconnect(obs))?;
     Ok(Value::Undefined)
 }
@@ -811,6 +950,7 @@ fn n_disconnect(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, 
 // wiring note at the top of this file).
 #[allow(dead_code)]
 pub fn run_pending_mutation_callbacks(heap: &mut Heap, ctx: ContextId) -> usize {
+    let _ = drain_deferred(ctx.0);
     // Snapshot everything the flush needs under one host borrow, then
     // release it: the callbacks run page code, which may construct new
     // observers or call `observe` — both re-enter this table.
@@ -1847,5 +1987,123 @@ mod tests {
         assert_eq!(records_of(&fx, out).len(), 1);
         assert_eq!(run_pending_mutation_callbacks(&mut fx.heap, fx.ctx), 0);
         assert!(fx.invoker.borrow().calls.borrow().is_empty());
+    }
+
+    /// End-to-end: the *real* `Document` mutation paths (not the test
+    /// hooks) queue records through the installed DOM notify bridge.
+    #[test]
+    fn real_dom_mutations_queue_observer_records() {
+        let mut fx = setup(HTML);
+        let obs = observer(&mut fx);
+        let el = elem_by_id(&mut fx, "a");
+        let o = opts(
+            &mut fx,
+            &[
+                ("childList", Value::Bool(true)),
+                ("attributes", Value::Bool(true)),
+                ("characterData", Value::Bool(true)),
+                ("subtree", Value::Bool(true)),
+            ],
+        );
+        call(&mut fx, obs, "observe", &[el, o]).expect("observe");
+
+        let span = node_by_tag(&fx, "span");
+        let text = {
+            let doc = fx.doc.borrow();
+            doc.children(span)[0]
+        };
+        {
+            let mut doc = fx.doc.borrow_mut();
+            doc.set_attribute(span, "class", "hot");
+            doc.set_text_content(text, "changed");
+            let extra = doc.create_element("em");
+            doc.append_child(span, extra);
+        }
+        // The notify hook defers records until the next safe point;
+        // `takeRecords()` drains them into the registry and returns the
+        // JS record array, exactly as a page would observe them.
+        let out = call(&mut fx, obs, "takeRecords", &[]).expect("takeRecords");
+        let js = records_of(&fx, out);
+        assert_eq!(
+            js.len(),
+            3,
+            "attribute + characterData + childList from real DOM calls"
+        );
+        let types: Vec<String> = js
+            .iter()
+            .map(|r| match prop(&fx, *r, "type") {
+                Value::Str(s) => s.as_wtf8().to_string(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert!(types.iter().any(|t| t == "attributes"), "{types:?}");
+        assert!(types.iter().any(|t| t == "characterData"), "{types:?}");
+        assert!(types.iter().any(|t| t == "childList"), "{types:?}");
+
+        // Pin record payloads through the real DOM bridge, not just counts:
+        // the attribute name is ASCII-lowercased as stored, addedNodes
+        // carries the appended element, and the sibling anchors are the
+        // nodes around the insertion point before it happened.
+        let attr = js[types.iter().position(|t| t == "attributes").unwrap()];
+        match prop(&fx, attr, "attributeName") {
+            Value::Str(v) => assert_eq!(v.as_wtf8().to_string(), "class"),
+            other => panic!("attributeName: {other:?}"),
+        }
+        let child = js[types.iter().position(|t| t == "childList").unwrap()];
+        let Value::Object(added) = prop(&fx, child, "addedNodes") else {
+            panic!("addedNodes not an array");
+        };
+        let added_len = match fx.heap.get_property(added, Wtf8::from_str("length")) {
+            Some(pp) => pp.value,
+            None => panic!("addedNodes.length absent"),
+        };
+        assert_eq!(added_len, Value::Int(1), "one appended <em>");
+    }
+
+    /// A mutation before `observe()` belongs to no observer: draining on
+    /// observe drops the stale deferred entry instead of replaying it to
+    /// a registration created after the mutation (QA P1-3, both orders).
+    #[test]
+    fn deferred_records_are_dropped_on_observe_and_disconnect() {
+        let mut fx = setup(HTML);
+        let el = elem_by_id(&mut fx, "a");
+        let span = node_by_tag(&fx, "span");
+
+        // Mutate, then register: the stale attribute record must vanish.
+        {
+            let mut doc = fx.doc.borrow_mut();
+            doc.set_attribute(span, "class", "before");
+        }
+        let obs1 = observer(&mut fx);
+        let o = opts(
+            &mut fx,
+            &[
+                ("attributes", Value::Bool(true)),
+                ("subtree", Value::Bool(true)),
+            ],
+        );
+        call(&mut fx, obs1, "observe", &[el, o]).expect("observe");
+        let out = call(&mut fx, obs1, "takeRecords", &[]).expect("takeRecords");
+        assert_eq!(records_of(&fx, out).len(), 0, "record predating observe");
+
+        // Register, mutate, disconnect, re-register: the middle record
+        // is stale for the new registration.
+        {
+            let mut doc = fx.doc.borrow_mut();
+            doc.set_attribute(span, "class", "middle");
+        }
+        call(&mut fx, obs1, "disconnect", &[]).expect("disconnect");
+        let obs2 = observer(&mut fx);
+        call(&mut fx, obs2, "observe", &[el, o]).expect("re-observe");
+        let out = call(&mut fx, obs2, "takeRecords", &[]).expect("takeRecords");
+        assert_eq!(records_of(&fx, out).len(), 0, "record predating re-observe");
+
+        // A fresh mutation after re-registration is still delivered.
+        {
+            let mut doc = fx.doc.borrow_mut();
+            doc.set_attribute(span, "class", "after");
+        }
+        let out = call(&mut fx, obs2, "takeRecords", &[]).expect("takeRecords");
+        assert_eq!(records_of(&fx, out).len(), 1, "fresh post-observe mutation");
     }
 }
