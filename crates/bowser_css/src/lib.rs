@@ -20,6 +20,7 @@ mod cascade;
 mod cbprops;
 mod kwatom;
 mod matching;
+mod math_functions;
 mod parse;
 mod propatom;
 mod selector;
