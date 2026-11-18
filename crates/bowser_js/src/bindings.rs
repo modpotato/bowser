@@ -2456,6 +2456,14 @@ impl WebApis {
         self.responses.get(&handle).map(|r| r.headers.as_slice())
     }
 
+    /// Raw, already-decoded body bytes of the response behind `handle`.
+    /// Read by the storage module's `Response` enricher so `arrayBuffer()`
+    /// and `body` can expose the wire bytes instead of the lossy UTF-8
+    /// snapshot used by `text()` / `json()`.
+    pub(crate) fn response_body_bytes(&self, handle: u32) -> Option<&[u8]> {
+        self.responses.get(&handle).map(|r| r.body.as_slice())
+    }
+
     /// The live document, or a `TypeError` when the context's
     /// embedder-released tree is gone (the same error every binding
     /// reports). Pub(crate) for the sibling bindings modules, which

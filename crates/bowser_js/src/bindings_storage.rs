@@ -20,7 +20,7 @@
 //!   stores no JSON and reads back as `null`.
 //! * `location.assign(url)` (validates against the tab base URL, pushes a
 //!   stub-history entry) and `location.reload()` (stub no-op).
-//! * `json()`, `arrayBuffer()`, `text()`, and `headers` on fetch `Response`
+//! * `json()`, `arrayBuffer()`, `text()`, `body`, `bodyUsed`, and `headers` on fetch `Response`
 //!   objects, plus `Headers.forEach` / `entries` / `keys` / `values`.
 //!
 //! # How the `Response` methods get there
@@ -35,7 +35,7 @@
 //! `headers`. The enricher snapshots the body through the existing
 //! *synchronous* v1 `text()` into a hidden property; `json()` parses that
 //! snapshot with the small std-only parser below, `arrayBuffer()` returns
-//! the same snapshot's UTF-8 bytes as a `Uint8Array` (built with
+//! the response's raw decoded bytes as a `Uint8Array` (built with
 //! [`uint8array_from_bytes`](crate::builtin_typedarray::uint8array_from_bytes)),
 //! and `text()` reads the snapshot verbatim (a fallback `text()` is
 //! installed when the wrapper arrived without one).
@@ -63,8 +63,14 @@
 //!   existing v1 `text()`), instead of returning promises.
 //! * `arrayBuffer()` returns a `Uint8Array` view, not an `ArrayBuffer`
 //!   (there is no `ArrayBuffer`-returning native surface reachable from
-//!   this module); its bytes are the body snapshot's UTF-8 encoding, not
-//!   the raw wire bytes.
+//!   this module).
+//! * `body` is a lazily minted, cached stream of the raw bytes (a second
+//!   read returns the same object), but `text()` / `json()` remain readable
+//!   after `getReader()` (no stream lock/bodyUsed coupling in v1).
+//!   `bodyUsed` flips on `getReader()` only, not on `tee()` or `pipeTo()`.
+//!   `body` is `null` when no byte snapshot is available; minting more than
+//!   the ReadableStream module's per-context live-stream cap fails (its
+//!   closed streams retain host slots in v1).
 //! * `Headers.entries` / `keys` / `values` return plain `Array`s instead of
 //!   iterator objects (the v1 `URLSearchParams` precedent); the contents
 //!   are still spec-ordered and `forEach` is spec-shaped.
@@ -86,7 +92,7 @@ use std::rc::Rc;
 
 use bowser_url::Url;
 
-use crate::bindings::{ApiError, ContextId, WebApis, web_apis, with_temp_root};
+use crate::bindings::{ApiError, ContextId, WebApis, def_accessor, web_apis, with_temp_root};
 use crate::gc::{AllocError, Gc, Heap, PropKey, WellKnown, object_kind};
 use crate::value::{BigInt, NativeError, NativeFn, Object, ObjectKind, Property, Value};
 use crate::wtf8::Wtf8;
@@ -105,6 +111,19 @@ const INSTALLED_KEY: &str = "\u{0}bowser:storage:installed";
 const KIND_KEY: &str = "\u{0}bowser:storage:kind";
 /// Body-text snapshot on enriched `Response` objects.
 const BODY_KEY: &str = "\u{0}bowser:storage:body";
+/// Raw body byte view on enriched `Response` objects (byte-exact source
+/// for `arrayBuffer()`; the text snapshot is lossy for non-UTF-8 bodies).
+const BODY_BYTES_KEY: &str = "\u{0}bowser:storage:body-bytes";
+/// Cached body stream, minted on first `body` access. Lazy minting keeps
+/// the per-context ReadableStream table from retaining one host entry for
+/// every fetch response that never reads its body.
+const BODY_STREAM_KEY: &str = "\u{0}bowser:storage:body-stream";
+/// `bodyUsed` flag, written by the stream's `getReader()` wrapper.
+const BODY_USED_KEY: &str = "\u{0}bowser:storage:body-used";
+/// Back-pointer from a response's `body` stream to its owning response.
+const BODY_RESPONSE_KEY: &str = "\u{0}bowser:storage:body-response";
+/// Original stream `getReader` native, stored on the minted stream.
+const ORIG_GET_READER_KEY: &str = "\u{0}bowser:storage:orig-get-reader";
 /// Header-table handle on `Headers` wrappers.
 const HEADERS_KEY: &str = "\u{0}bowser:storage:headers";
 /// Snapshot copy of a `Headers` wrapper's entries, for iteration.
@@ -1257,6 +1276,21 @@ fn n_fetch_wrapped(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value
     Ok(promise)
 }
 
+/// Resolve a method through the object's own properties and prototype
+/// chain. `Heap::get_property` is own-scope only, and stream natives live on
+/// the stream prototype.
+fn method_value_of(heap: &Heap, obj: Gc<Object>, name: &str) -> Option<Value> {
+    let mut cur = Value::Object(obj);
+    for _ in 0..32 {
+        let Value::Object(o) = cur else { return None };
+        if let Some(p) = heap.get_property(o, Wtf8::from_str(name)) {
+            return Some(p.value);
+        }
+        cur = heap.get(o).prototype;
+    }
+    None
+}
+
 /// First fulfillment reaction on every wrapped `fetch()`: installs the
 /// extended `Response` surface on the settled value.
 fn n_enrich_response(heap: &mut Heap, _this: Value, args: &[Value]) -> Result<Value, NativeError> {
@@ -1267,12 +1301,36 @@ fn n_enrich_response(heap: &mut Heap, _this: Value, args: &[Value]) -> Result<Va
         return Ok(Value::Undefined);
     }
     // Snapshot the body through the existing synchronous v1 text(); the
-    // headers come from the fetch owner's response table via
-    // `WebApis::response_headers`.
+    // headers and raw bytes come from the fetch owner's response table via
+    // the hidden response handle.
     if let Some(body) = response_text_of(heap, r) {
         let s = heap.alloc_str(&body).map_err(|_| oom())?;
         def_data(heap, r, BODY_KEY, Value::Str(s))?;
     }
+    let ctx = ctx_of(heap, Value::Object(r)).unwrap_or(0);
+    let handle = match heap
+        .get_property(r, Wtf8::from_str(RESPONSE_KEY))
+        .map(|p| p.value)
+    {
+        Some(Value::Int(h)) => Some(h as u32),
+        _ => None,
+    };
+    let (headers, raw_body) = match handle {
+        Some(h) => match web_apis(ContextId(ctx)) {
+            Some(apis) => {
+                let b = apis.borrow();
+                (
+                    b.response_headers(h)
+                        .map(<[(String, String)]>::to_vec)
+                        .unwrap_or_default(),
+                    b.response_body_bytes(h).map(<[u8]>::to_vec),
+                )
+            }
+            None => (Vec::new(), None),
+        },
+        None => (Vec::new(), None),
+    };
+
     def_native_here(heap, r, "json", n_resp_json)?;
     def_native_here(heap, r, "arrayBuffer", n_resp_array_buffer)?;
     // Fallback text(): only when the wrapper arrived without one, so the
@@ -1280,25 +1338,125 @@ fn n_enrich_response(heap: &mut Heap, _this: Value, args: &[Value]) -> Result<Va
     if heap.get_property(r, Wtf8::from_str("text")).is_none() {
         def_native_here(heap, r, "text", n_resp_text_snapshot)?;
     }
-    // Real headers from the fetch owner's response table, looked up by
-    // the hidden response handle.
-    let ctx = ctx_of(heap, Value::Object(r)).unwrap_or(0);
-    let headers: Vec<(String, String)> = match heap
-        .get_property(r, Wtf8::from_str(RESPONSE_KEY))
-        .map(|p| p.value)
-    {
-        Some(Value::Int(h)) => web_apis(ContextId(ctx))
-            .and_then(|apis| {
-                apis.borrow()
-                    .response_headers(h as u32)
-                    .map(|hs| hs.to_vec())
-            })
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    };
+
+    // `body` and `bodyUsed`: a one-shot stream of the raw bytes. The byte
+    // snapshot is installed eagerly; the stream itself is minted on the
+    // first `body` access and cached, so an unused body costs no
+    // ReadableStream host slot. `bodyUsed` flips on `getReader()`.
+    def_data(heap, r, BODY_USED_KEY, Value::Bool(false))?;
+    if let Some(bytes) = raw_body {
+        let proto = uint8_prototype(heap);
+        let byte_view = crate::builtin_typedarray::uint8array_from_bytes(heap, &bytes, proto)?;
+        with_temp_root(heap, byte_view, |heap| {
+            def_data(heap, r, BODY_BYTES_KEY, byte_view)
+        })?;
+    }
+    def_accessor(heap, r, "body", n_body_get, n_body_set).map_err(|_| oom())?;
+    def_accessor(heap, r, "bodyUsed", n_body_used_get, n_body_used_set).map_err(|_| oom())?;
+
     let headers_obj = new_headers_object(heap, ctx, headers)?;
     def_data(heap, r, "headers", headers_obj)?;
     Ok(Value::Undefined)
+}
+
+/// `Response.bodyUsed` getter: reads the flag stamped on the response by
+/// the `getReader()` wrapper installed on its `body` stream.
+fn n_body_used_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let Value::Object(r) = this else {
+        return Err(err_type("bodyUsed: invalid receiver"));
+    };
+    let used = heap
+        .get_property(r, Wtf8::from_str(BODY_USED_KEY))
+        .map(|p| p.value == Value::Bool(true))
+        .unwrap_or(false);
+    Ok(Value::Bool(used))
+}
+
+/// Assignment to `bodyUsed` is silently ignored (the spec's getter-only
+/// property would throw in strict mode; v1 leaves all Response fields
+/// writable for consistency with the rest of this wrapper).
+fn n_body_used_set(_heap: &mut Heap, _this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    Ok(Value::Undefined)
+}
+
+/// `Response.body`: lazily mint a closed stream over the raw byte snapshot
+/// and cache it on the response. A repeated read returns the same object
+/// (spec `[SameObject]`). Responses without raw bytes expose `null`.
+fn n_body_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let Value::Object(r) = this else {
+        return Err(err_type("body: invalid receiver"));
+    };
+    if let Some(p) = heap.get_property(r, Wtf8::from_str(BODY_STREAM_KEY)) {
+        return Ok(p.value);
+    }
+    let Some(view) = heap
+        .get_property(r, Wtf8::from_str(BODY_BYTES_KEY))
+        .map(|p| p.value)
+    else {
+        return Ok(Value::Null);
+    };
+    let Value::Object(v) = view else {
+        return Ok(Value::Null);
+    };
+    let Some(bytes) = crate::builtin_typedarray::uint8_view_bytes(heap, v).map(<[u8]>::to_vec)
+    else {
+        return Ok(Value::Null);
+    };
+    let ctx = ctx_of(heap, this).unwrap_or(0);
+    let root = heap.protect(this);
+    let stream = crate::bindings_readablestream::stream_from_bytes(heap, ContextId(ctx), &bytes);
+    heap.release_temp(root);
+    let stream = stream?;
+    with_temp_root(heap, stream, |heap| {
+        let Value::Object(s) = stream else {
+            return Err(oom());
+        };
+        // Keep the response rooted across every allocation in the stamping
+        // window: until BODY_RESPONSE_KEY is written the stream does not
+        // reach it, and Rust-side `Gc` handles are not roots.
+        with_temp_root(heap, Value::Object(r), |heap| {
+            if let Some(Value::Object(get_reader)) = method_value_of(heap, s, "getReader")
+                && let ObjectKind::NativeFunction(_) = object_kind(get_reader)
+            {
+                def_data(heap, s, ORIG_GET_READER_KEY, Value::Object(get_reader))?;
+                def_data(heap, s, BODY_RESPONSE_KEY, Value::Object(r))?;
+                def_native_here(heap, s, "getReader", n_body_get_reader)?;
+            }
+            def_data(heap, r, BODY_STREAM_KEY, stream)
+        })
+    })?;
+    Ok(stream)
+}
+
+/// Assignment to `body` is silently ignored (v1 keeps every other
+/// `Response` field writable too).
+fn n_body_set(_heap: &mut Heap, _this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    Ok(Value::Undefined)
+}
+
+/// `getReader()` on a response's `body` stream: record consumption on the
+/// owning response, then delegate to the stream's original native.
+fn n_body_get_reader(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let Value::Object(s) = this else {
+        return Err(err_type("getReader: invalid receiver"));
+    };
+    let response = heap
+        .get_property(s, Wtf8::from_str(BODY_RESPONSE_KEY))
+        .map(|p| p.value);
+    if let Some(Value::Object(r)) = response {
+        def_data(heap, r, BODY_USED_KEY, Value::Bool(true))?;
+    }
+    let orig = heap
+        .get_property(s, Wtf8::from_str(ORIG_GET_READER_KEY))
+        .and_then(|p| match p.value {
+            Value::Object(o) => match object_kind(o) {
+                ObjectKind::NativeFunction(f) => Some(f),
+                _ => None,
+            },
+            _ => None,
+        })
+        .ok_or_else(|| err_type("getReader: original method is gone"))?;
+    orig(heap, this, args)
 }
 
 fn is_response(heap: &Heap, r: Gc<Object>) -> bool {
@@ -1364,23 +1522,42 @@ fn uint8_prototype(heap: &Heap) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// `Response.arrayBuffer()`: the body snapshot's UTF-8 bytes as a
+/// `Response.arrayBuffer()`: the response's raw decoded bytes as a
 /// `Uint8Array` view.
 ///
-/// The snapshot is the same string `json()` and `text()` read (taken by the
-/// enricher through the fetch owner's synchronous v1 `text()`), so
-/// `arrayBuffer()` agrees with them byte for byte. The spec resolves with an
-/// `ArrayBuffer`; this module has no `ArrayBuffer`-returning native surface
-/// to hand back, and the brief's sibling bindings (`TextEncoder.encode`)
-/// return views, so a `Uint8Array` it is (see the module docs).
+/// Fetched responses carry a byte-exact snapshot taken from the fetch
+/// owner's response table, so non-UTF-8 payloads survive; `text()` and
+/// `json()` still read the lossy UTF-8 string snapshot independently.
+/// Synthetic responses with only the text snapshot fall back to its UTF-8
+/// bytes. The spec resolves with an `ArrayBuffer`; this module has no
+/// `ArrayBuffer`-returning native surface to hand back, and the sibling
+/// bindings (`TextEncoder.encode`) return views, so a `Uint8Array` it is.
 fn n_resp_array_buffer(
     heap: &mut Heap,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, NativeError> {
     let body = response_body(heap, this, "arrayBuffer")?;
+    // Prefer the byte-exact snapshot taken from the fetched response;
+    // synthetic Responses (only a BODY_KEY) fall back to the text bytes.
+    let bytes: Vec<u8> = match this {
+        Value::Object(o) => heap
+            .get_property(o, Wtf8::from_str(BODY_BYTES_KEY))
+            .and_then(|p| match p.value {
+                // The snapshot is a `Uint8Array` *view*, not an
+                // `ArrayBuffer`: read its live span rather than the backing
+                // store's object bytes (which would miss and silently fall
+                // back to lossy text).
+                Value::Object(v) => {
+                    crate::builtin_typedarray::uint8_view_bytes(heap, v).map(<[u8]>::to_vec)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| body.as_bytes().to_vec()),
+        _ => body.as_bytes().to_vec(),
+    };
     let proto = uint8_prototype(heap);
-    crate::builtin_typedarray::uint8array_from_bytes(heap, body.as_bytes(), proto)
+    crate::builtin_typedarray::uint8array_from_bytes(heap, &bytes, proto)
 }
 
 /// `Response.text()`: the body snapshot verbatim.
@@ -2108,6 +2285,21 @@ mod tests {
             .value
     }
 
+    /// Read a getter-only accessor as page property access would.
+    fn accessor_get(fx: &mut Fx, obj: Value, name: &str) -> Value {
+        let acc = fx
+            .heap
+            .get_accessor(obj_of(obj), Wtf8::from_str(name))
+            .unwrap_or_else(|| panic!("missing accessor: {name}"));
+        let Value::Object(getter) = acc.get else {
+            panic!("{name} getter is not an object");
+        };
+        let ObjectKind::NativeFunction(nf) = object_kind(getter) else {
+            panic!("{name} getter is not a native function");
+        };
+        nf(&mut fx.heap, obj, &[]).unwrap()
+    }
+
     fn global_prop(fx: &Fx, name: &str) -> Value {
         prop(fx, Value::Object(fx.global), name)
     }
@@ -2123,6 +2315,23 @@ mod tests {
         }
     }
 
+    /// Resolve a method through the wrapper's prototype chain. Own data
+    /// properties still win; inherited natives (Response.prototype.text,
+    /// getReader, ...) are the common case for enriched wrappers.
+    fn method_prop(fx: &Fx, obj: Value, name: &str) -> Value {
+        let mut cur = obj;
+        for _ in 0..32 {
+            if let Some(p) = fx.heap.get_property(obj_of(cur), Wtf8::from_str(name)) {
+                return p.value;
+            }
+            cur = fx.heap.get(obj_of(cur)).prototype;
+            if !matches!(cur, Value::Object(_)) {
+                break;
+            }
+        }
+        panic!("missing method: {name}");
+    }
+
     /// Call a native method by name on a wrapper object.
     fn call_method(
         fx: &mut Fx,
@@ -2130,7 +2339,7 @@ mod tests {
         name: &str,
         args: &[Value],
     ) -> Result<Value, NativeError> {
-        let f = prop(fx, obj, name);
+        let f = method_prop(fx, obj, name);
         let Value::Object(o) = f else {
             panic!("{name} is not an object");
         };
@@ -2832,5 +3041,134 @@ mod tests {
         // The pre-existing surface is untouched.
         assert_eq!(prop(&fx, resp_val, "status"), Value::Int(200));
         assert_eq!(prop(&fx, resp_val, "ok"), Value::Bool(true));
+    }
+    #[test]
+    fn fetch_response_body_exposes_raw_bytes_and_tracks_reader() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // Non-UTF-8 payload: arrayBuffer() must return these exact bytes,
+        // not the lossy UTF-8 snapshot backing text()/json().
+        let payload: &[u8] = &[0xff, 0xfe, 0x00, 0x41];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(payload);
+        });
+
+        let mut fx = setup("http://example.com/");
+        let url = s(&mut fx, &format!("http://127.0.0.1:{port}/bin"));
+        let global = Value::Object(fx.global);
+        let promise = call!(fx, global, "fetch", [url]).unwrap();
+        fn probe(_h: &mut Heap, _t: Value, _a: &[Value]) -> Result<Value, NativeError> {
+            Ok(Value::Undefined)
+        }
+        let cb = Value::Object(
+            fx.heap
+                .alloc_object(Object::new(ObjectKind::NativeFunction(probe)))
+                .unwrap(),
+        );
+        call!(fx, promise, "then", [cb]).unwrap();
+
+        let mut done = false;
+        for _ in 0..400 {
+            poll_fetch_completions(&fx.apis);
+            run_loop(&mut fx);
+            if fx
+                .invoker
+                .borrow()
+                .calls
+                .borrow()
+                .iter()
+                .any(|(f, _)| *f == cb)
+            {
+                done = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(done, "fetch did not complete");
+        let resp_val = {
+            let calls = fx.invoker.borrow();
+            let guard = calls.calls.borrow();
+            let (_, args) = guard
+                .iter()
+                .find(|(f, _)| *f == cb)
+                .expect("user callback ran");
+            args[0]
+        };
+
+        let ab = call!(fx, resp_val, "arrayBuffer", []).unwrap();
+        assert_eq!(uint8_bytes(&fx, ab), payload.to_vec());
+
+        let body = accessor_get(&mut fx, resp_val, "body");
+        assert!(matches!(body, Value::Object(_)), "body is not a stream");
+        assert_eq!(
+            body,
+            accessor_get(&mut fx, resp_val, "body"),
+            "body is not cached"
+        );
+        assert_eq!(
+            accessor_get(&mut fx, resp_val, "bodyUsed"),
+            Value::Bool(false)
+        );
+        let reader = call!(fx, body, "getReader", []).unwrap();
+        assert_eq!(
+            accessor_get(&mut fx, resp_val, "bodyUsed"),
+            Value::Bool(true)
+        );
+
+        // The stream carries the same raw bytes, chunk by chunk.
+        fn ignore(_h: &mut Heap, _t: Value, _a: &[Value]) -> Result<Value, NativeError> {
+            Ok(Value::Undefined)
+        }
+        let read_cb = Value::Object(
+            fx.heap
+                .alloc_object(Object::new(ObjectKind::NativeFunction(ignore)))
+                .unwrap(),
+        );
+        let first = call!(fx, reader, "read", []).unwrap();
+        call!(fx, first, "then", [read_cb]).unwrap();
+        let mut got_chunk = false;
+        for _ in 0..400 {
+            run_loop(&mut fx);
+            if fx
+                .invoker
+                .borrow()
+                .calls
+                .borrow()
+                .iter()
+                .any(|(f, _)| *f == read_cb)
+            {
+                got_chunk = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(got_chunk, "body stream read did not settle");
+        let result = {
+            let calls = fx.invoker.borrow();
+            let guard = calls.calls.borrow();
+            guard
+                .iter()
+                .find(|(f, _)| *f == read_cb)
+                .expect("read callback ran")
+                .1[0]
+        };
+        assert_eq!(prop(&fx, result, "done"), Value::Bool(false));
+        assert_eq!(
+            uint8_bytes(&fx, prop(&fx, result, "value")),
+            payload.to_vec()
+        );
+
+        // Assignment to the getter-only flag is ignored in v1.
     }
 }
