@@ -87,6 +87,8 @@ mod bindings_css_escape;
 /// `customElements` registry and lifecycle callback delivery (see
 /// `bindings_custom_el`).
 mod bindings_custom_el;
+/// `DOMException` global with legacy name/code table.
+mod bindings_dom_exception;
 /// `DOMParser.parseFromString`: parses HTML into a detached
 /// document and hands back descriptor objects reading from it (see
 /// `bindings_dom_parse`).
@@ -142,6 +144,7 @@ mod bindings_mutation_obs;
 mod bindings_navigator_details;
 /// User Timing: `performance.mark`/`measure`/`getEntries*`.
 mod bindings_performance;
+mod bindings_performance_observer;
 /// `Range` plus a v1 single-range `Selection`: the full DOM range
 /// surface over the `bowser_dom` range core, with `document.createRange`
 /// and `window.getSelection` hooks (see `bindings_range`).
@@ -152,6 +155,10 @@ mod bindings_readablestream;
 /// (see `bindings_resize`).
 mod bindings_resize;
 mod bindings_storage;
+/// CSS Typed OM page surface (`CSSUnitValue`, `CSSKeywordValue`, …).
+mod bindings_typed_om;
+/// `WebSocket` (RFC 6455) client with worker-backed frames.
+mod bindings_websocket;
 /// Storage, history (including the [`JsHistoryOp`] queue drained by the
 /// embedder's tab mirror), and fetch-`Response` extensions.
 pub use bindings_storage::{JsHistoryOp, take_pending_history_ops};

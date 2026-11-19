@@ -583,6 +583,9 @@ pub fn remove_context(id: ContextId) {
     // User Timing marks/measures recorded by `performance.*` (see
     // `bindings_performance`).
     crate::bindings_performance::remove_performance_context(id);
+    // `PerformanceObserver` hosts and pending deliveries (see
+    // `bindings_performance_observer`).
+    crate::bindings_performance_observer::remove_performance_observer_context(id);
     // `XMLSerializer` prototypes (see `bindings_xml`).
     crate::bindings_xml::remove_xml_context(id);
     // `customElements` registry and queued lifecycle callbacks (see
@@ -592,6 +595,9 @@ pub fn remove_context(id: ContextId) {
     crate::bindings_web_locks::remove_web_locks_context(id);
     // `CSS.escape` context state (stateless, see `bindings_css_escape`).
     crate::bindings_css_escape::remove_css_escape_context(id);
+    crate::bindings_dom_exception::remove_dom_exception_context(id);
+    crate::bindings_typed_om::remove_typed_om_context(id);
+    crate::bindings_websocket::remove_websocket_context(id);
     crate::bindings_storage::remove_storage_context(id);
     // Canvas 2D contexts the page created: drop the Rust-side state,
     // the paint-side node bindings, and the registry lists (the
@@ -6071,8 +6077,26 @@ fn install_web_apis_inner(
     // User Timing: `performance.mark`/`measure`/`getEntries*` and
     // friends (see `bindings_performance`).
     crate::bindings_performance::install_performance(heap, global, ContextId(id))?;
+    // `PerformanceObserver`: user-timing entry observation (see
+    // `bindings_performance_observer`).
+    crate::bindings_performance_observer::install_performance_observer(
+        heap,
+        global,
+        ContextId(id),
+        apis.event_loop.clone(),
+        apis.invoker.clone(),
+    )?;
+    crate::bindings_dom_exception::install_dom_exception(heap, global, ContextId(id))?;
+    crate::bindings_typed_om::install_typed_om(heap, global, ContextId(id))?;
     // `XMLSerializer`: DOM-node serialization (see `bindings_xml`).
     crate::bindings_xml::install_xml(heap, global, ContextId(id))?;
+    crate::bindings_websocket::install_websocket(
+        heap,
+        global,
+        ContextId(id),
+        apis.event_loop.clone(),
+        apis.invoker.clone(),
+    )?;
     // `window.getSelection` (see `bindings_range`).
     def_native(
         heap,
@@ -6512,6 +6536,19 @@ impl<'a> BindingRunner<'a> {
                 // heap under their own id base (see
                 // `bindings_readablestream`).
                 if crate::bindings_readablestream::try_run_stream_task(self.heap, ctx, task) {
+                    return true;
+                }
+                // `PerformanceObserver` deliveries ride the same timer
+                // heap under their own id base (see
+                // `bindings_performance_observer`).
+                if crate::bindings_performance_observer::try_run_performance_observer_task(
+                    self.heap, ctx, task,
+                ) {
+                    return true;
+                }
+                // `WebSocket` frame deliveries ride the timer heap under
+                // their own id base (see `bindings_websocket`).
+                if crate::bindings_websocket::try_run_websocket_task(self.heap, ctx, task) {
                     return true;
                 }
                 // `FileReader` read completions ride the timer heap under
@@ -46423,13 +46460,18 @@ mod tests {
     /// through the [`WebApis`] borrow), like the production
     /// [`ApisGcRoot`].
     fn register_apis_root(fx: &mut Fixture) {
-        struct ApisRoot(Rc<RefCell<WebApis>>);
+        // Hold the `GcRoots` cell directly: tracing through `WebApis`
+        // would borrow it while `dispatch_event_inner` holds a mutable
+        // borrow, and a collection triggered inside `wrap_event` would
+        // panic ("RefCell already mutably borrowed").
+        struct ApisRoot(Rc<RefCell<GcRoots>>);
         unsafe impl Trace for ApisRoot {
             fn trace(&self, t: &mut Tracer) {
-                self.0.borrow().gc_roots.borrow().trace(t);
+                self.0.borrow().trace(t);
             }
         }
-        let root = Box::leak(Box::new(ApisRoot(fx.apis.clone())));
+        let gc_roots = fx.apis.borrow().gc_roots.clone();
+        let root = Box::leak(Box::new(ApisRoot(gc_roots)));
         unsafe {
             fx.heap.add_trace_root(root as *mut ApisRoot);
         }

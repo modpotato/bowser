@@ -62,6 +62,77 @@ impl EntryKind {
     }
 }
 
+/// Heap-free copy of a retained timing entry. The observer module uses
+/// this to queue deliveries and mint entry objects without holding a
+/// borrow of the timing host across JS allocations.
+#[derive(Clone, Debug)]
+pub(crate) struct PerformanceEntrySnapshot {
+    pub name: String,
+    pub entry_type: &'static str,
+    pub start_time: f64,
+    pub duration: f64,
+}
+
+impl From<&Entry> for PerformanceEntrySnapshot {
+    fn from(e: &Entry) -> Self {
+        Self {
+            name: e.name.clone(),
+            entry_type: e.kind.as_str(),
+            start_time: e.start,
+            duration: e.duration.unwrap_or(0.0),
+        }
+    }
+}
+
+/// Snapshot the retained entries in insertion order, optionally
+/// restricted to one `entryType`.
+pub(crate) fn recorded_entries(
+    ctx: ContextId,
+    entry_type: Option<&str>,
+) -> Vec<PerformanceEntrySnapshot> {
+    TIMING_HOSTS.with(|h| {
+        h.borrow()
+            .get(&ctx.0)
+            .map(|host| {
+                host.entries
+                    .iter()
+                    .filter(|e| entry_type.is_none_or(|t| e.kind.as_str() == t))
+                    .map(PerformanceEntrySnapshot::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Mint a fresh JS object for a snapshot, using exactly the same field
+/// shape as `performance.getEntries*`.
+pub(crate) fn mint_entry_snapshot(
+    heap: &mut Heap,
+    snapshot: &PerformanceEntrySnapshot,
+) -> Result<Value, NativeError> {
+    let entry = Entry {
+        name: snapshot.name.clone(),
+        kind: if snapshot.entry_type == "measure" {
+            EntryKind::Measure
+        } else {
+            EntryKind::Mark
+        },
+        start: snapshot.start_time,
+        duration: Some(snapshot.duration),
+        detail: Value::Undefined,
+    };
+    mint_entry(heap, &entry)
+}
+
+/// Notify `PerformanceObserver` subscribers of a freshly recorded
+/// mark/measure. Called once per entry from `mark()`/`measure()`.
+fn notify_entry_added(ctx: u32, entry: &Entry) {
+    crate::bindings_performance_observer::user_timing_entry_added(
+        ContextId(ctx),
+        &PerformanceEntrySnapshot::from(entry),
+    );
+}
+
 #[derive(Default)]
 struct TimingHost {
     entries: Vec<Entry>,
@@ -158,6 +229,9 @@ fn n_mark(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeE
             duration: None,
             detail: Value::Undefined,
         });
+        if let Some(entry) = host.entries.last() {
+            notify_entry_added(ctx, entry);
+        }
     });
     Ok(Value::Undefined)
 }
@@ -202,6 +276,9 @@ fn n_measure(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, Nati
             duration: Some((end - start).max(0.0)),
             detail,
         });
+        if let Some(entry) = host.entries.last() {
+            notify_entry_added(ctx, entry);
+        }
     });
     Ok(Value::Undefined)
 }
