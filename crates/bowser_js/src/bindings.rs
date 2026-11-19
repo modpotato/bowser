@@ -598,6 +598,9 @@ pub fn remove_context(id: ContextId) {
     crate::bindings_dom_exception::remove_dom_exception_context(id);
     crate::bindings_typed_om::remove_typed_om_context(id);
     crate::bindings_object_url::remove_object_url_context(id);
+    // `URLPattern` has no pending work; its per-heap brand root lives as
+    // long as the heap arena itself (see the module docs).
+    crate::bindings_urlpattern::remove_urlpattern_context(id);
     crate::bindings_websocket::remove_websocket_context(id);
     crate::bindings_storage::remove_storage_context(id);
     // Canvas 2D contexts the page created: drop the Rust-side state,
@@ -6292,6 +6295,8 @@ fn install_web_apis_inner(
     crate::bindings_url::install_url(heap, global, &base_url_for_ctor)?;
     // Object-URL registry: patches the `URL` constructor installed above.
     crate::bindings_object_url::install_object_url(heap, global, ContextId(id))?;
+    // `URLPattern` matching over URL component strings.
+    crate::bindings_urlpattern::install_urlpattern(heap, global, ContextId(id))?;
 
     // `TextEncoder`/`TextDecoder`.
     crate::bindings_encoding::install_encoding(heap, global)?;
