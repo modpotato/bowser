@@ -5437,6 +5437,29 @@ fn install_web_apis_inner(
                 "compareDocumentPosition",
                 n_compare_document_position,
             )?;
+            // Node core conformance: the remaining cheap Node members.
+            // These all resolve the shared wrapper's DOM node id, so the
+            // document wrapper and text-node wrappers get them too; on the
+            // shared prototype non-elements report `hasAttributes() === false`
+            // even though Chrome has no such member on their prototype.
+            def_native(heap, element_proto, "hasChildNodes", n_has_child_nodes)?;
+            def_native(heap, element_proto, "isSameNode", n_is_same_node)?;
+            def_native(heap, element_proto, "isEqualNode", n_is_equal_node)?;
+            def_native(heap, element_proto, "hasAttributes", n_has_attributes)?;
+            def_accessor(
+                heap,
+                element_proto,
+                "nodeValue",
+                n_node_value_get,
+                n_node_value_set,
+            )?;
+            def_accessor(
+                heap,
+                element_proto,
+                "baseURI",
+                n_base_uri_get,
+                n_readonly_set,
+            )?;
             // CSSOM View geometry: measured against the layout tree the
             // embedder publishes via `share_layout_tree` (all zeros /
             // `null` until the first layout). Read-only per spec.
@@ -9727,6 +9750,294 @@ fn n_compare_document_position(
         _ => DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC,
     };
     Ok(Value::Int(mask as i32))
+}
+
+// ---- Node core conformance (isSameNode / isEqualNode / hasChildNodes /
+// hasAttributes / nodeValue / baseURI) -----------------------------------
+//
+// These ride the shared `element_proto` (the single wrapper prototype used
+// for elements, text nodes, comments and the document wrapper). Each native
+// resolves its receiver through a live wrapper handle plus a context brand;
+// objects with neither are TypeErrors. Like `target_node`, the handle can be
+// copied by page code, so this is not a security boundary — that matters for
+// nested-install duplicates, which are genuine wrappers that lose the
+// canonical wrapper-cache race yet remain fully live after upgrade.
+//
+// `baseURI` resolves the document's first non-empty `<base href>` against the
+// page URL and is read fresh per access. `isEqualNode` compares DOM tree
+// shape iteratively (node type, qualified name, namespace, value,
+// attributes, children), so a hostile deep tree cannot exhaust the native
+// stack.
+
+fn attr_local_name(name: &str) -> &str {
+    name.rsplit_once(':').map_or(name, |(_, local)| local)
+}
+
+/// Resolve a live, context-branded wrapper to its `NodeId`. The document
+/// wrapper is never cached, so it needs its own identity branch. Other
+/// wrappers are accepted through the engine's handle table even when they
+/// lost the canonical cache race (nested-install duplicates); only the
+/// handle and realm brand are checked, exactly as for `target_node`.
+fn node_core_node_of(heap: &Heap, value: Value, apis: &WebApis) -> Option<NodeId> {
+    let Value::Object(obj) = value else {
+        return None;
+    };
+    if apis.gc_roots.borrow().document_wrapper == Some(obj) {
+        return apis.live_document().ok().map(|doc| doc.borrow().root());
+    }
+    heap.get_property(obj, Wtf8::from_str(CTX_KEY))?;
+    node_id_of_wrapper(heap, obj, apis)
+}
+
+fn node_core_receiver(
+    heap: &mut Heap,
+    this: Value,
+) -> Result<(Rc<RefCell<WebApis>>, NodeId), NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = node_core_node_of(heap, this, &rc.borrow())
+        .ok_or_else(|| err_type("Node method called on a non-node receiver"))?;
+    Ok((rc, node))
+}
+
+/// Resolve a nullable `Node?` argument (`null`/`undefined` are null;
+/// primitives and forged wrappers are TypeErrors, as WebIDL requires).
+fn node_core_arg(
+    heap: &Heap,
+    value: Value,
+    apis: &WebApis,
+    method: &str,
+) -> Result<Option<NodeId>, NativeError> {
+    if matches!(value, Value::Null | Value::Undefined) {
+        return Ok(None);
+    }
+    node_core_node_of(heap, value, apis)
+        .map(Some)
+        .ok_or_else(|| err_type(format!("{method}: argument is not a Node")))
+}
+
+fn node_equal(doc: &Document, a: NodeId, b: NodeId) -> bool {
+    let mut todo = vec![(a, b)];
+    while let Some((a, b)) = todo.pop() {
+        if a == b {
+            continue;
+        }
+        match (doc.kind(a), doc.kind(b)) {
+            (NodeKind::Document, NodeKind::Document)
+            | (NodeKind::DocumentFragment, NodeKind::DocumentFragment) => {}
+            (NodeKind::Text(a), NodeKind::Text(b)) => {
+                if a.as_ref() != b.as_ref() {
+                    return false;
+                }
+            }
+            (NodeKind::Comment(a), NodeKind::Comment(b)) => {
+                if a != b {
+                    return false;
+                }
+            }
+            (
+                NodeKind::ProcessingInstruction {
+                    target: ta,
+                    data: da,
+                },
+                NodeKind::ProcessingInstruction {
+                    target: tb,
+                    data: db,
+                },
+            ) => {
+                if ta != tb || da != db {
+                    return false;
+                }
+            }
+            (NodeKind::DocumentType(a), NodeKind::DocumentType(b)) => {
+                if a.name != b.name || a.public_id != b.public_id || a.system_id != b.system_id {
+                    return false;
+                }
+            }
+            (NodeKind::Element(ea), NodeKind::Element(eb)) => {
+                if ea.namespace != eb.namespace || ea.tag_name.as_str() != eb.tag_name.as_str() {
+                    return false;
+                }
+                // Attribute order and prefix are irrelevant; match each
+                // attribute on one side to exactly one on the other by
+                // (namespace, local name, value).
+                let aa = ea.attributes.as_slice();
+                let bb = eb.attributes.as_slice();
+                if aa.len() != bb.len() {
+                    return false;
+                }
+                let mut used = vec![false; bb.len()];
+                for attr in aa {
+                    let found = bb.iter().enumerate().find(|(i, other)| {
+                        !used[*i]
+                            && attr.namespace == other.namespace
+                            && attr_local_name(attr.name.as_str())
+                                == attr_local_name(other.name.as_str())
+                            && attr.value == other.value
+                    });
+                    let Some((i, _)) = found else {
+                        return false;
+                    };
+                    used[i] = true;
+                }
+            }
+            _ => return false,
+        }
+        let ca = doc.children(a);
+        let cb = doc.children(b);
+        if ca.len() != cb.len() {
+            return false;
+        }
+        todo.extend(ca.into_iter().zip(cb));
+    }
+    true
+}
+
+fn n_has_child_nodes(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let (rc, node) = node_core_receiver(heap, this)?;
+    let doc = rc.borrow().live_document()?;
+    Ok(Value::Bool(doc.borrow().first_child(node).is_some()))
+}
+
+/// Resolve a nullable `Node?` argument for `isSameNode`/`isEqualNode`.
+/// `null`/`undefined` and other primitives are simply "not the same node"
+/// (WebIDL nullable argument), unlike `compareDocumentPosition`, whose
+/// non-nullable argument throws on a primitive.
+fn n_is_same_node(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    if args.is_empty() {
+        return Err(err_type("isSameNode: 1 argument required"));
+    }
+    let (rc, node) = node_core_receiver(heap, this)?;
+    let other = node_core_arg(
+        heap,
+        args.first().copied().unwrap_or(Value::Undefined),
+        &rc.borrow(),
+        "isSameNode",
+    )?;
+    Ok(Value::Bool(other.is_some_and(|other| node == other)))
+}
+
+fn n_is_equal_node(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    if args.is_empty() {
+        return Err(err_type("isEqualNode: 1 argument required"));
+    }
+    let (rc, node) = node_core_receiver(heap, this)?;
+    let Some(other) = node_core_arg(
+        heap,
+        args.first().copied().unwrap_or(Value::Undefined),
+        &rc.borrow(),
+        "isEqualNode",
+    )?
+    else {
+        return Ok(Value::Bool(false));
+    };
+    let doc = rc.borrow().live_document()?;
+    Ok(Value::Bool(node_equal(&doc.borrow(), node, other)))
+}
+
+fn n_has_attributes(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let (rc, node) = node_core_receiver(heap, this)?;
+    let doc = rc.borrow().live_document()?;
+    // This native rides the shared wrapper prototype, so `typeof
+    // node.hasAttributes` is `"function"` on every node here (Chrome has no
+    // member at all on non-elements). Returning `false` keeps the common
+    // `if (node.hasAttributes && node.hasAttributes())` guard working; the
+    // prototype split is a larger change and is documented as a divergence.
+    let attrs = {
+        let doc = doc.borrow();
+        match doc.kind(node) {
+            NodeKind::Element(e) => e.attributes.len(),
+            _ => return Ok(Value::Bool(false)),
+        }
+    };
+    Ok(Value::Bool(attrs != 0))
+}
+
+fn n_node_value_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let (rc, node) = node_core_receiver(heap, this)?;
+    let doc = rc.borrow().live_document()?;
+    // Materialise the payload before allocating on the JS heap: GC must not
+    // run while the Document borrow is held (see `n_text_content_get`).
+    let text = {
+        let doc = doc.borrow();
+        match doc.kind(node) {
+            NodeKind::Text(s) => Some(s.to_string()),
+            NodeKind::Comment(s) | NodeKind::ProcessingInstruction { data: s, .. } => {
+                Some(s.to_string())
+            }
+            _ => None,
+        }
+    };
+    match text {
+        Some(s) => Ok(heap
+            .alloc_str(&s)
+            .map_err(|_| NativeError::OutOfMemory)?
+            .into()),
+        None => Ok(Value::Null),
+    }
+}
+
+fn n_node_value_set(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let (rc, node) = node_core_receiver(heap, this)?;
+    // WebIDL performs ToString before the DOM no-op rule is applied: even a
+    // node whose `nodeValue` is null converts (and can throw) first.
+    let v = args.first().copied().unwrap_or(Value::Undefined);
+    let text = if matches!(v, Value::Null | Value::Undefined) {
+        String::new()
+    } else {
+        arg_to_string(heap, v)?
+    };
+    let is_character_data = {
+        let doc = rc.borrow().live_document()?;
+        let doc = doc.borrow();
+        matches!(
+            doc.kind(node),
+            NodeKind::Text(_) | NodeKind::Comment(_) | NodeKind::ProcessingInstruction { .. }
+        )
+    };
+    if !is_character_data {
+        return Ok(Value::Undefined);
+    }
+    {
+        let doc = rc.borrow().live_document()?;
+        doc.borrow_mut().set_text_content(node, &text);
+    }
+    after_dom_mutation_all(heap, &mut rc.borrow_mut(), &[node])?;
+    Ok(Value::Undefined)
+}
+
+fn n_base_uri_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let (rc, _) = node_core_receiver(heap, this)?;
+    let apis = rc.borrow();
+    let fallback = apis.base_url.clone();
+    let resolved = apis
+        .live_document()
+        .ok()
+        .and_then(|doc| {
+            let doc = doc.borrow();
+            doc.descendants(doc.root()).into_iter().find_map(|id| {
+                let NodeKind::Element(el) = doc.kind(id) else {
+                    return None;
+                };
+                if el.namespace != Namespace::Html
+                    || !el.tag_name.as_str().eq_ignore_ascii_case("base")
+                {
+                    return None;
+                }
+                el.attributes.as_slice().iter().find_map(|attr| {
+                    (attr.name.as_str().eq_ignore_ascii_case("href") && !attr.value.is_empty())
+                        .then(|| {
+                            bowser_url::parse(&attr.value, Some(&fallback))
+                                .map(|url| url.serialize())
+                                .unwrap_or_else(|_| fallback.serialize())
+                        })
+                })
+            })
+        })
+        .unwrap_or_else(|| fallback.serialize());
+    Ok(heap
+        .alloc_str(&resolved)
+        .map_err(|_| NativeError::OutOfMemory)?
+        .into())
 }
 
 /// `Element.focus()` v1: spec-plausible no-op. Real focus semantics
@@ -55963,6 +56274,16 @@ mod tests {
             ),
             "true"
         );
+        // Node identity methods accept the merged duplicate too (it keeps
+        // a live handle but loses the canonical wrapper-cache slot).
+        assert_eq!(
+            node_list_str(&mut probe.vm, "__outer.isSameNode(__inner);"),
+            "true"
+        );
+        assert_eq!(
+            node_list_str(&mut probe.vm, "__outer.isEqualNode(__inner);"),
+            "true"
+        );
         // The duplicate works post-parse: production prototype and
         // surface, not a dead shim.
         assert_eq!(
@@ -59249,6 +59570,10 @@ mod tests {
     }
 
     /// Eval `expr`, rendering the primitive result as a string.
+    fn snap_eval_err(vm: &mut Vm, expr: &str) -> bool {
+        vm.eval(expr).is_err()
+    }
+
     fn snap_str(vm: &mut Vm, expr: &str) -> String {
         let v = vm
             .eval(expr)
@@ -59379,6 +59704,235 @@ mod tests {
             snap_str(&mut vm, "document.getElementById('a').isConnected;"),
             "true"
         );
+        remove_context(ContextId(ctx));
+    }
+
+    #[test]
+    fn node_core_has_child_nodes_has_attributes_and_same_node() {
+        let (mut vm, ctx, _doc) = snap_page_vm(
+            "<html><body><div id='a'><span>x</span></div>\
+             <div id='b' class='c'></div></body></html>",
+        );
+        // `hasChildNodes` is true for nodes with element or text children.
+        assert_eq!(
+            snap_str(&mut vm, "document.getElementById('a').hasChildNodes();"),
+            "true"
+        );
+        assert_eq!(
+            snap_str(&mut vm, "document.createElement('p').hasChildNodes();"),
+            "false"
+        );
+        assert_eq!(snap_str(&mut vm, "document.hasChildNodes();"), "true");
+        // Attribute presence is reported for elements only; the document
+        // itself has no attributes.
+        assert_eq!(
+            snap_str(&mut vm, "document.getElementById('a').hasAttributes();"),
+            "true"
+        );
+        assert_eq!(
+            snap_str(&mut vm, "document.createElement('p').hasAttributes();"),
+            "false"
+        );
+        // `hasAttributes` is Element-only in the DOM, even though it rides
+        // the shared wrapper prototype here.
+        assert_eq!(snap_str(&mut vm, "document.hasAttributes();"), "false");
+        // `isSameNode` is strict identity, including the document wrapper.
+        assert_eq!(
+            snap_str(
+                &mut vm,
+                "var a = document.getElementById('a'); a.isSameNode(a);"
+            ),
+            "true"
+        );
+        assert_eq!(
+            snap_str(&mut vm, "a.isSameNode(document.getElementById('b'));"),
+            "false"
+        );
+        assert_eq!(snap_str(&mut vm, "a.isSameNode(document);"), "false");
+        assert_eq!(snap_str(&mut vm, "a.isSameNode(null);"), "false");
+        assert_eq!(snap_str(&mut vm, "document.isSameNode(document);"), "true");
+        // WebIDL `Node?`: only null/undefined map to null; other values throw.
+        assert!(snap_eval_err(&mut vm, "a.isSameNode(1);"));
+        assert!(snap_eval_err(&mut vm, "a.isSameNode({});"));
+        assert!(snap_eval_err(&mut vm, "a.isSameNode();"));
+        // Context-branded non-nodes must not claim the document's identity.
+        assert!(snap_eval_err(
+            &mut vm,
+            "document.isSameNode(new AbortController());"
+        ));
+        assert!(snap_eval_err(
+            &mut vm,
+            "document.isEqualNode(new AbortController());"
+        ));
+        assert!(snap_eval_err(
+            &mut vm,
+            "new AbortController().hasChildNodes();"
+        ));
+        assert_eq!(
+            snap_str(&mut vm, "document.createComment('q').hasAttributes();"),
+            "false"
+        );
+        remove_context(ContextId(ctx));
+    }
+
+    #[test]
+    fn node_core_is_equal_node_is_structural() {
+        let (mut vm, ctx, _doc) = snap_page_vm(
+            "<html><body><div id='a' class='x'>hi<span>y</span></div>\
+             <div class='x' id='a'>hi<span>y</span></div>\
+             <div id='c' class='x'>hi<span>y</span></div></body></html>",
+        );
+        // Attribute order does not matter; names, values, children do.
+        snap_str(
+            &mut vm,
+            "var nodes = document.querySelectorAll('div'); \
+             var one = nodes[0]; var two = nodes[1]; 0",
+        );
+        assert_eq!(snap_str(&mut vm, "one.isEqualNode(two);"), "true");
+        assert_eq!(snap_str(&mut vm, "one.isEqualNode(nodes[2]);"), "false");
+        assert_eq!(
+            snap_str(&mut vm, "one.isEqualNode(document.createElement('div'));"),
+            "false"
+        );
+        assert_eq!(snap_str(&mut vm, "one.isEqualNode(one);"), "true");
+        assert_eq!(snap_str(&mut vm, "one.isEqualNode(null);"), "false");
+        assert!(snap_eval_err(&mut vm, "one.isEqualNode({});"));
+        // Identical trees deeper than the old recursion cap still compare
+        // equal (the tree builder is iterative and uncapped).
+        assert_eq!(
+            snap_str(
+                &mut vm,
+                "var d1 = document.createElement('div');                  var d2 = document.createElement('div');                  var p1 = d1; var p2 = d2;                  for (var i = 0; i < 600; i++) {                    var n1 = document.createElement('div');                    var n2 = document.createElement('div');                    p1.appendChild(n1); p2.appendChild(n2); p1 = n1; p2 = n2;                  }                  d1.isEqualNode(d2);"
+            ),
+            "true"
+        );
+        // Text nodes compare by data; a processed wrapper with the same
+        // data and an element wrapper never compare equal.
+        assert_eq!(
+            snap_str(&mut vm, "one.childNodes[0].isEqualNode(two.childNodes[0]);"),
+            "true"
+        );
+        assert_eq!(
+            snap_str(&mut vm, "one.childNodes[0].isEqualNode(one);"),
+            "false"
+        );
+        remove_context(ContextId(ctx));
+    }
+
+    #[test]
+    fn node_core_node_value_and_base_uri() {
+        let (mut vm, ctx, _doc) = snap_page_vm("<html><body><div id='a'>hi</div></body></html>");
+        // CharacterData wrappers get `nodeValue` from the shared prototype;
+        // for elements and the document it is null and assignment is a no-op.
+        assert_eq!(
+            snap_str(&mut vm, "document.getElementById('a').nodeValue;"),
+            "null"
+        );
+        assert_eq!(snap_str(&mut vm, "document.nodeValue;"), "null");
+        snap_str(
+            &mut vm,
+            "var a = document.getElementById('a'); a.nodeValue = 'ignored'; 0",
+        );
+        assert_eq!(snap_str(&mut vm, "a.nodeValue;"), "null");
+        assert_eq!(snap_str(&mut vm, "a.textContent;"), "hi");
+        // `baseURI` comes from the document's stored URL (the tests below
+        // pin the `<base href>` override separately).
+        assert_eq!(
+            snap_str(&mut vm, "document.baseURI;"),
+            "http://example.com/"
+        );
+        assert_eq!(
+            snap_str(&mut vm, "document.getElementById('a').baseURI;"),
+            "http://example.com/"
+        );
+        remove_context(ContextId(ctx));
+    }
+
+    #[test]
+    fn node_core_node_value_writes_through_and_base_href_is_honoured() {
+        let (mut vm, ctx, _doc) = snap_page_vm(
+            "<html><head><base href='/subdir/'></head>             <body><div id='a'>hi<!--note--></div></body></html>",
+        );
+        // CharacterData wrappers get `nodeValue` from the shared prototype;
+        // the setter writes into the arena and resyncs cached wrappers.
+        assert_eq!(
+            snap_str(
+                &mut vm,
+                "document.getElementById('a').childNodes[0].nodeValue;"
+            ),
+            "hi"
+        );
+        snap_str(
+            &mut vm,
+            "globalThis.__t = document.getElementById('a').childNodes[0]; 0",
+        );
+        snap_str(&mut vm, "__t.nodeValue = 42; 0");
+        assert_eq!(snap_str(&mut vm, "__t.nodeValue;"), "42");
+        assert_eq!(
+            snap_str(&mut vm, "document.getElementById('a').textContent;"),
+            "42"
+        );
+        snap_str(&mut vm, "__t.nodeValue = null; 0");
+        assert_eq!(snap_str(&mut vm, "__t.nodeValue;"), "");
+        assert_eq!(
+            snap_str(&mut vm, "document.getElementById('a').textContent;"),
+            ""
+        );
+        assert_eq!(
+            snap_str(
+                &mut vm,
+                "document.getElementById('a').childNodes[1].nodeValue;"
+            ),
+            "note"
+        );
+        assert_eq!(
+            snap_str(&mut vm, "document.createComment('c').nodeValue;"),
+            "c"
+        );
+        // ToString happens before the DOM no-op rule on non-CharacterData.
+        assert!(snap_eval_err(
+            &mut vm,
+            "document.body.nodeValue = { toString() { throw new Error('x'); } };"
+        ));
+        assert!(snap_eval_err(
+            &mut vm,
+            "document.body.nodeValue = Symbol('s');"
+        ));
+        // The first <base href> overrides the document URL for baseURI.
+        assert_eq!(
+            snap_str(&mut vm, "document.baseURI;"),
+            "http://example.com/subdir/"
+        );
+        remove_context(ContextId(ctx));
+    }
+
+    #[test]
+    fn node_base_uri_skips_empty_first_href() {
+        let (mut vm, ctx, _doc) = snap_page_vm(
+            "<html><head><base href=''><base href='/subdir/'></head><body></body></html>",
+        );
+        // Chrome ignores an empty `href` when selecting the first base URL;
+        // an invalid non-empty URL still wins (and resolves to the fallback).
+        assert_eq!(
+            snap_str(&mut vm, "document.baseURI;"),
+            "http://example.com/subdir/"
+        );
+        remove_context(ContextId(ctx));
+    }
+
+    #[test]
+    fn node_is_equal_node_uses_qualified_element_names() {
+        let (mut vm, ctx, _doc) = snap_page_vm("<html><body></body></html>");
+        snap_str(
+            &mut vm,
+            "var q1 = document.createElementNS('urn:x', 'p:q'); \
+             var q2 = document.createElementNS('urn:x', 'q'); \
+             var q3 = document.createElementNS('urn:y', 'q'); 0",
+        );
+        // Prefixed vs. unprefixed and different namespaces are distinct
+        // element names, even though their local names match.
+        assert_eq!(snap_str(&mut vm, "q1.isEqualNode(q2);"), "false");
+        assert_eq!(snap_str(&mut vm, "q2.isEqualNode(q3);"), "false");
         remove_context(ContextId(ctx));
     }
 
