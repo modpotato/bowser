@@ -142,6 +142,9 @@ mod bindings_mutation_obs;
 /// Navigator detail properties (`hardwareConcurrency`, `deviceMemory`,
 /// `language(s)`, `onLine`, `userAgentData`) on the base page object.
 mod bindings_navigator_details;
+/// `URL.createObjectURL`/`revokeObjectURL`: the per-document object-URL
+/// registry over blob identities (see `bindings_object_url`).
+mod bindings_object_url;
 /// User Timing: `performance.mark`/`measure`/`getEntries*`.
 mod bindings_performance;
 mod bindings_performance_observer;

@@ -597,6 +597,7 @@ pub fn remove_context(id: ContextId) {
     crate::bindings_css_escape::remove_css_escape_context(id);
     crate::bindings_dom_exception::remove_dom_exception_context(id);
     crate::bindings_typed_om::remove_typed_om_context(id);
+    crate::bindings_object_url::remove_object_url_context(id);
     crate::bindings_websocket::remove_websocket_context(id);
     crate::bindings_storage::remove_storage_context(id);
     // Canvas 2D contexts the page created: drop the Rust-side state,
@@ -5237,6 +5238,27 @@ fn install_web_apis_inner(
             def_native(heap, element_proto, "appendChild", n_append_child)?;
             def_native(heap, element_proto, "insertBefore", n_insert_before)?;
             def_native(heap, element_proto, "removeChild", n_remove_child)?;
+            // ChildNode / ParentNode / adjacent-position tree mutation
+            // (DOM §4.2.3 / §4.4.4 / §4.5): `remove` plus the variadic
+            // insert helpers, which take `(Node or DOMString)` arguments
+            // and stringify non-nodes to text nodes. On the shared element
+            // prototype like the core tree natives above, so the document
+            // wrapper (`append`/`prepend`) and upgraded shim wrappers get
+            // them too. `insertAdjacentElement` is element-only per spec,
+            // but there is no per-node-kind prototype here, so text-node
+            // receivers see it as well (and reject with a `TypeError`).
+            def_native(heap, element_proto, "remove", n_element_remove)?;
+            def_native(heap, element_proto, "append", n_element_append)?;
+            def_native(heap, element_proto, "prepend", n_element_prepend)?;
+            def_native(heap, element_proto, "before", n_element_before)?;
+            def_native(heap, element_proto, "after", n_element_after)?;
+            def_native(heap, element_proto, "replaceWith", n_element_replace_with)?;
+            def_native(
+                heap,
+                element_proto,
+                "insertAdjacentElement",
+                n_insert_adjacent_element,
+            )?;
             def_native(heap, element_proto, "matches", n_matches)?;
             def_native(heap, element_proto, "closest", n_closest)?;
             // HTML canvas: `getContext` on the shared element
@@ -6268,6 +6290,8 @@ fn install_web_apis_inner(
 
     // `URL`/`URLSearchParams`/encoding globals.
     crate::bindings_url::install_url(heap, global, &base_url_for_ctor)?;
+    // Object-URL registry: patches the `URL` constructor installed above.
+    crate::bindings_object_url::install_object_url(heap, global, ContextId(id))?;
 
     // `TextEncoder`/`TextDecoder`.
     crate::bindings_encoding::install_encoding(heap, global)?;
@@ -14241,6 +14265,573 @@ fn n_remove_child(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value,
     let mut g = rc.borrow_mut();
     after_dom_mutation(heap, &mut g, &[parent, child])?;
     wrap_node(heap, &mut g, child).map_err(|_| NativeError::OutOfMemory)
+}
+
+// ---------------------------------------------------------------------------
+// ChildNode / ParentNode / adjacent-position mutation natives
+// ---------------------------------------------------------------------------
+//
+// The DOM's "convert nodes into a node" pipeline, shared by `remove`,
+// `before`, `after`, `prepend`, `append`, `replaceWith` and
+// `insertAdjacentElement`: each variadic argument is classified at the
+// WebIDL `(Node or DOMString)` boundary — a non-node value stringifies to
+// a text node — moved into a `DocumentFragment` in argument order, and the
+// fragment is then inserted in one operation, so a fragment's children
+// splice and a same-parent move behave exactly as in a browser.
+//
+// The wrapper bookkeeping mirrors the other tree natives: every landing of
+// [`after_dom_mutation`] gets the inserted nodes, the insertion parent, and
+// the nodes' old parents, so `children`/`parentNode`/`textContent` stay
+// live on both ends of a move.
+
+/// One classified variadic argument: a node the page passed, or the text a
+/// non-node value stringified to.
+enum InsertArg {
+    Node(NodeId),
+    Text(String),
+}
+
+/// The DOM node behind a wrapper-shaped value, or `None` when the value is
+/// not a node wrapper (the `(Node or DOMString)` argument test).
+///
+/// Deliberately stricter than [`target_node`], which answers the document
+/// node for *any* handle-less object (that is what makes the document
+/// wrapper usable as a `this`): here that fallback would turn every plain
+/// object argument into the document node.
+fn node_arg_of(heap: &Heap, v: Value, apis: &WebApis) -> Option<NodeId> {
+    let Value::Object(obj) = v else {
+        return None;
+    };
+    let handle = heap.get_property(obj, Wtf8::from_str(NODE_KEY))?;
+    match handle.value {
+        Value::Int(h) => apis.node_handles.get(&(h as u32)).copied(),
+        _ => None,
+    }
+}
+
+/// Classify one variadic argument. A non-node value goes through
+/// `ToString`, which runs script for objects — so no `WebApis` or
+/// `Document` borrow is held across that call.
+fn classify_insert_arg(
+    heap: &mut Heap,
+    rc: &Rc<RefCell<WebApis>>,
+    v: Value,
+    op: &str,
+) -> Result<InsertArg, NativeError> {
+    let node = {
+        let g = rc.borrow();
+        let known = node_arg_of(heap, v, &g);
+        if known.is_none()
+            && let Value::Object(obj) = v
+            && g.gc_roots.borrow().document_wrapper == Some(obj)
+        {
+            // The document wrapper carries no node handle (see
+            // `node_arg_of`); inserting it is the DOM
+            // `HierarchyRequestError` analogue of `appendChild`'s.
+            return Err(err_type(format!("{op}: cannot insert the document node")));
+        }
+        known
+    };
+    match node {
+        Some(n) => Ok(InsertArg::Node(n)),
+        None => Ok(InsertArg::Text(arg_to_string(heap, v)?)),
+    }
+}
+
+/// Classify a whole variadic list, in argument order.
+fn classify_insert_args(
+    heap: &mut Heap,
+    rc: &Rc<RefCell<WebApis>>,
+    args: &[Value],
+    op: &str,
+) -> Result<Vec<InsertArg>, NativeError> {
+    let mut parts = Vec::with_capacity(args.len());
+    for &v in args {
+        parts.push(classify_insert_arg(heap, rc, v, op)?);
+    }
+    Ok(parts)
+}
+
+/// The `NodeId`s of the node arguments — the spec's `nodes` list, which
+/// the "viable sibling" searches below exclude.
+fn node_ids_of(parts: &[InsertArg]) -> Vec<NodeId> {
+    parts
+        .iter()
+        .filter_map(|p| match p {
+            InsertArg::Node(n) => Some(*n),
+            InsertArg::Text(_) => None,
+        })
+        .collect()
+}
+
+/// The current parents of the node arguments, captured before anything
+/// moves so a cross-parent move re-syncs the tree it left behind.
+fn old_parents_of(doc: &Document, parts: &[InsertArg]) -> Vec<NodeId> {
+    parts
+        .iter()
+        .filter_map(|p| match p {
+            InsertArg::Node(n) => doc.parent(*n),
+            InsertArg::Text(_) => None,
+        })
+        .collect()
+}
+
+/// "Convert nodes into a node": the DOM algorithm's result — a node to
+/// insert plus the `NodeId`s it represents.
+struct ConvertedNodes {
+    /// The node handed to `append_child` / `insert_before` /
+    /// `replace_child`: the single argument itself (which may be a
+    /// fragment the caller passed, spliced by `bowser_dom`), or a fresh
+    /// fragment holding every converted argument.
+    node: NodeId,
+    /// The nodes that land at the insertion point (fragments expanded),
+    /// for the wrapper re-sync.
+    inserted: Vec<NodeId>,
+}
+
+/// "Convert nodes into a node" (DOM §4.2.3.1), with the caller's insertion
+/// `parent` for the cycle check.
+///
+/// A single non-text argument is returned as-is, exactly like the spec's
+/// "if nodes's size is 1, return nodes[0]" — so a lone `append(self)` fails
+/// validation *before* any move, and a lone fragment the page passed keeps
+/// its own splice. Two or more arguments (or a single stringified one) go
+/// into a fresh fragment in argument order.
+///
+/// Rejects — with the `TypeError` shapes the other tree natives use — the
+/// document node, live shadow roots, and cycles, which `Document` would
+/// otherwise absorb as silent no-ops.
+fn build_insert_node(
+    doc: &mut Document,
+    parts: &[InsertArg],
+    parent: NodeId,
+    op: &str,
+) -> Result<ConvertedNodes, NativeError> {
+    // The spec's `(Node or DOMString)` test runs per argument; a lone node
+    // is not wrapped, so its own insertion semantics (fragment splice,
+    // move) apply verbatim.
+    if let [InsertArg::Node(single)] = parts {
+        if matches!(doc.kind(*single), NodeKind::Document) {
+            return Err(err_type(format!("{op}: cannot insert the document node")));
+        }
+        if doc.is_shadow_root(*single) {
+            return Err(err_type(format!("{op}: cannot insert a shadow root")));
+        }
+        let expanded = match doc.kind(*single) {
+            // A fragment the page passed keeps its own splice.
+            NodeKind::DocumentFragment => doc.children(*single),
+            _ => vec![*single],
+        };
+        if expanded
+            .iter()
+            .any(|&n| doc.is_ancestor_or_self_pub(n, parent))
+        {
+            return Err(err_type(format!(
+                "{op}: cannot insert a node inside itself"
+            )));
+        }
+        return Ok(ConvertedNodes {
+            node: *single,
+            inserted: expanded,
+        });
+    }
+    let frag = doc.create_document_fragment();
+    for part in parts {
+        let node = match part {
+            InsertArg::Text(text) => doc.create_text_node(text),
+            InsertArg::Node(n) => {
+                if matches!(doc.kind(*n), NodeKind::Document) {
+                    return Err(err_type(format!("{op}: cannot insert the document node")));
+                }
+                if doc.is_shadow_root(*n) {
+                    return Err(err_type(format!("{op}: cannot insert a shadow root")));
+                }
+                *n
+            }
+        };
+        doc.append_child(frag, node);
+    }
+    let inserted = doc.children(frag);
+    // A fragment's children only become ancestors of the insertion point
+    // once spliced, so the cycle check has to run over the expanded list.
+    if inserted
+        .iter()
+        .any(|&n| doc.is_ancestor_or_self_pub(n, parent))
+    {
+        // The scratch fragment is dropped on the error path: detach what
+        // was moved into it so the rejected arguments end up parentless,
+        // as a browser reports them (`el.parentNode === null` after the
+        // throw).
+        for &n in &inserted {
+            doc.remove(n);
+        }
+        return Err(err_type(format!(
+            "{op}: cannot insert a node inside itself"
+        )));
+    }
+    Ok(ConvertedNodes {
+        node: frag,
+        inserted,
+    })
+}
+
+/// `this`'s first following sibling that is not one of `excluded`: the DOM
+/// "viable next sibling", the reference `after`/`replaceWith` insert before
+/// (it has to survive the argument moves).
+fn next_sibling_outside(doc: &Document, node: NodeId, excluded: &[NodeId]) -> Option<NodeId> {
+    let mut cursor = doc.next_sibling(node);
+    while let Some(n) = cursor {
+        if !excluded.contains(&n) {
+            return Some(n);
+        }
+        cursor = doc.next_sibling(n);
+    }
+    None
+}
+
+/// `this`'s first preceding sibling that is not one of `excluded` (the DOM
+/// "viable previous sibling" behind `before`).
+fn prev_sibling_outside(doc: &Document, node: NodeId, excluded: &[NodeId]) -> Option<NodeId> {
+    let mut cursor = doc.previous_sibling(node);
+    while let Some(n) = cursor {
+        if !excluded.contains(&n) {
+            return Some(n);
+        }
+        cursor = doc.previous_sibling(n);
+    }
+    None
+}
+
+/// Re-sync the wrappers of `touched` and their ancestor chains after a tree
+/// edit (the shared tail of every native below).
+fn resync_after_insert(
+    heap: &mut Heap,
+    rc: &Rc<RefCell<WebApis>>,
+    touched: &[NodeId],
+) -> Result<(), NativeError> {
+    let mut g = rc.borrow_mut();
+    after_dom_mutation(heap, &mut g, touched)
+}
+
+/// `ChildNode.remove()`: detach the receiver from its parent. Silent and
+/// idempotent on a parentless node, like the DOM method. (The parse shim
+/// has its own `remove` for mid-parse elements; that one is stripped at
+/// upgrade — see `SHIM_ELEMENT_OWN_NAMES` — so this is what live pages run.)
+fn n_element_remove(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let touched = {
+        let g = rc.borrow();
+        let doc_rc = g.live_document()?;
+        let mut doc = doc_rc.borrow_mut();
+        let Some(parent) = doc.parent(node) else {
+            return Ok(Value::Undefined);
+        };
+        doc.remove(node);
+        vec![parent, node]
+    };
+    resync_after_insert(heap, &rc, &touched)?;
+    Ok(Value::Undefined)
+}
+
+/// `ParentNode.append(...nodes)`: insert at the end of the receiver's
+/// children, converting non-node arguments to text nodes.
+fn n_element_append(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let parent = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let parts = classify_insert_args(heap, &rc, args, "append")?;
+    let touched = {
+        let g = rc.borrow();
+        let doc_rc = g.live_document()?;
+        let mut doc = doc_rc.borrow_mut();
+        check_can_parent(&doc, parent, "append")?;
+        let mut touched = old_parents_of(&doc, &parts);
+        let converted = build_insert_node(&mut doc, &parts, parent, "append")?;
+        doc.append_child(parent, converted.node);
+        touched.extend(converted.inserted);
+        touched.push(parent);
+        touched
+    };
+    resync_after_insert(heap, &rc, &touched)?;
+    Ok(Value::Undefined)
+}
+
+/// `ParentNode.prepend(...nodes)`: insert before the receiver's first child,
+/// in argument order.
+fn n_element_prepend(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let parent = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let parts = classify_insert_args(heap, &rc, args, "prepend")?;
+    let touched = {
+        let g = rc.borrow();
+        let doc_rc = g.live_document()?;
+        let mut doc = doc_rc.borrow_mut();
+        check_can_parent(&doc, parent, "prepend")?;
+        let mut touched = old_parents_of(&doc, &parts);
+        let converted = build_insert_node(&mut doc, &parts, parent, "prepend")?;
+        // The reference is captured before the splice: every converted
+        // argument lands ahead of the receiver's original first child.
+        let reference = doc.first_child(parent);
+        doc.insert_before(parent, converted.node, reference);
+        touched.extend(converted.inserted);
+        touched.push(parent);
+        touched
+    };
+    resync_after_insert(heap, &rc, &touched)?;
+    Ok(Value::Undefined)
+}
+
+/// `ChildNode.before(...nodes)`: insert the arguments just before the
+/// receiver. A silent no-op when the receiver has no parent (the DOM
+/// algorithm's first step) — but the argument conversion has already run, so
+/// a throwing `toString` still surfaces.
+fn n_element_before(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let parts = classify_insert_args(heap, &rc, args, "before")?;
+    let excluded = node_ids_of(&parts);
+    let touched = {
+        let g = rc.borrow();
+        let doc_rc = g.live_document()?;
+        let mut doc = doc_rc.borrow_mut();
+        let Some(parent) = doc.parent(node) else {
+            return Ok(Value::Undefined);
+        };
+        // Both anchors are captured before anything moves, so an argument
+        // that is a sibling is excluded from the reference search.
+        let viable_prev = prev_sibling_outside(&doc, node, &excluded);
+        let mut touched = old_parents_of(&doc, &parts);
+        let converted = build_insert_node(&mut doc, &parts, parent, "before")?;
+        let reference = match viable_prev {
+            Some(p) => doc.next_sibling(p),
+            None => doc.first_child(parent),
+        };
+        doc.insert_before(parent, converted.node, reference);
+        touched.extend(converted.inserted);
+        touched.push(parent);
+        touched.push(node);
+        touched
+    };
+    resync_after_insert(heap, &rc, &touched)?;
+    Ok(Value::Undefined)
+}
+
+/// `ChildNode.after(...nodes)`: insert the arguments just after the receiver
+/// (a no-op without a parent, as [`n_element_before`]).
+fn n_element_after(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let parts = classify_insert_args(heap, &rc, args, "after")?;
+    let excluded = node_ids_of(&parts);
+    let touched = {
+        let g = rc.borrow();
+        let doc_rc = g.live_document()?;
+        let mut doc = doc_rc.borrow_mut();
+        let Some(parent) = doc.parent(node) else {
+            return Ok(Value::Undefined);
+        };
+        let viable_next = next_sibling_outside(&doc, node, &excluded);
+        let mut touched = old_parents_of(&doc, &parts);
+        let converted = build_insert_node(&mut doc, &parts, parent, "after")?;
+        doc.insert_before(parent, converted.node, viable_next);
+        touched.extend(converted.inserted);
+        touched.push(parent);
+        touched.push(node);
+        touched
+    };
+    resync_after_insert(heap, &rc, &touched)?;
+    Ok(Value::Undefined)
+}
+
+/// `ChildNode.replaceWith(...nodes)`: swap the receiver for the arguments in
+/// its own slot. A silent no-op without a parent; without arguments it is
+/// just a removal (the empty fragment replaces the receiver with nothing).
+fn n_element_replace_with(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let parts = classify_insert_args(heap, &rc, args, "replaceWith")?;
+    let excluded = node_ids_of(&parts);
+    let touched = {
+        let g = rc.borrow();
+        let doc_rc = g.live_document()?;
+        let mut doc = doc_rc.borrow_mut();
+        let Some(parent) = doc.parent(node) else {
+            return Ok(Value::Undefined);
+        };
+        let viable_next = next_sibling_outside(&doc, node, &excluded);
+        let mut touched = old_parents_of(&doc, &parts);
+        let converted = build_insert_node(&mut doc, &parts, parent, "replaceWith")?;
+        // A multi-argument conversion may have moved the receiver into the
+        // fragment; a lone-argument one that is the receiver itself was
+        // rejected above, so it is still in place here.
+        if doc.parent(node) == Some(parent) {
+            doc.replace_child(parent, converted.node, node);
+        } else {
+            doc.insert_before(parent, converted.node, viable_next);
+        }
+        touched.extend(converted.inserted);
+        touched.push(parent);
+        touched.push(node);
+        touched
+    };
+    resync_after_insert(heap, &rc, &touched)?;
+    Ok(Value::Undefined)
+}
+
+/// The four `insertAdjacentElement` positions (`beforebegin`, `afterbegin`,
+/// `beforeend`, `afterend`, matched ASCII case-insensitively).
+enum AdjacentPosition {
+    BeforeBegin,
+    AfterBegin,
+    BeforeEnd,
+    AfterEnd,
+}
+
+/// `Element.insertAdjacentElement(position, element)`: insert an element at
+/// one of the four positions relative to the receiver and return the
+/// argument element (identity preserved: the page's own object).
+///
+/// `position` throws `SyntaxError` when it is none of the four, and
+/// `element` must be an element — a text node, comment, fragment or
+/// non-node throws `TypeError`. Per the DOM algorithm a receiver without a
+/// parent answers `null` for `beforebegin` / `afterend` rather than
+/// throwing, while `afterbegin` / `beforeend` simply work on it.
+fn n_insert_adjacent_element(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    if args.len() < 2 {
+        // WebIDL arity: neither argument is optional.
+        return Err(err_type(format!(
+            "insertAdjacentElement: 2 arguments required, but only {} present",
+            args.len()
+        )));
+    }
+    let raw = arg_to_string(heap, args[0])?;
+    let position = match raw.to_ascii_lowercase().as_str() {
+        "beforebegin" => AdjacentPosition::BeforeBegin,
+        "afterbegin" => AdjacentPosition::AfterBegin,
+        "beforeend" => AdjacentPosition::BeforeEnd,
+        "afterend" => AdjacentPosition::AfterEnd,
+        _ => {
+            return Err(err_syntax(format!(
+                "insertAdjacentElement: the value provided ('{raw}') is not one of \
+                 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'"
+            )));
+        }
+    };
+    let element_value = args[1];
+    let (element, old_parent) = {
+        let g = rc.borrow();
+        let doc_rc = g.live_document()?;
+        let doc = doc_rc.borrow();
+        if !matches!(doc.kind(node), NodeKind::Element(_)) {
+            return Err(err_type(
+                "insertAdjacentElement: receiver is not an element",
+            ));
+        }
+        let Some(el) = node_arg_of(heap, element_value, &g) else {
+            return Err(err_type(
+                "insertAdjacentElement: parameter 2 is not of type 'Element'",
+            ));
+        };
+        if !matches!(doc.kind(el), NodeKind::Element(_)) {
+            return Err(err_type(
+                "insertAdjacentElement: parameter 2 is not of type 'Element'",
+            ));
+        }
+        (el, doc.parent(el))
+    };
+    let touched = {
+        let g = rc.borrow();
+        let doc_rc = g.live_document()?;
+        let mut doc = doc_rc.borrow_mut();
+        let mut touched = Vec::with_capacity(4);
+        if let Some(op) = old_parent {
+            touched.push(op);
+        }
+        // The receiver's own parent, for the two outer positions.
+        let parent = doc.parent(node);
+        let cycle = |doc: &Document, target: NodeId| doc.is_ancestor_or_self_pub(element, target);
+        match position {
+            AdjacentPosition::BeforeBegin => {
+                let Some(parent) = parent else {
+                    return Ok(Value::Null);
+                };
+                if cycle(&doc, parent) {
+                    return Err(err_type(
+                        "insertAdjacentElement: cannot insert an element inside itself",
+                    ));
+                }
+                doc.insert_before(parent, element, Some(node));
+                touched.push(parent);
+            }
+            AdjacentPosition::AfterBegin => {
+                if cycle(&doc, node) {
+                    return Err(err_type(
+                        "insertAdjacentElement: cannot insert an element inside itself",
+                    ));
+                }
+                let reference = doc.first_child(node);
+                doc.insert_before(node, element, reference);
+                touched.push(node);
+            }
+            AdjacentPosition::BeforeEnd => {
+                if cycle(&doc, node) {
+                    return Err(err_type(
+                        "insertAdjacentElement: cannot insert an element inside itself",
+                    ));
+                }
+                doc.append_child(node, element);
+                touched.push(node);
+            }
+            AdjacentPosition::AfterEnd => {
+                let Some(parent) = parent else {
+                    return Ok(Value::Null);
+                };
+                if cycle(&doc, parent) {
+                    return Err(err_type(
+                        "insertAdjacentElement: cannot insert an element inside itself",
+                    ));
+                }
+                let reference = doc.next_sibling(node);
+                doc.insert_before(parent, element, reference);
+                touched.push(parent);
+            }
+        }
+        touched.push(element);
+        touched
+    };
+    resync_after_insert(heap, &rc, &touched)?;
+    Ok(element_value)
 }
 
 // ---------------------------------------------------------------------------
@@ -40639,6 +41230,568 @@ mod tests {
             Value::Str(s) => s.as_wtf8().to_string(),
             _ => panic!("not a string"),
         }
+    }
+
+    // -- ChildNode / ParentNode mutation helpers -------------------------
+
+    /// The receiver's children as readable labels, read straight off the
+    /// DOM (the wrapper's `childNodes` is an accessor, so `get_property`
+    /// cannot see it): the `id` attribute when present, else
+    /// `#text:<data>` for text nodes, else the node kind in lower case.
+    fn child_node_ids(fx: &Fixture, wrapper: Value) -> Vec<String> {
+        // The document wrapper carries no node handle: it *is* the root.
+        let node = match wrapper {
+            Value::Object(o) if fx.heap.get_property(o, Wtf8::from_str(NODE_KEY)).is_none() => {
+                fx.doc.borrow().root()
+            }
+            other => node_of(fx, other),
+        };
+        let doc = fx.doc.borrow();
+        doc.children(node)
+            .into_iter()
+            .map(|child| match doc.kind(child) {
+                NodeKind::Text(data) => format!("#text:{data}"),
+                _ => match doc.get_attribute(child, "id") {
+                    Some(id) => id.to_string(),
+                    None => match doc.kind(child) {
+                        NodeKind::Element(d) => d.tag_name.to_ascii_lowercase(),
+                        NodeKind::Comment(_) => "#comment".to_string(),
+                        NodeKind::DocumentFragment => "#fragment".to_string(),
+                        _ => "#other".to_string(),
+                    },
+                },
+            })
+            .collect()
+    }
+
+    /// The `textContent` of a wrapper, read straight off the DOM (same
+    /// reason as [`child_node_ids`]: the wrapper property may be the retired
+    /// lazy accessor).
+    fn text_of(fx: &Fixture, wrapper: Value) -> String {
+        let node = match wrapper {
+            // The document wrapper carries no node handle: it is the root.
+            Value::Object(o) if fx.heap.get_property(o, Wtf8::from_str(NODE_KEY)).is_none() => {
+                fx.doc.borrow().root()
+            }
+            other => node_of(fx, other),
+        };
+        fx.doc.borrow().text_content(node)
+    }
+
+    #[test]
+    fn element_mutation_remove_detaches_and_is_idempotent() {
+        let mut fx = setup("<html><body><div id=\"a\"><span id=\"s\">x</span></div></body></html>");
+        let a = call_get_element_by_id(&mut fx, "a");
+        let s = call_get_element_by_id(&mut fx, "s");
+        call_method(&mut fx, s, n_element_remove, &[]);
+        // Gone from the tree, wrapper identity and content intact.
+        assert_eq!(prop_val(&fx, obj_of(s), "parentNode"), Value::Null);
+        assert_eq!(child_node_ids(&fx, a), Vec::<String>::new());
+        assert_eq!(text_of(&fx, a), "");
+        assert_eq!(text_of(&fx, s), "x");
+        assert!(fx.doc.borrow().get_element_by_id("s").is_none());
+        // A second remove, and a remove on a never-attached element, are
+        // silent no-ops (the DOM makes the method idempotent).
+        call_method(&mut fx, s, n_element_remove, &[]);
+        let doc_val = global_prop(&fx, "document");
+        let tag = str_val(&mut fx, "div");
+        let lone = call_method(&mut fx, doc_val, n_create_element, &[tag]);
+        call_method(&mut fx, lone, n_element_remove, &[]);
+        assert_eq!(prop_val(&fx, obj_of(lone), "parentNode"), Value::Null);
+    }
+
+    #[test]
+    fn element_mutation_append_and_prepend_convert_strings_to_text_nodes() {
+        let mut fx = setup("<html><body><div id=\"a\"><i id=\"i1\">1</i></div></body></html>");
+        let a = call_get_element_by_id(&mut fx, "a");
+        let doc_val = global_prop(&fx, "document");
+        let tag = str_val(&mut fx, "span");
+        let span = call_method(&mut fx, doc_val, n_create_element, &[tag]);
+        let hello = str_val(&mut fx, "hello");
+        // `(Node or DOMString)` arguments: a string becomes a text node.
+        assert_eq!(
+            call_method(&mut fx, a, n_element_append, &[hello, span]),
+            Value::Undefined
+        );
+        assert_eq!(
+            child_node_ids(&fx, a),
+            vec![
+                "i1".to_string(),
+                "#text:hello".to_string(),
+                "span".to_string()
+            ]
+        );
+        let pre = str_val(&mut fx, "pre");
+        call_method(&mut fx, a, n_element_prepend, &[pre]);
+        assert_eq!(
+            child_node_ids(&fx, a),
+            vec![
+                "#text:pre".to_string(),
+                "i1".to_string(),
+                "#text:hello".to_string(),
+                "span".to_string()
+            ]
+        );
+        // An empty string is still a node (one empty text node), while a
+        // call with no arguments inserts nothing at all.
+        let empty = str_val(&mut fx, "");
+        call_method(&mut fx, a, n_element_append, &[empty]);
+        assert_eq!(child_node_ids(&fx, a).len(), 5);
+        call_method(&mut fx, a, n_element_append, &[]);
+        assert_eq!(child_node_ids(&fx, a).len(), 5);
+        // The wrappers of the appended nodes are live through the new
+        // parent, and `textContent` folds the text nodes in.
+        assert_eq!(prop_val(&fx, obj_of(span), "parentNode"), a);
+        assert_eq!(text_of(&fx, a), "pre1hello");
+    }
+
+    #[test]
+    fn element_mutation_append_moves_an_existing_child_and_resyncs_both_parents() {
+        let mut fx = setup(
+            "<html><body><div id=\"a\"><i id=\"i1\">1</i><i id=\"i2\">2</i></div>\
+             <div id=\"b\"><i id=\"i3\">3</i></div></body></html>",
+        );
+        let a = call_get_element_by_id(&mut fx, "a");
+        let b = call_get_element_by_id(&mut fx, "b");
+        let i1 = call_get_element_by_id(&mut fx, "i1");
+        // i3 is only observed through the child list below; wrapping it keeps
+        // its wrapper alive across the moves (identity is what matters).
+        let _i3 = call_get_element_by_id(&mut fx, "i3");
+        // A same-parent move: i1 goes to the end of a.
+        call_method(&mut fx, a, n_element_append, &[i1]);
+        assert_eq!(
+            child_node_ids(&fx, a),
+            vec!["i2".to_string(), "i1".to_string()]
+        );
+        // A cross-parent move: the old parent's live props re-sync too.
+        call_method(&mut fx, b, n_element_append, &[i1]);
+        assert_eq!(child_node_ids(&fx, a), vec!["i2".to_string()]);
+        assert_eq!(
+            child_node_ids(&fx, b),
+            vec!["i3".to_string(), "i1".to_string()]
+        );
+        assert_eq!(prop_val(&fx, obj_of(i1), "parentNode"), b);
+        assert_eq!(text_of(&fx, b), "31");
+        assert_eq!(text_of(&fx, a), "2");
+    }
+
+    #[test]
+    fn element_mutation_before_and_after_insert_at_the_right_spot() {
+        let mut fx = setup(
+            "<html><body><div id=\"p\"><i id=\"a\">A</i><i id=\"b\">B</i></div></body></html>",
+        );
+        let p = call_get_element_by_id(&mut fx, "p");
+        let b = call_get_element_by_id(&mut fx, "b");
+        let doc_val = global_prop(&fx, "document");
+        let tag = str_val(&mut fx, "u");
+        let u1 = call_method(&mut fx, doc_val, n_create_element, &[tag]);
+        let tag = str_val(&mut fx, "u");
+        let u2 = call_method(&mut fx, doc_val, n_create_element, &[tag]);
+        let text = str_val(&mut fx, "t");
+        call_method(&mut fx, b, n_element_before, &[u1, text]);
+        call_method(&mut fx, b, n_element_after, &[u2]);
+        assert_eq!(
+            child_node_ids(&fx, p),
+            vec![
+                "a".to_string(),
+                "u".to_string(),
+                "#text:t".to_string(),
+                "b".to_string(),
+                "u".to_string()
+            ]
+        );
+        // Sidebar: neither method reparents the receiver itself.
+        assert_eq!(prop_val(&fx, obj_of(b), "parentNode"), p);
+    }
+
+    #[test]
+    fn element_mutation_before_excludes_argument_siblings_from_the_reference_search() {
+        // `C.before(B, A)` over [A, B, C] must leave [B, A, C]: the
+        // reference is the receiver, which the moves must not disturb.
+        let mut fx = setup(
+            "<html><body><div id=\"p\"><i id=\"a\">A</i><i id=\"b\">B</i><i id=\"c\">C</i>\
+             </div></body></html>",
+        );
+        let p = call_get_element_by_id(&mut fx, "p");
+        let a = call_get_element_by_id(&mut fx, "a");
+        let b = call_get_element_by_id(&mut fx, "b");
+        let c = call_get_element_by_id(&mut fx, "c");
+        call_method(&mut fx, c, n_element_before, &[b, a]);
+        assert_eq!(
+            child_node_ids(&fx, p),
+            vec!["b".to_string(), "a".to_string(), "c".to_string()]
+        );
+    }
+
+    #[test]
+    fn element_mutation_before_and_after_without_a_parent_are_silent_no_ops() {
+        let mut fx = setup("<html><body></body></html>");
+        let doc_val = global_prop(&fx, "document");
+        let tag = str_val(&mut fx, "div");
+        let lone = call_method(&mut fx, doc_val, n_create_element, &[tag]);
+        let text = str_val(&mut fx, "orphan-text");
+        // No parent: nothing is inserted anywhere (the DOM algorithm's
+        // first step), and the receiver is untouched.
+        assert_eq!(
+            call_method(&mut fx, lone, n_element_before, &[text]),
+            Value::Undefined
+        );
+        assert_eq!(
+            call_method(&mut fx, lone, n_element_after, &[text]),
+            Value::Undefined
+        );
+        assert_eq!(
+            call_method(&mut fx, lone, n_element_replace_with, &[text]),
+            Value::Undefined
+        );
+        assert_eq!(prop_val(&fx, obj_of(lone), "parentNode"), Value::Null);
+        assert_eq!(child_node_ids(&fx, lone), Vec::<String>::new());
+        let document = global_prop(&fx, "document");
+        assert_eq!(text_of(&fx, document), "");
+    }
+
+    #[test]
+    fn element_mutation_replace_with_swaps_in_place_and_removes_with_no_args() {
+        let mut fx = setup(
+            "<html><body><div id=\"p\"><i id=\"a\">A</i><i id=\"b\">B</i></div></body></html>",
+        );
+        let p = call_get_element_by_id(&mut fx, "p");
+        let a = call_get_element_by_id(&mut fx, "a");
+        let b = call_get_element_by_id(&mut fx, "b");
+        let doc_val = global_prop(&fx, "document");
+        let tag = str_val(&mut fx, "u");
+        let u = call_method(&mut fx, doc_val, n_create_element, &[tag]);
+        let text = str_val(&mut fx, "R");
+        call_method(&mut fx, a, n_element_replace_with, &[u, text]);
+        assert_eq!(
+            child_node_ids(&fx, p),
+            vec!["u".to_string(), "#text:R".to_string(), "b".to_string()]
+        );
+        assert_eq!(prop_val(&fx, obj_of(a), "parentNode"), Value::Null);
+        // No arguments: the receiver is simply removed from its slot.
+        call_method(&mut fx, b, n_element_replace_with, &[]);
+        assert_eq!(
+            child_node_ids(&fx, p),
+            vec!["u".to_string(), "#text:R".to_string()]
+        );
+        assert_eq!(prop_val(&fx, obj_of(b), "parentNode"), Value::Null);
+    }
+
+    #[test]
+    fn element_mutation_replace_with_an_argument_that_sits_next_to_the_receiver() {
+        // `A.replaceWith(B, A)` over [A, B] leaves [B, A]: the reference
+        // survives the moves and the receiver is re-inserted after it.
+        let mut fx = setup(
+            "<html><body><div id=\"p\"><i id=\"a\">A</i><i id=\"b\">B</i></div></body></html>",
+        );
+        let p = call_get_element_by_id(&mut fx, "p");
+        let a = call_get_element_by_id(&mut fx, "a");
+        let b = call_get_element_by_id(&mut fx, "b");
+        call_method(&mut fx, a, n_element_replace_with, &[b, a]);
+        assert_eq!(
+            child_node_ids(&fx, p),
+            vec!["b".to_string(), "a".to_string()]
+        );
+    }
+
+    #[test]
+    fn element_mutation_insert_adjacent_element_covers_the_four_positions() {
+        let mut fx = setup("<html><body><div id=\"p\"><i id=\"b\">B</i></div></body></html>");
+        let p = call_get_element_by_id(&mut fx, "p");
+        let b = call_get_element_by_id(&mut fx, "b");
+        let doc_val = global_prop(&fx, "document");
+        let make = |fx: &mut Fixture| {
+            let tag = str_val(fx, "u");
+            let el = call_method(fx, doc_val, n_create_element, &[tag]);
+            let idk = str_val(fx, "id");
+            let idv = str_val(fx, "u");
+            call_method(fx, el, n_set_attribute, &[idk, idv]);
+            el
+        };
+        let pos = str_val(&mut fx, "beforebegin");
+        let u1 = make(&mut fx);
+        // The method returns the argument element (identity preserved).
+        assert_eq!(
+            call_method(&mut fx, b, n_insert_adjacent_element, &[pos, u1]),
+            u1
+        );
+        let pos = str_val(&mut fx, "afterbegin");
+        let u2 = make(&mut fx);
+        call_method(&mut fx, b, n_insert_adjacent_element, &[pos, u2]);
+        let pos = str_val(&mut fx, "beforeend");
+        let u3 = make(&mut fx);
+        call_method(&mut fx, b, n_insert_adjacent_element, &[pos, u3]);
+        let pos = str_val(&mut fx, "afterend");
+        let u4 = make(&mut fx);
+        call_method(&mut fx, b, n_insert_adjacent_element, &[pos, u4]);
+        assert_eq!(
+            child_node_ids(&fx, p),
+            vec!["u".to_string(), "b".to_string(), "u".to_string()]
+        );
+        assert_eq!(
+            child_node_ids(&fx, b),
+            vec!["u".to_string(), "#text:B".to_string(), "u".to_string()]
+        );
+        // `afterbegin` put its node ahead of the text child.
+        assert_eq!(text_of(&fx, b), "B");
+    }
+
+    #[test]
+    fn element_mutation_insert_adjacent_element_moves_a_sibling_across_the_receiver() {
+        // The two outer positions use the receiver's *current* neighbours:
+        // a sibling passed as the element must itself be skipped as the
+        // reference, just as `after`/`before` skip their argument nodes.
+        let html = "<html><body><div id=\"p\">\
+                    <i id=\"a\">A</i><i id=\"b\">B</i><i id=\"c\">C</i>\
+                    </div></body></html>";
+        let mut fx = setup(html);
+        let p = call_get_element_by_id(&mut fx, "p");
+        let a = call_get_element_by_id(&mut fx, "a");
+        let b = call_get_element_by_id(&mut fx, "b");
+        let c = call_get_element_by_id(&mut fx, "c");
+        let after = str_val(&mut fx, "afterend");
+        call_method(&mut fx, b, n_insert_adjacent_element, &[after, a]);
+        assert_eq!(
+            child_node_ids(&fx, p),
+            vec!["b".to_string(), "a".to_string(), "c".to_string()]
+        );
+        let before = str_val(&mut fx, "beforebegin");
+        call_method(&mut fx, b, n_insert_adjacent_element, &[before, c]);
+        assert_eq!(
+            child_node_ids(&fx, p),
+            vec!["c".to_string(), "b".to_string(), "a".to_string()]
+        );
+        assert_eq!(prop_val(&fx, obj_of(c), "parentNode"), p);
+    }
+
+    #[test]
+    fn element_mutation_insert_adjacent_element_position_is_case_insensitive_and_typed() {
+        let mut fx = setup("<html><body><div id=\"p\"><i id=\"b\">B</i></div></body></html>");
+        let b = call_get_element_by_id(&mut fx, "b");
+        let doc_val = global_prop(&fx, "document");
+        let tag = str_val(&mut fx, "u");
+        let u = call_method(&mut fx, doc_val, n_create_element, &[tag]);
+        // Mixed case is accepted (the DOM lowercases the token).
+        let pos = str_val(&mut fx, "BeforeEnd");
+        assert_eq!(
+            call_method(&mut fx, b, n_insert_adjacent_element, &[pos, u]),
+            u
+        );
+        assert_eq!(
+            child_node_ids(&fx, b),
+            vec!["#text:B".to_string(), "u".to_string()]
+        );
+        // Anything else is a `SyntaxError` naming the four legal values.
+        let bad = str_val(&mut fx, "bogus");
+        let err = call_method_err(&mut fx, b, n_insert_adjacent_element, &[bad, u]);
+        match err {
+            NativeError::SyntaxError(msg) => {
+                assert!(msg.contains("bogus"), "message must quote the value: {msg}");
+                assert!(
+                    msg.contains("beforeBegin"),
+                    "message must list the values: {msg}"
+                );
+            }
+            e => panic!("expected SyntaxError, got {e:?}"),
+        }
+    }
+
+    #[test]
+    fn element_mutation_insert_adjacent_element_rejects_non_elements_and_missing_args() {
+        let mut fx = setup(
+            "<html><body><div id=\"p\"><i id=\"b\">B</i><span id=\"s\"></span></div></body></html>",
+        );
+        let b = call_get_element_by_id(&mut fx, "b");
+        let doc_val = global_prop(&fx, "document");
+        let pos = str_val(&mut fx, "beforebegin");
+        let data = str_val(&mut fx, "text");
+        let text = call_method(&mut fx, doc_val, n_create_text_node, &[data]);
+        // A text node is not an Element.
+        let err = call_method_err(&mut fx, b, n_insert_adjacent_element, &[pos, text]);
+        assert!(
+            matches!(err, NativeError::TypeError(_)),
+            "text node must be rejected: {err:?}"
+        );
+        // Nor is a string (this method takes an Element, not
+        // `(Node or DOMString)`).
+        let pos = str_val(&mut fx, "beforebegin");
+        let raw = str_val(&mut fx, "not-an-element");
+        let err = call_method_err(&mut fx, b, n_insert_adjacent_element, &[pos, raw]);
+        assert!(matches!(err, NativeError::TypeError(_)));
+        // Missing the element argument at all.
+        let pos = str_val(&mut fx, "beforebegin");
+        let err = call_method_err(&mut fx, b, n_insert_adjacent_element, &[pos]);
+        assert!(matches!(err, NativeError::TypeError(_)));
+        // A parentless receiver answers `null` for the two outer
+        // positions instead of throwing.
+        let tag = str_val(&mut fx, "div");
+        let lone = call_method(&mut fx, doc_val, n_create_element, &[tag]);
+        let tag = str_val(&mut fx, "u");
+        let u = call_method(&mut fx, doc_val, n_create_element, &[tag]);
+        let pos = str_val(&mut fx, "beforebegin");
+        assert_eq!(
+            call_method(&mut fx, lone, n_insert_adjacent_element, &[pos, u]),
+            Value::Null
+        );
+        // ...while the two inner positions work on it.
+        let pos = str_val(&mut fx, "beforeend");
+        call_method(&mut fx, lone, n_insert_adjacent_element, &[pos, u]);
+        assert_eq!(child_node_ids(&fx, lone), vec!["u".to_string()]);
+    }
+
+    #[test]
+    fn element_mutation_variadic_helpers_reject_self_insertion_with_a_type_error() {
+        let mut fx = setup("<html><body><div id=\"p\"><i id=\"a\">A</i></div></body></html>");
+        let p = call_get_element_by_id(&mut fx, "p");
+        let a = call_get_element_by_id(&mut fx, "a");
+        // `append`ing a node into itself is rejected by the cycle check.
+        // A lone argument is not wrapped in a fragment (DOM "convert nodes
+        // into a node" returns it directly), so nothing moves: the tree is
+        // intact afterwards, exactly like Chrome's `HierarchyRequestError`.
+        let err = call_method_err(&mut fx, a, n_element_append, &[a]);
+        assert!(matches!(err, NativeError::TypeError(_)), "got {err:?}");
+        assert_eq!(
+            fx.doc.borrow().parent(node_of(&fx, a)),
+            Some(node_of(&fx, p))
+        );
+        assert_eq!(child_node_ids(&fx, p), vec!["a".to_string()]);
+        // A multi-argument call *does* build the fragment first, matching
+        // the browser: the conforming arguments are moved before the cycle
+        // check rejects, so `a` ends up detached and `x` is dropped.
+        let tag = str_val(&mut fx, "u");
+        let doc_val0 = global_prop(&fx, "document");
+        let x = call_method(&mut fx, doc_val0, n_create_element, &[tag]);
+        let err = call_method_err(&mut fx, a, n_element_append, &[a, x]);
+        assert!(matches!(err, NativeError::TypeError(_)), "got {err:?}");
+        // The DOM itself is the authority here: the throw returns before
+        // the wrapper re-sync, so a cached `parentNode` is still the
+        // pre-call value.
+        assert_eq!(fx.doc.borrow().parent(node_of(&fx, a)), None);
+        assert_eq!(child_node_ids(&fx, p), Vec::<String>::new());
+        // Appending into a text node is rejected too (HierarchyRequestError
+        // in a browser; `check_can_parent`'s TypeError here), and nothing
+        // moves.
+        let tag = str_val(&mut fx, "u");
+        let u = call_method(&mut fx, doc_val0, n_create_element, &[tag]);
+        let data = str_val(&mut fx, "t");
+        let text_w = call_method(&mut fx, doc_val0, n_create_text_node, &[data]);
+        let err = call_method_err(&mut fx, text_w, n_element_append, &[u]);
+        assert!(matches!(err, NativeError::TypeError(_)), "got {err:?}");
+        assert_eq!(prop_val(&fx, obj_of(u), "parentNode"), Value::Null);
+        // `insertAdjacentElement`'s inner positions reach the same check on
+        // a parentless receiver.
+        let tag = str_val(&mut fx, "div");
+        let outer = call_method(&mut fx, doc_val0, n_create_element, &[tag]);
+        let pos = str_val(&mut fx, "beforeend");
+        let err = call_method_err(&mut fx, outer, n_insert_adjacent_element, &[pos, outer]);
+        assert!(matches!(err, NativeError::TypeError(_)), "got {err:?}");
+        assert_eq!(child_node_ids(&fx, outer), Vec::<String>::new());
+    }
+
+    #[test]
+    fn element_mutation_document_wrapper_gets_append_and_prepend_but_not_child_node_helpers() {
+        // `ParentNode` covers `Document`; `ChildNode` does not. The shared
+        // prototype hands both to the document wrapper, so `before` et al.
+        // are reachable there too — they are inert, because the document
+        // node has no parent (documented divergence: browsers give
+        // `undefined`).
+        let mut fx = setup("<html><body></body></html>");
+        let doc_val = global_prop(&fx, "document");
+        let doc_obj = obj_of(doc_val);
+        for name in [
+            "append",
+            "prepend",
+            "remove",
+            "before",
+            "after",
+            "replaceWith",
+        ] {
+            assert!(
+                fx.heap
+                    .get_property(doc_obj, Wtf8::from_str(name))
+                    .is_none(),
+                "{name} must not be an own property of the document wrapper"
+            );
+            assert!(
+                prop_on_chain(&fx.heap, doc_val, name).is_some(),
+                "{name} must resolve through the shared element prototype"
+            );
+        }
+        // Appending a text node to the document is inert: `bowser_dom`'s
+        // document-validity rules reject it (browsers throw
+        // HierarchyRequestError) — see the divergence notes.
+        let before = child_node_ids(&fx, doc_val);
+        let text = str_val(&mut fx, "nope");
+        call_method(&mut fx, doc_val, n_element_append, &[text]);
+        assert_eq!(child_node_ids(&fx, doc_val), before);
+    }
+
+    #[test]
+    fn element_mutation_helpers_work_from_page_script() {
+        // End to end through a real `Vm`: proves the prototype install and
+        // the WebIDL `(Node or DOMString)` boundary survive actual JS
+        // dispatch (the unit tests above call the natives directly).
+        let mut vm = Vm::new();
+        let (doc, _) = Document::parse_html(
+            b"<html><body><div id=\"p\"><i id=\"a\">A</i><i id=\"b\">B</i></div>              <div id=\"q\"></div></body></html>",
+        );
+        let doc = Rc::new(RefCell::new(doc));
+        let base = bowser_url::parse("http://example.com/", None).unwrap();
+        let ctx = ContextId(
+            vm.install_page_web_apis(doc.clone(), base, "BowserTest/1.0")
+                .expect("production install"),
+        );
+        // Identity of the method surface on the shared prototype.
+        assert_eq!(
+            node_list_str(
+                &mut vm,
+                "['remove','before','after','prepend','append','replaceWith',                  'insertAdjacentElement'].every(function(n){                     return typeof Element.prototype[n] === 'function'; }).toString();"
+            ),
+            "true"
+        );
+        // `append` / `prepend` with strings in one call, read back through
+        // the live `childNodes` snapshot.
+        assert_eq!(
+            node_list_str(
+                &mut vm,
+                "(function(){                    var q = document.getElementById('q');                    q.append('tail', document.createElement('b'));                    q.prepend('head');                    var out = [];                    for (var i = 0; i < q.childNodes.length; i++) {                      var n = q.childNodes[i];                      out.push(n.nodeName === '#text' ? n.textContent : n.tagName);                    }                    return out.join(',');                  })();"
+            ),
+            "head,tail,B"
+        );
+        // `before` / `after` / `replaceWith` around a live element.
+        assert_eq!(
+            node_list_str(
+                &mut vm,
+                "(function(){                    var p = document.getElementById('p');                    var b = document.getElementById('b');                    b.before('x');                    b.after(document.createElement('u'));                    document.getElementById('a').replaceWith('R');                    var out = [];                    for (var i = 0; i < p.childNodes.length; i++) {                      var n = p.childNodes[i];                      out.push(n.nodeName === '#text' ? n.textContent : n.tagName);                    }                    return out.join(',');                  })();"
+            ),
+            "R,x,I,U"
+        );
+        // `insertAdjacentElement` positions and its return value.
+        assert_eq!(
+            node_list_str(
+                &mut vm,
+                "(function(){                    var p = document.getElementById('p');                    var b = document.getElementById('b');                    var made = document.createElement('em');                    var back = b.insertAdjacentElement('beforebegin', made);                    b.insertAdjacentElement('afterbegin', document.createElement('s'));                    b.insertAdjacentElement('BeforeEnd', document.createElement('s'));                    b.insertAdjacentElement('afterend', document.createElement('s'));                    var out = [];                    for (var i = 0; i < p.childNodes.length; i++) {                      var n = p.childNodes[i];                      out.push(n.nodeName === '#text' ? n.textContent : n.tagName);                    }                    var inner = [];                    for (var j = 0; j < b.childNodes.length; j++) {                      var c = b.childNodes[j];                      inner.push(c.nodeName === '#text' ? c.textContent : c.tagName);                    }                    return (back === made) + '/' + out.join(',') + '/' + inner.join(',');                  })();"
+            ),
+            "true/R,x,EM,I,S,U/S,B,S"
+        );
+        // The error surface through real dispatch: `SyntaxError` for a bad
+        // position, `TypeError` for a non-Element argument.
+        assert_eq!(
+            node_list_str(
+                &mut vm,
+                "(function(){                    var b = document.getElementById('b');                    var results = [];                    try { b.insertAdjacentElement('bogus', document.createElement('i')); }                    catch (e) { results.push(e instanceof SyntaxError); }                    try { b.insertAdjacentElement('beforebegin', 'not-an-element'); }                    catch (e) { results.push(e instanceof TypeError); }                    try { b.appendChild('not-an-element'); }                    catch (e) { results.push(e instanceof TypeError); }                    return results.join(',');                  })();"
+            ),
+            "true,true,true"
+        );
+        // `remove()` from page script, through the wrapper property.
+        assert_eq!(
+            node_list_str(
+                &mut vm,
+                "(function(){                    var b = document.getElementById('b');                    b.remove();                    b.remove();                    return String(document.getElementById('b')) + '/' +                      (document.getElementById('b') === null) + '/' +                      String(b.parentNode);                  })();"
+            ),
+            "null/true/null"
+        );
+        remove_context(ctx);
     }
 
     // -- document -------------------------------------------------------
