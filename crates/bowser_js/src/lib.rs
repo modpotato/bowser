@@ -93,6 +93,8 @@ mod bindings_dom_exception;
 /// document and hands back descriptor objects reading from it (see
 /// `bindings_dom_parse`).
 mod bindings_dom_parse;
+/// `DOMRect`/`DOMRectReadOnly` geometry objects.
+mod bindings_dom_rect;
 /// `DataTransfer`/`DataTransferItem(List)`: the HTML drag data store
 /// (see `bindings_dtl`).
 mod bindings_dtl;

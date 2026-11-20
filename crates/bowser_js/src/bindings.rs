@@ -6120,6 +6120,8 @@ fn install_web_apis_inner(
         apis.invoker.clone(),
     )?;
     crate::bindings_dom_exception::install_dom_exception(heap, global, ContextId(id))?;
+    // `DOMRect`/`DOMRectReadOnly` geometry objects (see `bindings_dom_rect`).
+    crate::bindings_dom_rect::install_dom_rect(heap, global, ContextId(id))?;
     crate::bindings_typed_om::install_typed_om(heap, global, ContextId(id))?;
     // `XMLSerializer`: DOM-node serialization (see `bindings_xml`).
     crate::bindings_xml::install_xml(heap, global, ContextId(id))?;
