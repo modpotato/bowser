@@ -18156,8 +18156,10 @@ fn n_scroll_left_set(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Val
 /// (inherited and accessor members participate): `block` (default
 /// `"start"`), `inline` (default `"nearest"`), `behavior` (default
 /// `"auto"`, deferring to each scroller's CSS `scroll-behavior`).
-/// Unknown keywords are a `TypeError`, per WebIDL enum conversion. A
-/// non-object argument (including none) means all defaults.
+/// Unknown keywords are a `TypeError`, per WebIDL enum conversion. Absent,
+/// `undefined` and `null` mean all defaults; any other primitive is the
+/// historical boolean form, coerced with `ToBoolean` (so `false` means
+/// block `"end"`).
 fn n_scroll_into_view(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
     let rc = apis_rc(heap, this)?;
     let node = {
@@ -18177,8 +18179,20 @@ fn n_scroll_into_view(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Va
             let behavior = parse_scroll_behavior(heap, behavior_v)?;
             (block, inline, behavior)
         }
-        _ => (
+        // WebIDL union: `null`/`undefined` select the dictionary overload
+        // with all members absent; every other non-object value is coerced
+        // with `ToBoolean`. `false` means block "end" (Chrome parity).
+        Value::Undefined | Value::Null => (
             ScrollIntoViewAlign::Start,
+            ScrollIntoViewAlign::Nearest,
+            ScrollBehavior::Auto,
+        ),
+        other => (
+            if other.is_truthy() {
+                ScrollIntoViewAlign::Start
+            } else {
+                ScrollIntoViewAlign::End
+            },
             ScrollIntoViewAlign::Nearest,
             ScrollBehavior::Auto,
         ),
@@ -48525,6 +48539,58 @@ mod tests {
                 behavior: ScrollBehavior::Smooth,
             })
         );
+    }
+
+    #[test]
+    fn scroll_into_view_boolean_and_null_union_forms() {
+        // The historical boolean form is part of the WebIDL union: false
+        // aligns to the end, true to the start. null/undefined take the
+        // dictionary path (all defaults), and any other primitive uses
+        // ToBoolean (0 -> false, 1 -> true).
+        for (arg, expected) in [
+            (Value::Bool(false), ScrollIntoViewAlign::End),
+            (Value::Bool(true), ScrollIntoViewAlign::Start),
+            (Value::Null, ScrollIntoViewAlign::Start),
+            (Value::Undefined, ScrollIntoViewAlign::Start),
+            (Value::Int(0), ScrollIntoViewAlign::End),
+            (Value::Int(1), ScrollIntoViewAlign::Start),
+        ] {
+            let mut fx = setup("<html><body><div id=\"d\"></div></body></html>");
+            let div = call_get_element_by_id(&mut fx, "d");
+            n_scroll_into_view(&mut fx.heap, div, &[arg]).unwrap();
+            let req = take_scroll_into_view_request(fx.ctx.0).expect("request recorded");
+            assert_eq!(req.block, expected, "arg {arg:?}");
+            assert_eq!(req.inline, ScrollIntoViewAlign::Nearest);
+            assert_eq!(req.behavior, ScrollBehavior::Auto);
+        }
+
+        // `ToBoolean` has non-trivial Float and Str arms; pin those too so a
+        // future refactor cannot silently fall back to the dictionary path
+        // (which would align a falsy primitive to the start).
+        for (arg, expected) in [
+            (Value::Float(f64::NAN), ScrollIntoViewAlign::End),
+            (Value::Float(0.0), ScrollIntoViewAlign::End),
+            (Value::Float(-0.0), ScrollIntoViewAlign::End),
+            (Value::Float(1.0), ScrollIntoViewAlign::Start),
+        ] {
+            let mut fx = setup("<html><body><div id=\"d\"></div></body></html>");
+            let div = call_get_element_by_id(&mut fx, "d");
+            n_scroll_into_view(&mut fx.heap, div, &[arg]).unwrap();
+            let req = take_scroll_into_view_request(fx.ctx.0).expect("request recorded");
+            assert_eq!(req.block, expected, "arg {arg:?}");
+        }
+
+        for (text, expected) in [
+            ("", ScrollIntoViewAlign::End),
+            ("x", ScrollIntoViewAlign::Start),
+        ] {
+            let mut fx = setup("<html><body><div id=\"d\"></div></body></html>");
+            let div = call_get_element_by_id(&mut fx, "d");
+            let arg = Value::Str(fx.heap.alloc_str(text).expect("alloc"));
+            n_scroll_into_view(&mut fx.heap, div, &[arg]).unwrap();
+            let req = take_scroll_into_view_request(fx.ctx.0).expect("request recorded");
+            assert_eq!(req.block, expected, "arg {arg:?}");
+        }
     }
 
     #[test]
