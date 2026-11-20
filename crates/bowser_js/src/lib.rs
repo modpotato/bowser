@@ -157,6 +157,9 @@ mod bindings_readablestream;
 /// delivering entries on the shared timer heap after layout settles
 /// (see `bindings_resize`).
 mod bindings_resize;
+/// `navigator.sendBeacon`: a boolean-returning keepalive POST built on the
+/// realm's own `fetch` native (see `bindings_sendbeacon`).
+mod bindings_sendbeacon;
 mod bindings_storage;
 /// CSS Typed OM page surface (`CSSUnitValue`, `CSSKeywordValue`, …).
 mod bindings_typed_om;

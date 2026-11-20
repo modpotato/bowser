@@ -2374,6 +2374,10 @@ pub struct WebApis {
     /// Time origin for event `timeStamp`s.
     time_origin: Instant,
     responses: HashMap<u32, net_fetch::Response>,
+    /// Insertion order for `responses`, so the bounded cache evicts the
+    /// oldest completed fetch first. A long-lived page that fires many
+    /// beacons must not keep every response body alive forever.
+    response_order: Vec<u32>,
     /// Computed-style snapshots: property name -> serialized value.
     styles: HashMap<u32, HashMap<String, String>>,
     /// Completed async fetches awaiting their microtask, by job id.
@@ -2557,6 +2561,7 @@ impl WebApis {
             event_states: HashMap::new(),
             time_origin: Instant::now(),
             responses: HashMap::new(),
+            response_order: Vec::new(),
             styles: HashMap::new(),
             fetch_outcomes: HashMap::new(),
             fetch_promises: HashMap::new(),
@@ -5918,6 +5923,9 @@ fn install_web_apis_inner(
     // completions need it even where the timer globals are skipped.
     def_native(heap, global, FIRE_TASK_KEY, n_fire_task)?;
     def_native(heap, global, "fetch", n_fetch)?;
+    // `navigator.sendBeacon`: captures the realm's own fetch native here,
+    // before the storage layer wraps `global.fetch` (see `bindings_sendbeacon`).
+    crate::bindings_sendbeacon::install_send_beacon(heap, global, ContextId(id))?;
     def_native(heap, global, "getComputedStyle", n_get_computed_style)?;
     // testdriver.js automation bridge: the vendor shim the WPT fixture
     // server appends to `/resources/testdriver.js` calls these natives
@@ -6670,6 +6678,18 @@ impl<'a> BindingRunner<'a> {
                 let handle = g.next_handle();
                 match build_response_object(self.heap, &mut g, handle, &resp) {
                     Ok(v) => {
+                        // Bound the retained response table. The beacon
+                        // path fires one response per call without ever
+                        // resolving a JS promise, so an unbounded table
+                        // leaked every body for the page's lifetime.
+                        const MAX_RETAINED_RESPONSES: usize = 64;
+                        g.response_order.push(handle);
+                        while g.response_order.len() > MAX_RETAINED_RESPONSES {
+                            if let Some(old) = g.response_order.first().copied() {
+                                g.responses.remove(&old);
+                                g.response_order.remove(0);
+                            }
+                        }
                         g.responses.insert(handle, resp);
                         Ok(v)
                     }
