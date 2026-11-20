@@ -42,11 +42,13 @@
 //!   releases early. Bowser's async surfaces are v1 thenables with no
 //!   observable pending state to wait on, so there is nothing to hold
 //!   the lock against.
-//! * **No `LockManager.query()`/`snapshot`.** Querying reports held and
-//!   pending locks by name; the scheduler state exists, but the snapshot
-//!   object shape (`Lock` without a held lock, `pending` counts) is
-//!   surface without a consumer. Deferring with the idb module's
-//!   `databases()` reasoning.
+//! * `LockManager.query()` returns a snapshot of the scheduler state:
+//!   `{held: [...], pending: [...]}`. Each descriptor is a plain
+//!   `{name, mode, clientId: ""}` object, in name order then request order
+//!   for determinism. The spec's `Lock` has a `held` boolean and an
+//!   `ifAvailable` flag; those are omitted here because a listed descriptor
+//!   is held/pending by construction and `ifAvailable` requests never enter
+//!   either list.
 //! * **No `steal` option, no cross-context contention.** Each
 //!   [`ContextId`] owns its own lock table, so two tabs do not contend
 //!   for the same name (the real API is origin-scoped across tabs).
@@ -322,6 +324,7 @@ pub fn install_web_locks(
     with_temp_root(heap, Value::Object(manager), |heap| {
         heap.define_property_str(manager, CTX_KEY, Property::data(Value::Int(ctx.0 as i32)))?;
         def_native(heap, manager, "request", n_request)?;
+        def_native(heap, manager, "query", n_query)?;
         Ok::<(), AllocError>(())
     })?;
 
@@ -843,6 +846,120 @@ fn dict_lookup(heap: &mut Heap, obj: Gc<Object>, name: &str) -> Result<Option<Va
             })
         }
     }
+}
+
+/// One descriptor in a [`n_query`] snapshot. `id` is only a stable sort
+/// key (name, then request order) and is never exposed to the page.
+#[derive(Clone)]
+struct QueryEntry {
+    id: u32,
+    name: String,
+    mode: LockMode,
+}
+
+/// `navigator.locks.query()`: a synchronous snapshot of the in-process
+/// scheduler. Held locks come from the per-name holder table, pending ones
+/// from the per-name FIFO queues. No `Gc` handle is retained past the
+/// borrow of the host table: the snapshot is copied into owned strings and
+/// then built on the heap after the borrow is released.
+fn n_query(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let ctx = ctx_of(heap, this)?;
+    let (mut held, mut pending) = HOSTS.with(|hosts| {
+        let hosts = hosts.borrow();
+        let Some(host) = hosts.get(&ctx.0) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut held = Vec::new();
+        for locks in host.held.values() {
+            for lock in locks {
+                if let Some(request) = host.requests.get(&lock.request) {
+                    held.push(QueryEntry {
+                        id: lock.request,
+                        name: request.name.clone(),
+                        mode: lock.mode,
+                    });
+                }
+            }
+        }
+        let mut pending = Vec::new();
+        for queue in host.queues.values() {
+            for &id in queue {
+                if let Some(request) = host.requests.get(&id) {
+                    pending.push(QueryEntry {
+                        id,
+                        name: request.name.clone(),
+                        mode: request.mode,
+                    });
+                }
+            }
+        }
+        (held, pending)
+    });
+    let key = |e: &QueryEntry| (e.name.clone(), e.id);
+    held.sort_by_key(key);
+    pending.sort_by_key(key);
+
+    let result = heap.alloc_object(Object::new(ObjectKind::Ordinary))?;
+    let result_base = heap.protect(Value::Object(result));
+    let held_array = match build_query_array(heap, &held) {
+        Ok(v) => v,
+        Err(e) => {
+            heap.release_temp(result_base);
+            return Err(e);
+        }
+    };
+    let held_base = heap.protect(Value::Object(held_array));
+    let pending_array = match build_query_array(heap, &pending) {
+        Ok(v) => v,
+        Err(e) => {
+            heap.release_temp(held_base);
+            heap.release_temp(result_base);
+            return Err(e);
+        }
+    };
+    let pending_base = heap.protect(Value::Object(pending_array));
+    let built = with_temp_root(heap, Value::Object(result), |heap| {
+        heap.define_property_str(result, "held", Property::data(Value::Object(held_array)))?;
+        heap.define_property_str(
+            result,
+            "pending",
+            Property::data(Value::Object(pending_array)),
+        )?;
+        Ok::<(), AllocError>(())
+    });
+    heap.release_temp(pending_base);
+    heap.release_temp(held_base);
+    heap.release_temp(result_base);
+    built?;
+    Ok(Value::Object(result))
+}
+
+/// Build one dense array of `Lock`-shaped descriptors.
+fn build_query_array(heap: &mut Heap, entries: &[QueryEntry]) -> Result<Gc<Object>, NativeError> {
+    let array = heap.new_dense_array()?;
+    let array_base = heap.protect(Value::Object(array));
+    let outcome = (|| -> Result<(), NativeError> {
+        for entry in entries {
+            let obj = heap.alloc_object(Object::new(ObjectKind::Ordinary))?;
+            let obj_base = heap.protect(Value::Object(obj));
+            let inner = (|| -> Result<(), NativeError> {
+                let name = Value::Str(heap.alloc_str(&entry.name)?);
+                heap.define_property_str(obj, "name", Property::data(name))?;
+                let mode = Value::Str(heap.alloc_str(entry.mode.as_str())?);
+                heap.define_property_str(obj, "mode", Property::data(mode))?;
+                let client = Value::Str(heap.alloc_str("")?);
+                heap.define_property_str(obj, "clientId", Property::data(client))?;
+                Ok(())
+            })();
+            heap.dense_push(array, Value::Object(obj))?;
+            heap.release_temp(obj_base);
+            inner?;
+        }
+        Ok(())
+    })();
+    heap.release_temp(array_base);
+    outcome?;
+    Ok(array)
 }
 
 /// The [`ContextId`] behind the `LockManager` receiver's hidden tag.
@@ -1883,6 +2000,177 @@ mod tests {
         remove_web_locks_context(fx.ctx);
         drain(&mut fx);
         assert_eq!(fx.invoker.borrow().count(), 0);
+    }
+
+    /// Call `navigator.locks.query()` with the installed native, using the
+    /// installed manager as the receiver.
+    fn call_query(fx: &mut Fx) -> Result<Value, NativeError> {
+        let mgr = manager(fx);
+        let f = match fx
+            .heap
+            .get_property(mgr, Wtf8::from_str("query"))
+            .map(|p| p.value)
+        {
+            Some(Value::Object(o)) => o,
+            other => panic!("query missing: {other:?}"),
+        };
+        let this = Value::Object(manager(fx));
+        match object_kind(f) {
+            ObjectKind::NativeFunction(n) => n(&mut fx.heap, this, &[]),
+            k => panic!("query is not a native: {k:?}"),
+        }
+    }
+
+    /// Decode one list from a query snapshot: `(name, mode, clientId)`.
+    fn query_list(fx: &Fx, snapshot: Value, key: &str) -> Vec<(String, String, String)> {
+        let Value::Object(snapshot) = snapshot else {
+            panic!("snapshot is not an object")
+        };
+        let Value::Object(array) = prop(fx, snapshot, key) else {
+            panic!("{key} is not an array")
+        };
+        (0..fx.heap.dense_len(array))
+            .map(|i| {
+                let Value::Object(entry) = fx.heap.dense_get(array, i).unwrap() else {
+                    panic!("entry is not an object")
+                };
+                (
+                    str_of(prop(fx, entry, "name")),
+                    str_of(prop(fx, entry, "mode")),
+                    str_of(prop(fx, entry, "clientId")),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn query_reports_an_empty_snapshot() {
+        let mut fx = setup();
+        let snapshot = call_query(&mut fx).unwrap();
+        assert!(query_list(&fx, snapshot, "held").is_empty());
+        let snapshot = call_query(&mut fx).unwrap();
+        assert!(query_list(&fx, snapshot, "pending").is_empty());
+    }
+
+    #[test]
+    fn query_lists_held_and_pending_requests() {
+        let mut fx = setup();
+        let name = s(&mut fx, "a");
+        let cb = native_value(&mut fx, recording_native);
+        let first = call_request(&mut fx, &[name, cb]).unwrap();
+        let Value::Object(t) = first else {
+            panic!("request did not return a thenable")
+        };
+        // The first request is armed (and therefore held) immediately.
+        let name2 = s(&mut fx, "a");
+        let cb2 = native_value(&mut fx, recording_native);
+        let second = call_request(&mut fx, &[name2, cb2]).unwrap();
+        let Value::Object(pending) = second else {
+            panic!("second request did not return a thenable")
+        };
+        assert_eq!(prop(&fx, pending, LK_STATE_KEY), int(STATE_PENDING));
+
+        let snapshot = call_query(&mut fx).unwrap();
+        assert_eq!(
+            query_list(&fx, snapshot, "held"),
+            vec![("a".into(), "exclusive".into(), "".into())]
+        );
+        assert_eq!(
+            query_list(&fx, snapshot, "pending"),
+            vec![("a".into(), "exclusive".into(), "".into())]
+        );
+
+        let _ = t;
+        // Both grants run to completion in one drain; the first release
+        // pumps the queued request, whose callback then releases too.
+        drain(&mut fx);
+        let snapshot = call_query(&mut fx).unwrap();
+        assert!(query_list(&fx, snapshot, "held").is_empty());
+        assert!(query_list(&fx, snapshot, "pending").is_empty());
+    }
+
+    #[test]
+    fn query_sorts_descriptors_by_name_then_request_order() {
+        let mut fx = setup();
+        for name in ["z", "a", "m"] {
+            let n = s(&mut fx, name);
+            let cb = native_value(&mut fx, recording_native);
+            call_request(&mut fx, &[n, cb]).unwrap();
+        }
+        let snapshot = call_query(&mut fx).unwrap();
+        let held = query_list(&fx, snapshot, "held");
+        assert_eq!(
+            held,
+            vec![
+                ("a".into(), "exclusive".into(), "".into()),
+                ("m".into(), "exclusive".into(), "".into()),
+                ("z".into(), "exclusive".into(), "".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn query_reports_shared_mode() {
+        let mut fx = setup();
+        let name = s(&mut fx, "s");
+        let opts = fx
+            .heap
+            .alloc_object(Object::new(ObjectKind::Ordinary))
+            .unwrap();
+        let mode = s(&mut fx, "shared");
+        fx.heap
+            .define_property_str(opts, "mode", Property::data(mode))
+            .unwrap();
+        let cb = native_value(&mut fx, recording_native);
+        call_request(&mut fx, &[name, Value::Object(opts), cb]).unwrap();
+        let snapshot = call_query(&mut fx).unwrap();
+        assert_eq!(
+            query_list(&fx, snapshot, "held"),
+            vec![("s".into(), "shared".into(), "".into())]
+        );
+    }
+
+    #[test]
+    fn query_ignores_if_available_requests() {
+        let mut fx = setup();
+        let name = s(&mut fx, "a");
+        let cb = native_value(&mut fx, recording_native);
+        call_request(&mut fx, &[name, cb]).unwrap();
+        let name2 = s(&mut fx, "a");
+        let opts = fx
+            .heap
+            .alloc_object(Object::new(ObjectKind::Ordinary))
+            .unwrap();
+        fx.heap
+            .define_property_str(opts, "ifAvailable", Property::data(Value::Bool(true)))
+            .unwrap();
+        let cb2 = native_value(&mut fx, recording_native);
+        call_request(&mut fx, &[name2, Value::Object(opts), cb2]).unwrap();
+        let snapshot = call_query(&mut fx).unwrap();
+        assert_eq!(query_list(&fx, snapshot, "held").len(), 1);
+        assert!(query_list(&fx, snapshot, "pending").is_empty());
+    }
+
+    #[test]
+    fn query_rejects_a_forged_receiver() {
+        let mut fx = setup();
+        let mgr = manager(&mut fx);
+        let f = match fx
+            .heap
+            .get_property(mgr, Wtf8::from_str("query"))
+            .map(|p| p.value)
+        {
+            Some(Value::Object(o)) => o,
+            other => panic!("query missing: {other:?}"),
+        };
+        let ObjectKind::NativeFunction(n) = object_kind(f) else {
+            panic!("query is not a native")
+        };
+        let err = n(&mut fx.heap, Value::Int(1), &[]).unwrap_err();
+        assert!(
+            matches!(&err, NativeError::TypeError(m) if m.contains("invalid receiver")),
+            "got {err:?}"
+        );
     }
 
     /// How many grants are currently armed on the loop.
