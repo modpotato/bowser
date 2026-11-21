@@ -203,6 +203,8 @@ mod bindings_xhr;
 mod bindings_url;
 /// `URLPattern`: URL pattern matching and named path captures.
 mod bindings_urlpattern;
+/// Host-owned document visibility and focus state.
+mod bindings_visibility;
 /// `navigator.locks` Web Locks API (see `bindings_web_locks`).
 mod bindings_web_locks;
 /// `XMLSerializer`: serialize a live DOM node back into XML syntax.

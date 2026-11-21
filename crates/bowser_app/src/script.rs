@@ -697,6 +697,17 @@ impl PageVm {
             .dispatch_media_change(bowser_js::ContextId(ctx), w, h)
     }
 
+    /// Tell the page whether its document is hidden, firing the
+    /// `visibilitychange` transition. No-op when this realm has no web
+    /// APIs installed; returns whether the dispatch reached the page.
+    pub fn set_document_visibility(&mut self, hidden: bool) -> bool {
+        let Some(ctx) = self.web_api_context() else {
+            return false;
+        };
+        self.vm
+            .set_document_visibility(bowser_js::ContextId(ctx), hidden)
+    }
+
     /// Dispatch a trusted `load` (or `error`) event at an `<img>`
     /// element: the headless pump's late-image drain calls this after
     /// image completions, so late-image `load` listeners run. Returns

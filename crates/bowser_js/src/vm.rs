@@ -16421,6 +16421,24 @@ impl Vm {
         }
     }
 
+    /// Set the document's host visibility flag and dispatch
+    /// `visibilitychange` at it. Returns `true` when the context was live.
+    pub fn set_document_visibility(
+        &mut self,
+        _ctx: crate::bindings::ContextId,
+        hidden: bool,
+    ) -> bool {
+        // Fire inside `eval`: page listeners are bytecode and need the
+        // engine's ACTIVE interpreter, exactly as in `dispatch_media_change`.
+        let src = if hidden { "true" } else { "false" };
+        self.eval(&format!(
+            "globalThis[\"{}\"]({});",
+            crate::bindings_visibility::VIS_FIRE_KEY,
+            src
+        ))
+        .is_ok()
+    }
+
     /// The shared event loop.
     pub fn event_loop(&self) -> Rc<EventLoop> {
         Rc::clone(&self.interp.event_loop)

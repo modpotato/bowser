@@ -613,6 +613,7 @@ pub fn remove_context(id: ContextId) {
     // their respective modules).
     crate::bindings_fullscreen::remove_fullscreen_context(id);
     crate::bindings_dialog::remove_dialog_context(id);
+    crate::bindings_visibility::remove_visibility_context(id);
     crate::bindings_webgl::remove_webgl_context(id);
     crate::bindings_clipboard::remove_clipboard_context(id);
     // Canvas 2D contexts the page created: drop the Rust-side state,
@@ -6357,6 +6358,9 @@ fn install_web_apis_inner(
     // Storage/history/`Response` extensions; the global already carries
     // the web API surface installed above.
     crate::bindings_storage::install_storage(heap, global, ctx)?;
+
+    // Visibility / focus host state for `document.visibilityState`.
+    crate::bindings_visibility::install_visibility(heap, global, ctx)?;
 
     // `URL`/`URLSearchParams`/encoding globals.
     crate::bindings_url::install_url(heap, global, &base_url_for_ctor)?;
