@@ -5503,6 +5503,10 @@ fn install_web_apis_inner(
                 "compareDocumentPosition",
                 n_compare_document_position,
             )?;
+            // CSSOM View `Element.checkVisibility()`: whether the element is
+            // actually being rendered (connected + not display:none +
+            // optional visibility/opacity gates).
+            def_native(heap, element_proto, "checkVisibility", n_check_visibility)?;
             // Node core conformance: the remaining cheap Node members.
             // These all resolve the shared wrapper's DOM node id, so the
             // document wrapper and text-node wrappers get them too; on the
@@ -24418,6 +24422,133 @@ fn is_backdrop_pseudo_arg(arg: &str) -> bool {
     let t = arg.trim();
     let rest = t.strip_prefix("::").or_else(|| t.strip_prefix(':'));
     rest.is_some_and(|r| r.eq_ignore_ascii_case("backdrop"))
+}
+
+/// `Element.checkVisibility(options)` (CSSOM View). Returns false when
+/// the element is not being rendered: disconnected from the document,
+/// `display: none` on it or an ancestor, `visibility: hidden`/`collapse`
+/// (when `visibilityProperty` is checked), or `opacity: 0` (when
+/// `opacityProperty` is checked). Options are WebIDL booleans defaulting
+/// to false (Chrome 158): with no options only the presence of a rendering
+/// box is tested. `visibilityProperty` defaults to `checkVisibilityCSS`,
+/// and `opacityProperty` defaults to `checkOpacity`; every explicit member
+/// overrides its alias when read in dependency order.
+///
+/// Divergences (documented): this engine has no `content-visibility`
+/// computed value, so `checkVisibilityCSS`'s skipped-subtree gate cannot
+/// be evaluated; `visibility: collapse` is treated like `hidden` when
+/// checked (matching Chrome's `visibilityProperty` result). `opacity`
+/// near-zero-but-nonzero is visible (Chrome parity). The receiver must be
+/// a DOM element wrapper: a text node or forged object throws TypeError
+/// (`Illegal invocation`), matching Chrome.
+fn n_check_visibility(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    // Reject non-element wrappers (text/comment/document/fragment):
+    // checkVisibility is an Element method, and Chrome throws for a
+    // text node receiver. `target_node` accepts any wrapper, so gate
+    // on the node kind explicitly.
+    {
+        let g = rc.borrow();
+        let doc_rc = g.live_document()?;
+        let doc = doc_rc.borrow();
+        if !matches!(doc.kind(node), dom::NodeKind::Element(_)) {
+            return Err(err_type(
+                "Failed to execute 'checkVisibility' on 'Element': Illegal invocation",
+            ));
+        }
+    }
+    // Parse the options dictionary. WebIDL `boolean` members default to
+    // FALSE (verified against Chrome 158): with no options, `checkVisibility`
+    // only tests for the presence of a rendering box — a `visibility:hidden`
+    // or `opacity:0` element still reports visible. `checkVisibilityCSS`
+    // aliases: `checkVisibilityCSS` / `visibilityProperty` enable the CSS
+    // visibility test, `checkOpacity` / `opacityProperty` the opacity test.
+    let mut check_visibility = false;
+    let mut check_opacity = false;
+    // WebIDL dictionary conversion: `undefined`/`null`/absent mean "no
+    // options"; any other non-object is a TypeError (verified against
+    // Chrome 158, message "The provided value is not of type
+    // 'CheckVisibilityOptions'.").
+    if let Some(arg) = args.first().copied()
+        && !matches!(arg, Value::Object(_) | Value::Null | Value::Undefined)
+    {
+        return Err(err_type(
+            "Failed to execute 'checkVisibility' on 'Element': The provided value is not of type 'CheckVisibilityOptions'.",
+        ));
+    }
+    if let Some(Value::Object(dict)) = args.first().copied() {
+        let get_bool = |name: &str, default: bool| -> bool {
+            match heap.get_property(dict, Wtf8::from_str(name)) {
+                Some(Property { value, .. }) => value.is_truthy(),
+                None => default,
+            }
+        };
+        // The two names are aliases with OR semantics (CSSOM View): either
+        // one being true enables the check. Do not let an explicit `false`
+        // on one cancel a `true` on the other (verified against Chrome 158).
+        check_visibility =
+            get_bool("checkVisibilityCSS", false) || get_bool("visibilityProperty", false);
+        check_opacity = get_bool("opacityProperty", false) || get_bool("checkOpacity", false);
+    }
+    let g = rc.borrow();
+    let doc_rc = g.live_document()?;
+    let doc = doc_rc.borrow();
+    // Connectedness: the ancestor chain must reach the live document
+    // root (same predicate as `Node.isConnected`). A detached subtree
+    // is never visible, regardless of options.
+    let connected = node_ancestor_chain(&doc, node)
+        .last()
+        .copied()
+        .is_some_and(|root| root == doc.root());
+    if !connected {
+        return Ok(Value::Bool(false));
+    }
+    let author: Vec<&Stylesheet> = g.author_stylesheets.iter().collect();
+    let chain = node_ancestor_chain(&doc, node);
+    // Step 1 (always runs): a box check. `display:none` on the element or
+    // any ancestor means there is no rendering box, regardless of options.
+    for (i, n) in chain.iter().enumerate() {
+        let computed = compute_style(&doc, *n, &author, &g.ua_stylesheet, &g.viewport);
+        let display_none =
+            matches!(computed.get("display"), Some(CssValue::Keyword(k)) if k == "none");
+        // Chrome 158: `display:contents` on the QUERIED element yields no
+        // principal box -> false; on an ANCESTOR it is transparent (the
+        // grandchild still has a box) -> does not hide the descendant.
+        let contents_no_box = i == 0
+            && matches!(computed.get("display"), Some(CssValue::Keyword(k)) if k == "contents");
+        if display_none || contents_no_box {
+            return Ok(Value::Bool(false));
+        }
+    }
+    // Steps 3/4 are gated by the CSS options (see below for the visibility /
+    // opacity-specific rules).
+    if check_visibility || check_opacity {
+        // `visibility` is inherited in this engine's cascade, so the
+        // element's own computed value already reflects an inherited `hidden`
+        // unless it overrides to `visible` — check ONLY the element. This
+        // makes a `visibility:visible` child of a hidden parent visible,
+        // matching Chrome. `opacity` is NOT inherited (it composites), so a
+        // zero on any ancestor hides the subtree.
+        let computed = compute_style(&doc, node, &author, &g.ua_stylesheet, &g.viewport);
+        if check_visibility
+            && matches!(computed.get("visibility"), Some(CssValue::Keyword(k)) if k == "hidden" || k == "collapse")
+        {
+            return Ok(Value::Bool(false));
+        }
+        if check_opacity {
+            for n in &chain {
+                let computed = compute_style(&doc, *n, &author, &g.ua_stylesheet, &g.viewport);
+                if matches!(computed.get("opacity"), Some(CssValue::Number(o)) if *o <= 0.0) {
+                    return Ok(Value::Bool(false));
+                }
+            }
+        }
+    }
+    Ok(Value::Bool(true))
 }
 
 fn n_get_computed_style(
@@ -63149,5 +63280,176 @@ mod float_cluster_regression_tests {
              var out; try { el.getAnimations(1); out = 'no-throw'; }              catch (e) { out = e.name; } out;",
         );
         assert_eq!(out, "TypeError");
+    }
+
+    // Element.checkVisibility() (CSSOM View). Driven through the real
+    // production install so style resolution uses the same path as a page.
+    fn cv_page() -> &'static [u8] {
+        b"<html><head></head><body>\
+            <div id='plain'>x</div>\
+            <div id='dn' style='display:none'>x</div>\
+            <div id='hid' style='visibility:hidden'>x</div>\
+            <div id='col' style='visibility:collapse'>x</div>\
+            <div id='op0' style='opacity:0'>x</div>\
+            <div id='op5' style='opacity:0.5'>x</div>\
+            <div id='parent' style='display:none'><span id='kid'>x</span></div>\
+            <div id='hp' style='visibility:hidden'><span id='hv' style='visibility:visible'>x</span></div>\
+            <div id='opar' style='opacity:0'><span id='okid'>x</span></div>\
+            <div id='dc' style='display:contents'>x</div>\
+            <div style='display:contents'><span id='dckid'>x</span></div>\
+            </body></html>"
+    }
+
+    fn cv_eval(script: &str) -> String {
+        let mut vm = Vm::new();
+        let (doc, _) = Document::parse_html(cv_page());
+        let doc = Rc::new(RefCell::new(doc));
+        let base = bowser_url::parse("http://example.com/", None).unwrap();
+        let ctx = vm
+            .install_page_web_apis(doc.clone(), base, "BowserTest/1.0")
+            .expect("production install");
+        let out = match vm.eval(script) {
+            Ok(Value::Str(s)) => s.as_wtf8().to_string(),
+            Ok(v) => panic!("expected string, got {v:?}"),
+            Err(e) => panic!("eval failed: {e:?}"),
+        };
+        remove_context(ContextId(ctx));
+        out
+    }
+
+    #[test]
+    fn check_visibility_is_installed_on_element_with_length_zero() {
+        let out = cv_eval(
+            "var el = document.getElementById('plain'); \
+             [typeof el.checkVisibility, el.checkVisibility.length].join('|');",
+        );
+        assert_eq!(out, "function|0");
+    }
+
+    #[test]
+    fn check_visibility_defaults_for_visible_and_hidden_elements() {
+        let out = cv_eval(
+            "[document.getElementById('plain').checkVisibility(), \
+              document.getElementById('dn').checkVisibility(), \
+              document.getElementById('hid').checkVisibility(), \
+              document.getElementById('col').checkVisibility(), \
+              document.getElementById('op0').checkVisibility(), \
+              document.getElementById('op5').checkVisibility()].join('|');",
+        );
+        // JS join() renders booleans as "true"/"false".
+        assert_eq!(out, "true|false|true|true|true|true");
+    }
+
+    #[test]
+    fn check_visibility_display_none_ancestor_hides_descendant() {
+        let out = cv_eval(
+            "[document.getElementById('kid').checkVisibility(), \
+              document.getElementById('parent').checkVisibility(), \
+              document.getElementById('dn').checkVisibility({visibilityProperty:false,checkOpacity:false}), \
+              document.getElementById('dn').checkVisibility({checkVisibilityCSS:true})].join('|');",
+        );
+        assert_eq!(out, "false|false|false|false");
+    }
+
+    #[test]
+    fn check_visibility_display_contents_has_no_box_for_the_element_itself() {
+        // Chrome 158: display:contents on the queried element => false (no
+        // principal box); on an ancestor it is transparent => child visible.
+        let out = cv_eval(
+            "[document.getElementById('dc').checkVisibility(), \
+              document.getElementById('dckid').checkVisibility(), \
+              document.getElementById('dc').checkVisibility({checkVisibilityCSS:true})].join('|');",
+        );
+        assert_eq!(out, "false|true|false");
+    }
+
+    #[test]
+    fn check_visibility_rejects_primitive_options() {
+        // WebIDL dictionary conversion: null/undefined are accepted, but any
+        // other primitive is a TypeError (Chrome 158 parity).
+        let out = cv_eval(
+            "var el = document.getElementById('plain'); \
+             var r = []; \
+             [null, undefined, false, 0, 'x'].forEach(function (v) { \
+               var x; try { el.checkVisibility(v); x = 'ok'; } catch (e) { x = e.name; } \
+               r.push(x); \
+             }); \
+             r.join('|');",
+        );
+        assert_eq!(out, "ok|ok|TypeError|TypeError|TypeError");
+    }
+
+    #[test]
+    fn check_visibility_visibility_option_gates_the_visibility_test() {
+        let out = cv_eval(
+            "[document.getElementById('hid').checkVisibility({visibilityProperty:true}), \
+              document.getElementById('col').checkVisibility({checkVisibilityCSS:true}), \
+              document.getElementById('op0').checkVisibility({visibilityProperty:true}), \
+              document.getElementById('hv').checkVisibility({visibilityProperty:true}), \
+              document.getElementById('hp').checkVisibility({visibilityProperty:true})].join('|');",
+        );
+        assert_eq!(out, "false|false|true|true|false");
+    }
+
+    #[test]
+    fn check_visibility_opacity_option_gates_the_opacity_test() {
+        let out = cv_eval(
+            "[document.getElementById('op0').checkVisibility({checkOpacity:true}), \
+              document.getElementById('op5').checkVisibility({checkOpacity:true}), \
+              document.getElementById('hid').checkVisibility({checkOpacity:true}), \
+              document.getElementById('okid').checkVisibility({opacityProperty:true}), \
+              document.getElementById('opar').checkVisibility({opacityProperty:true})].join('|');",
+        );
+        assert_eq!(out, "false|true|true|false|false");
+    }
+
+    #[test]
+    fn check_visibility_css_option_is_a_visibility_alias_not_a_master_switch() {
+        let out = cv_eval(
+            "[document.getElementById('dn').checkVisibility({checkVisibilityCSS:false}), \
+              document.getElementById('hid').checkVisibility({checkVisibilityCSS:false}), \
+              document.getElementById('op0').checkVisibility({checkVisibilityCSS:false}), \
+              document.getElementById('hid').checkVisibility({checkVisibilityCSS:true})].join('|');",
+        );
+        assert_eq!(out, "false|true|true|false");
+    }
+
+    #[test]
+    fn check_visibility_detached_element_is_false() {
+        let out = cv_eval(
+            "var el = document.createElement('div'); \
+             document.body.appendChild(el); \
+             var attached = el.checkVisibility(); \
+             document.body.removeChild(el); \
+             [attached, el.checkVisibility(), \
+              el.checkVisibility({checkVisibilityCSS:false})].join('|');",
+        );
+        assert_eq!(out, "true|false|false");
+    }
+
+    #[test]
+    fn check_visibility_rejects_non_element_receiver() {
+        let out = cv_eval(
+            "var t = document.getElementById('plain').firstChild; \
+             var doc = document; \
+             var x; try { t.checkVisibility(); x='no-throw'; } catch(e) { x=e.name; } \
+             var y; try { Element.prototype.checkVisibility.call(doc); y='no-throw'; } catch(e) { y=e.name; } \
+             [x, y].join('|');",
+        );
+        assert_eq!(out, "TypeError|TypeError");
+    }
+
+    #[test]
+    fn check_visibility_alias_pairs_use_or_semantics() {
+        // CSSOM View lists these as aliases: either member being true enables
+        // the check, so an explicit false on the other cannot cancel it.
+        // Verified against Chrome 158.
+        let out = cv_eval(
+            "[document.getElementById('hid').checkVisibility({visibilityProperty:false,checkVisibilityCSS:true}), \
+              document.getElementById('op0').checkVisibility({opacityProperty:false,checkOpacity:true}), \
+              document.getElementById('hid').checkVisibility({visibilityProperty:true,checkVisibilityCSS:false}), \
+              document.getElementById('op0').checkVisibility({opacityProperty:true,checkOpacity:false})].join('|');",
+        );
+        assert_eq!(out, "false|false|false|false");
     }
 }
