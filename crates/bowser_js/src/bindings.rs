@@ -5241,6 +5241,19 @@ fn install_web_apis_inner(
             // Node/Element surface shared by every element wrapper (and the
             // document wrapper, whose prototype is `element_proto`).
             def_native(heap, element_proto, "getAttribute", n_get_attribute)?;
+            // DOM `Element.getAttributeNames()`: an array of the element's
+            // attribute qualified names in source order. Built with an
+            // explicit native so `name`/`length` match Chrome (0 length).
+            {
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "getAttributeNames",
+                    n_get_attribute_names,
+                    0,
+                )
+                .map_err(|_| AllocError)?;
+                def(heap, element_proto, "getAttributeNames", Value::Object(f))?;
+            }
             // w79k follow-up: `Element.hasAttribute` never existed on
             // any wrapper (not even the parse shim), so
             // table-model-fixup-2's step body threw `callee is not a
@@ -10168,6 +10181,47 @@ fn n_is_equal_node(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value
     };
     let doc = rc.borrow().live_document()?;
     Ok(Value::Bool(node_equal(&doc.borrow(), node, other)))
+}
+
+/// `Element.prototype.getAttributeNames()`: the qualified names of every
+/// attribute on the element, in source order, as a fresh JS array.
+///
+/// The name is the stored *qualified* name (so a parser-adjusted foreign
+/// attribute such as `xlink:href` keeps its prefix), matching Chrome.
+/// The method rides the shared wrapper prototype like `getAttribute`, so
+/// a non-element wrapper resolves to an empty array instead of throwing.
+fn n_get_attribute_names(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let (rc, node) = node_core_receiver(heap, this)?;
+    let doc = rc.borrow().live_document()?;
+    let names: Vec<String> = {
+        let doc = doc.borrow();
+        match doc.kind(node) {
+            NodeKind::Element(e) => e
+                .attributes
+                .as_slice()
+                .iter()
+                .map(|a| a.name.as_str().to_owned())
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let arr = heap
+        .new_dense_array()
+        .map_err(|_| NativeError::OutOfMemory)?;
+    with_temp_root(heap, Value::Object(arr), |heap| {
+        for name in &names {
+            let v = heap.alloc_str(name).map_err(|_| NativeError::OutOfMemory)?;
+            heap.dense_push(arr, Value::Str(v))?;
+        }
+        Ok::<(), NativeError>(())
+    })?;
+    heap.materialize_dense(arr)
+        .map_err(|_| NativeError::OutOfMemory)?;
+    Ok(Value::Object(arr))
 }
 
 fn n_has_attributes(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
@@ -63352,6 +63406,29 @@ mod float_cluster_regression_tests {
              var out; try { el.getAnimations(1); out = 'no-throw'; }              catch (e) { out = e.name; } out;",
         );
         assert_eq!(out, "TypeError");
+    }
+
+    // Element.getAttributeNames(): qualified attribute names in source
+    // order, as a fresh array; driven through the production install.
+    #[test]
+    fn get_attribute_names_returns_names_in_source_order() {
+        let out = eval_with_page(
+            b"<html><body><div id='a' class='x y' data-z='1'></div></body></html>",
+            "var el = document.getElementById('a');              [typeof el.getAttributeNames, el.getAttributeNames.length,               JSON.stringify(el.getAttributeNames()),               JSON.stringify(el.getAttributeNames())].join('|');",
+        );
+        assert_eq!(
+            out,
+            "function|0|[\"id\",\"class\",\"data-z\"]|[\"id\",\"class\",\"data-z\"]"
+        );
+    }
+
+    #[test]
+    fn get_attribute_names_reflects_mutations_and_is_empty_without_attrs() {
+        let out = eval_with_page(
+            b"<html><body><div id='a'></div><span></span></body></html>",
+            "var el = document.getElementById('a');              var sp = document.querySelector('span');              var before = el.getAttributeNames().length;              el.setAttribute('data-new','v');              el.removeAttribute('id');              [before, JSON.stringify(el.getAttributeNames()),               JSON.stringify(sp.getAttributeNames())].join('|');",
+        );
+        assert_eq!(out, "1|[\"data-new\"]|[]");
     }
 
     // Element.checkVisibility() (CSSOM View). Driven through the real
