@@ -133,6 +133,10 @@ mod bindings_idb;
 /// timers on the shared timer heap, with an `IdleDeadline` object per
 /// fire (see `bindings_idle`).
 mod bindings_idle;
+/// Text-input selection: `setSelectionRange`/`select` and the three
+/// selection accessors on the shared element prototype (see
+/// `bindings_input_selection`).
+mod bindings_input_selection;
 /// `IntersectionObserver`: the observe/unobserve/disconnect/
 /// takeRecords surface over the DOM crate's threshold evaluator
 /// (no geometry, no deliveries in v1 — see `bindings_intersection`).

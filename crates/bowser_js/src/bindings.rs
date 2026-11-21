@@ -565,6 +565,8 @@ pub fn remove_context(id: ContextId) {
     crate::bindings_treewalk::remove_treewalk_context(id);
     // Range store per context (see `bindings_range`).
     crate::bindings_range::remove_range_context(id);
+    // Text-input selection state (see `bindings_input_selection`).
+    crate::bindings_input_selection::remove_input_selection_context(id);
     // XMLHttpRequest hosts: pending timers are cancelled and completed
     // responses dropped (see `bindings_xhr`).
     crate::bindings_xhr::remove_xhr_context(id);
@@ -6146,6 +6148,9 @@ fn install_web_apis_inner(
     // `Range` plus a v1 single-range `Selection` (see
     // `bindings_range`).
     crate::bindings_range::install_range(heap, global, ContextId(id))?;
+    // Text-input selection members on the shared element prototype
+    // (see `bindings_input_selection`).
+    crate::bindings_input_selection::install_input_selection(heap, global, ContextId(id))?;
     // User Timing: `performance.mark`/`measure`/`getEntries*` and
     // friends (see `bindings_performance`).
     crate::bindings_performance::install_performance(heap, global, ContextId(id))?;
