@@ -5287,6 +5287,19 @@ fn install_web_apis_inner(
             def_native(heap, element_proto, "remove", n_element_remove)?;
             def_native(heap, element_proto, "append", n_element_append)?;
             def_native(heap, element_proto, "prepend", n_element_prepend)?;
+            // DOM `ParentNode.replaceChildren(...nodes)`: replace every child
+            // with the converted arguments. Shares the `append`/`prepend`
+            // conversion path and lands on both Element and Document.
+            {
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "replaceChildren",
+                    n_element_replace_children,
+                    0,
+                )
+                .map_err(|_| AllocError)?;
+                def(heap, element_proto, "replaceChildren", Value::Object(f))?;
+            }
             def_native(heap, element_proto, "before", n_element_before)?;
             def_native(heap, element_proto, "after", n_element_after)?;
             def_native(heap, element_proto, "replaceWith", n_element_replace_with)?;
@@ -14811,6 +14824,49 @@ fn n_element_prepend(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Val
         // argument lands ahead of the receiver's original first child.
         let reference = doc.first_child(parent);
         doc.insert_before(parent, converted.node, reference);
+        touched.extend(converted.inserted);
+        touched.push(parent);
+        touched
+    };
+    resync_after_insert(heap, &rc, &touched)?;
+    Ok(Value::Undefined)
+}
+
+/// `ParentNode.replaceChildren(...nodes)`: remove the receiver's children,
+/// then insert the converted arguments in their place. Conversion (and its
+/// `TypeError`s) happens before the removal, so a bad argument leaves the
+/// original children intact. Node arguments that are already children have
+/// been moved into the scratch fragment by `build_insert_node`; they are
+/// skipped by the removal loop so they land back in the right place.
+fn n_element_replace_children(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let parent = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let parts = classify_insert_args(heap, &rc, args, "replaceChildren")?;
+    let touched = {
+        let g = rc.borrow();
+        let doc_rc = g.live_document()?;
+        let mut doc = doc_rc.borrow_mut();
+        check_can_parent(&doc, parent, "replaceChildren")?;
+        let mut touched = old_parents_of(&doc, &parts);
+        // Snapshot before the splice: `build_insert_node` moves node
+        // arguments into a scratch fragment (or returns a lone one), so
+        // old children that are also arguments have already left `parent`.
+        // Removing them here would pull them back out of the fragment.
+        let old: Vec<NodeId> = doc.children(parent);
+        let converted = build_insert_node(&mut doc, &parts, parent, "replaceChildren")?;
+        for child in old {
+            if !converted.inserted.contains(&child) {
+                doc.remove(child);
+            }
+        }
+        doc.append_child(parent, converted.node);
         touched.extend(converted.inserted);
         touched.push(parent);
         touched
@@ -63319,6 +63375,64 @@ mod float_cluster_regression_tests {
             ),
             "https://example.com:8443"
         );
+    }
+
+    // ParentNode.replaceChildren(): installed on the shared element
+    // prototype, so both Element and Document inherit it (Chrome parity).
+    #[test]
+    fn replace_children_is_installed_with_chrome_signature() {
+        let out = eval_with_page(
+            anim_page(),
+            "[typeof document.getElementById('a').replaceChildren, \
+              document.getElementById('a').replaceChildren.length, \
+              document.getElementById('a').replaceChildren.name, \
+              typeof document.replaceChildren].join('|');",
+        );
+        assert_eq!(out, "function|0|replaceChildren|function");
+    }
+
+    #[test]
+    fn replace_children_converts_strings_and_clears_on_empty_call() {
+        let out = eval_with_page(
+            anim_page(),
+            "var a = document.getElementById('a'); \
+             a.replaceChildren('x', document.createTextNode('y')); \
+             var r = [a.childNodes.length, a.textContent].join(','); \
+             a.replaceChildren(); \
+             r + '|' + a.childNodes.length;",
+        );
+        assert_eq!(out, "2,xy|0");
+    }
+
+    #[test]
+    fn replace_children_reinserts_arguments_already_children() {
+        let out = eval_with_page(
+            b"<html><body><div id='a'><b id='b'>B</b><i id='i'>I</i></div></body></html>",
+            "var a = document.getElementById('a'), b = document.getElementById('b'), \
+             i = document.getElementById('i'); \
+             a.replaceChildren(b); \
+             // The engine's wrapper cache churns JS identity on DOM
+             // moves (pre-existing: `append(existingChild)` behaves the
+             // same), so assert the DOM state, not `===` on old handles.
+             var r = [a.childNodes.length, a.textContent, b.parentNode === a].join(','); \
+             a.replaceChildren(i, b); \
+             r + '|' + [a.childNodes.length, a.textContent].join(',');",
+        );
+        assert_eq!(out, "1,B,true|2,IB");
+    }
+
+    #[test]
+    fn replace_children_bad_argument_leaves_children_untouched() {
+        let out = eval_with_page(
+            anim_page(),
+            "var a = document.getElementById('a'); \
+             var before = a.textContent; \
+             var error; \
+             try { a.replaceChildren({ toString: function () { throw 'boom'; } }); } \
+             catch (e) { error = String(e); } \
+             [error, a.textContent === before, a.childNodes.length].join('|');",
+        );
+        assert_eq!(out, "boom|true|1");
     }
 
     // getAnimations(): in-effect animations only, with one stable
