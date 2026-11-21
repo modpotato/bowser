@@ -87,6 +87,9 @@ mod bindings_crypto;
 /// `CSS.escape`: serialize a string as a CSS identifier, added to the
 /// realm's existing `CSS` namespace object (see `bindings_css_escape`).
 mod bindings_css_escape;
+/// `CSS.registerProperty`: validated custom-property registration with a
+/// per-realm registry (see `bindings_css_register`).
+mod bindings_css_register;
 /// `customElements` registry and lifecycle callback delivery (see
 /// `bindings_custom_el`).
 mod bindings_custom_el;

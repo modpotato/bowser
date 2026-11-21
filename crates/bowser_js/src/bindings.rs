@@ -601,6 +601,8 @@ pub fn remove_context(id: ContextId) {
     crate::bindings_web_locks::remove_web_locks_context(id);
     // `CSS.escape` context state (stateless, see `bindings_css_escape`).
     crate::bindings_css_escape::remove_css_escape_context(id);
+    // `CSS.registerProperty` per-realm registrations.
+    crate::bindings_css_register::remove_css_register_property_context(id);
     crate::bindings_dom_exception::remove_dom_exception_context(id);
     crate::bindings_typed_om::remove_typed_om_context(id);
     crate::bindings_object_url::remove_object_url_context(id);
@@ -6325,6 +6327,8 @@ fn install_web_apis_inner(
     // `CSS.escape`: adds `escape` to the parse shim's `CSS` namespace
     // (see `bindings_css_escape`).
     crate::bindings_css_escape::install_css_escape(heap, global, ctx)?;
+    // `CSS.registerProperty`: descriptor validation plus a per-realm registry.
+    crate::bindings_css_register::install_css_register_property(heap, global, ctx)?;
     // Navigator detail accessors on the base `navigator` object.
     crate::bindings_navigator_details::install_navigator_details(heap, global, ctx)?;
     // `customElements` registry + lifecycle callbacks (see `bindings_custom_el`).
