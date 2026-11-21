@@ -5507,6 +5507,18 @@ fn install_web_apis_inner(
             // actually being rendered (connected + not display:none +
             // optional visibility/opacity gates).
             def_native(heap, element_proto, "checkVisibility", n_check_visibility)?;
+            // DOM `Node.getRootNode()`: the root of the node's tree, crossing
+            // from a shadow root back to its host (unlike `parentNode`).
+            {
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "getRootNode",
+                    n_get_root_node,
+                    1,
+                )
+                .map_err(|_| AllocError)?;
+                def(heap, element_proto, "getRootNode", Value::Object(f))?;
+            }
             // Node core conformance: the remaining cheap Node members.
             // These all resolve the shared wrapper's DOM node id, so the
             // document wrapper and text-node wrappers get them too; on the
@@ -9794,6 +9806,66 @@ fn node_ancestor_chain(doc: &Document, node: NodeId) -> Vec<NodeId> {
         chain.push(parent);
     }
     chain
+}
+
+/// `Node.prototype.getRootNode(options)`.
+///
+/// The topmost ancestor in the node's tree: a shadow-root child reports
+/// its shadow root, and `composed: true` crosses each fragment→host hop
+/// all the way to the document root. The root itself is returned even
+/// when detached. The options argument runs through WebIDL dictionary
+/// conversion: a non-object (except `null`/`undefined`) is a TypeError,
+/// and `composed` is ToBoolean-coerced.
+fn n_get_root_node(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let composed = match args.first().copied().unwrap_or(Value::Undefined) {
+        Value::Undefined | Value::Null => false,
+        Value::Object(obj) => match dict_get(heap, obj, "composed")? {
+            Some(v) => v.is_truthy(),
+            None => false,
+        },
+        _ => {
+            return Err(err_type(
+                "getRootNode: the provided value is not of type 'GetRootNodeOptions'",
+            ));
+        }
+    };
+    let rc = apis_rc(heap, this)?;
+    let node = target_node(heap, this, &rc.borrow())?;
+    let root = {
+        let g = rc.borrow();
+        let doc_rc = g.live_document()?;
+        let doc = doc_rc.borrow();
+        let mut current = node;
+        loop {
+            match node_ancestor_chain(&doc, current).last().copied() {
+                Some(top) if doc.is_shadow_root(top) => {
+                    if !composed {
+                        break Some(top);
+                    }
+                    match doc.shadow_host_for(top) {
+                        Some(host) => current = host,
+                        None => break Some(top),
+                    }
+                }
+                Some(top) => break Some(top),
+                None => break None,
+            }
+        }
+    };
+    match root {
+        Some(node) => wrap_node_root(heap, &rc, node),
+        None => Ok(Value::Null),
+    }
+}
+
+/// Wrap a resolved root node, keeping the borrow discipline simple.
+fn wrap_node_root(
+    heap: &mut Heap,
+    rc: &std::rc::Rc<std::cell::RefCell<WebApis>>,
+    node: NodeId,
+) -> Result<Value, NativeError> {
+    let mut g = rc.borrow_mut();
+    wrap_node(heap, &mut g, node).map_err(|_| NativeError::OutOfMemory)
 }
 
 /// `Node.prototype.isConnected`: whether this node's root is the live
@@ -63451,5 +63523,85 @@ mod float_cluster_regression_tests {
               document.getElementById('op0').checkVisibility({opacityProperty:true,checkOpacity:false})].join('|');",
         );
         assert_eq!(out, "false|false|false|false");
+    }
+    #[test]
+    fn get_root_node_returns_document_and_self_root() {
+        let out = cv_eval(
+            "[document.getElementById('plain').getRootNode() === document, \
+              document.getRootNode() === document, \
+              document.documentElement.getRootNode() === document].join('|');",
+        );
+        assert_eq!(out, "true|true|true");
+    }
+
+    #[test]
+    fn get_root_node_detached_subtree_returns_its_own_top() {
+        let out = cv_eval(
+            "var box = document.createElement('div'); \
+             var kid = document.createElement('span'); \
+             box.appendChild(kid); \
+             [kid.getRootNode() === box, box.getRootNode() === box, \
+              box.getRootNode().getRootNode() === box].join('|');",
+        );
+        assert_eq!(out, "true|true|true");
+    }
+
+    #[test]
+    fn get_root_node_shadow_and_composed() {
+        let out = cv_eval(
+            "var host = document.getElementById('plain'); \
+             var root = host.attachShadow({mode:'open'}); \
+             var kid = document.createElement('span'); \
+             root.appendChild(kid); \
+             [kid.getRootNode() === root, root.getRootNode() === root, \
+              kid.getRootNode({composed:true}) === document, \
+              root.getRootNode({composed:true}) === document, \
+              kid.getRootNode({composed:false}) === root].join('|');",
+        );
+        assert_eq!(out, "true|true|true|true|true");
+    }
+
+    #[test]
+    fn get_root_node_nested_shadow_composed_crosses_each_host() {
+        let out = cv_eval(
+            "var host = document.getElementById('plain'); \
+             var r1 = host.attachShadow({mode:'open'}); \
+             var inner = document.createElement('div'); \
+             r1.appendChild(inner); \
+             var r2 = inner.attachShadow({mode:'open'}); \
+             var kid = document.createElement('span'); \
+             r2.appendChild(kid); \
+             [kid.getRootNode() === r2, \
+              kid.getRootNode({composed:true}) === document, \
+              r2.getRootNode({composed:true}) === document, \
+              inner.getRootNode() === r1].join('|');",
+        );
+        assert_eq!(out, "true|true|true|true");
+    }
+
+    #[test]
+    fn get_root_node_dictionary_and_receiver_validation() {
+        let out = cv_eval(
+            "var el = document.getElementById('plain'); \
+             function err(f) { try { f(); return 'no-throw'; } catch(e) { return e.name; } } \
+             [err(function(){ el.getRootNode(1); }), \
+              err(function(){ el.getRootNode('x'); }), \
+              err(function(){ el.getRootNode(Symbol()); }), \
+              el.getRootNode(null) === document, \
+              el.getRootNode(undefined) === document, \
+              el.getRootNode({composed:0}) === document, \
+              el.getRootNode({composed:''}) === document].join('|');",
+        );
+        assert_eq!(out, "TypeError|TypeError|TypeError|true|true|true|true");
+    }
+
+    #[test]
+    fn get_root_node_is_installed_with_native_shape() {
+        let out = cv_eval(
+            "[typeof document.getElementById('plain').getRootNode, \
+              document.getElementById('plain').getRootNode.length, \
+              document.getElementById('plain').getRootNode.name].join('|');",
+        );
+        assert_eq!(out, "function|1|getRootNode");
     }
 }
