@@ -78,6 +78,9 @@ mod bindings_broadcast;
 /// `<canvas>` 2D context bindings: `getContext("2d")` records
 /// commands into the paint-side registry (see `bowser_paint::canvas`).
 mod bindings_canvas;
+/// `navigator.clipboard`: copy/paste text through a per-context buffer
+/// with promise-like thenables (see `bindings_clipboard`).
+mod bindings_clipboard;
 /// `crypto.getRandomValues`/`randomUUID`: CSPRNG-backed WebCrypto
 /// surface over `bowser_net::crypto` (see `bindings_crypto`).
 mod bindings_crypto;
@@ -87,8 +90,14 @@ mod bindings_css_escape;
 /// `customElements` registry and lifecycle callback delivery (see
 /// `bindings_custom_el`).
 mod bindings_custom_el;
+/// `HTMLDialogElement` interface object: brand-checked `instanceof` and
+/// dialog methods delegating to the engine state machine (see `bindings_dialog`).
+mod bindings_dialog;
 /// `DOMException` global with legacy name/code table.
 mod bindings_dom_exception;
+/// `Element.toggleAttribute` and `insertAdjacentHTML` using the engine’s
+/// fragment parser (see `bindings_dom_extras`).
+mod bindings_dom_extras;
 /// `DOMParser.parseFromString`: parses HTML into a detached
 /// document and hands back descriptor objects reading from it (see
 /// `bindings_dom_parse`).
@@ -113,6 +122,9 @@ mod bindings_file;
 /// Web `FormData`: name/value pairs, copy-on-construct form walks,
 /// and the full iteration surface (see `bindings_form_data`).
 mod bindings_form_data;
+/// Fullscreen API: `requestFullscreen`/`exitFullscreen` and the
+/// `fullscreenchange` listener surface (see `bindings_fullscreen`).
+mod bindings_fullscreen;
 /// IndexedDB throw-not-implemented stub surface: `indexedDB.open` /
 /// `deleteDatabase` hand back requests that always fail with a
 /// `NotSupportedError`-shaped error event (see `bindings_idb`).
@@ -165,6 +177,9 @@ mod bindings_sendbeacon;
 mod bindings_storage;
 /// CSS Typed OM page surface (`CSSUnitValue`, `CSSKeywordValue`, …).
 mod bindings_typed_om;
+/// `WebGLRenderingContext` stub surface: constants, state recording and
+/// `canvas.getContext("webgl")` (see `bindings_webgl`).
+mod bindings_webgl;
 /// `WebSocket` (RFC 6455) client with worker-backed frames.
 mod bindings_websocket;
 /// Storage, history (including the [`JsHistoryOp`] queue drained by the

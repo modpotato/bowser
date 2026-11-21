@@ -18,6 +18,7 @@
 
 mod cascade;
 mod cbprops;
+pub mod color_mix;
 mod kwatom;
 mod matching;
 mod math_functions;

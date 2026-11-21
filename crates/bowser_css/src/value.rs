@@ -4131,6 +4131,9 @@ fn parse_function(
         "hwb" => parse_hwb(body),
         "lab" => parse_lab(body),
         "lch" => parse_lch(body),
+        "color-mix" => crate::color_mix::color_mix_from_tokens(body)
+            .map(CssValue::Color)
+            .ok_or(ValueError),
         name if is_math_fn_name(name) => parse_math_function(name, body, depth),
         "calc-size" => parse_calc_size(body, depth),
         "repeat" => parse_repeat(body, depth, preserve_case),

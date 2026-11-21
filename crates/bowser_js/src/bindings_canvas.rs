@@ -1155,7 +1155,8 @@ pub(crate) fn n_get_context(
     // `ToString` may run script: outside every borrow.
     let ctx_type = arg_to_string(heap, args.first().copied().unwrap_or(Value::Undefined))?;
     if ctx_type != "2d" {
-        return Ok(Value::Null);
+        return crate::bindings_webgl::try_get_context(heap, this, &ctx_type)
+            .map(|ctx| ctx.unwrap_or(Value::Null));
     }
     // Gate to `<canvas>` elements: the shared element prototype carries
     // this native, so a call on a `<div>` resolves a node fine but is
@@ -1942,10 +1943,17 @@ mod tests {
             n_get_context(&mut fx.heap, div, &[t2d]),
             Ok(Value::Null)
         ));
-        // Unknown context types: null.
+        // `"webgl"` is now served by the WebGL binding; an unrelated
+        // context type still returns null (both go through
+        // `try_get_context` for the non-2d arm).
         let webgl = Value::Str(fx.heap.alloc_str("webgl").unwrap());
         assert!(matches!(
             n_get_context(&mut fx.heap, el_c, &[webgl]),
+            Ok(Value::Object(_))
+        ));
+        let bogus = Value::Str(fx.heap.alloc_str("bogus").unwrap());
+        assert!(matches!(
+            n_get_context(&mut fx.heap, el_c, &[bogus]),
             Ok(Value::Null)
         ));
         // Missing argument: null (ToString(undefined)).

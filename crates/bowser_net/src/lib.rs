@@ -14,5 +14,6 @@ pub mod http2;
 pub mod http_cache;
 mod pool;
 pub mod psl;
+pub mod timing;
 pub mod tls;
 pub mod websocket;

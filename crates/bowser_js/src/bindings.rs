@@ -603,6 +603,12 @@ pub fn remove_context(id: ContextId) {
     crate::bindings_urlpattern::remove_urlpattern_context(id);
     crate::bindings_websocket::remove_websocket_context(id);
     crate::bindings_storage::remove_storage_context(id);
+    // Fullscreen/Dialog/WebGL/Clipboard per-context hosts (see
+    // their respective modules).
+    crate::bindings_fullscreen::remove_fullscreen_context(id);
+    crate::bindings_dialog::remove_dialog_context(id);
+    crate::bindings_webgl::remove_webgl_context(id);
+    crate::bindings_clipboard::remove_clipboard_context(id);
     // Canvas 2D contexts the page created: drop the Rust-side state,
     // the paint-side node bindings, and the registry lists (the
     // registry is process-global, so without this a closed tab would
@@ -5268,6 +5274,20 @@ fn install_web_apis_inner(
                 n_insert_adjacent_element,
             )?;
             def_native(heap, element_proto, "matches", n_matches)?;
+            // `toggleAttribute`/`insertAdjacentHTML` (see
+            // `bindings_dom_extras`).
+            def_native(
+                heap,
+                element_proto,
+                "toggleAttribute",
+                crate::bindings_dom_extras::n_toggle_attribute,
+            )?;
+            def_native(
+                heap,
+                element_proto,
+                "insertAdjacentHTML",
+                crate::bindings_dom_extras::n_insert_adjacent_html,
+            )?;
             def_native(heap, element_proto, "closest", n_closest)?;
             // HTML canvas: `getContext` on the shared element
             // prototype (returns `null` on non-canvas elements, see
@@ -6047,6 +6067,14 @@ fn install_web_apis_inner(
         apis.event_loop.clone(),
         apis.invoker.clone(),
     )?;
+    // Fullscreen API: element/document methods plus the change/error
+    // listener surface (see `bindings_fullscreen`).
+    crate::bindings_fullscreen::install_fullscreen(
+        heap,
+        global,
+        ContextId(id),
+        apis.invoker.clone(),
+    )?;
     // `Blob`/`Blob.prototype.slice`: part collection over ordinary
     // objects and async text/arrayBuffer reads on the shared timer
     // heap (see `bindings_blob`).
@@ -6297,6 +6325,19 @@ fn install_web_apis_inner(
         registered.borrow().event_loop.clone(),
         registered.borrow().invoker.clone(),
     )?;
+    // `HTMLDialogElement` interface object delegating to the engine
+    // dialog state machine (see `bindings_dialog`).
+    crate::bindings_dialog::install_dialog(heap, global, ctx)?;
+    // `WebGLRenderingContext` surface (see `bindings_webgl`).
+    crate::bindings_webgl::install_webgl(heap, global, ctx)?;
+    // `navigator.clipboard` text copy/paste (see `bindings_clipboard`).
+    crate::bindings_clipboard::install_clipboard(
+        heap,
+        global,
+        ctx,
+        registered.borrow().event_loop.clone(),
+        registered.borrow().invoker.clone(),
+    )?;
     // Storage/history/`Response` extensions; the global already carries
     // the web API surface installed above.
     crate::bindings_storage::install_storage(heap, global, ctx)?;
@@ -6528,6 +6569,11 @@ impl<'a> BindingRunner<'a> {
                 // Intervals live in the timers module; offer those first.
                 let ctx = self.apis.borrow().context_id();
                 if crate::bindings_timers::try_run_timer_task(self.heap, ctx, task) {
+                    return true;
+                }
+                // `navigator.clipboard` thenable deliveries (see
+                // `bindings_clipboard`).
+                if crate::bindings_clipboard::try_run_clipboard_task(self.heap, ctx, task) {
                     return true;
                 }
                 // Idle callbacks ride the same timer heap under their own

@@ -60,9 +60,19 @@
 //! zero it did not compute: `markdown_summary` omits those rows entirely.
 //!
 //! Group row ids are capped at [`MAX_IDS_PER_GROUP`] with an "and N more"
-//! remainder; the count column always reports the true size. Cells are
-//! escaped for markdown (a `|` or a newline in a test id cannot forge a
-//! column or a row), because report documents are untrusted input.
+//! remainder; the count column always reports the true size. Report
+//! documents are untrusted input, so every cell is escaped before it is
+//! written: a `|` cannot open a column, a newline cannot forge a row, and
+//! `<`/`&` cannot start markup. A code span is only opened around a prefix
+//! that contains no backtick, so no value can close a span early and swallow
+//! the separator after it. Characters with no readable form in a cell — C0/C1
+//! controls, line and paragraph separators, bidi overrides and isolates,
+//! zero-width formatting — become a space or U+FFFD, so a row can neither
+//! split nor be visually reordered.
+//!
+//! Each cell is also truncated at [`MAX_CELL_CHARS`] characters with a `…`
+//! marker. Truncation happens on the raw text before escaping, so a cell
+//! can never end part-way through an escape sequence.
 //!
 //! Both renderers are pure functions of their inputs, so the output is
 //! byte-stable across runs and safe to paste into a triage note or a PR
@@ -273,14 +283,34 @@ pub fn subtest_deltas(baseline: &ReportSet, current: &ReportSet) -> Vec<SubtestD
     deltas
 }
 
-/// Subtest name to status. Duplicate names within a test follow the same
-/// last-wins rule as duplicate test ids.
+/// Subtest name to status.
+///
+/// A page can emit two assertions with the same name (a `.any.js` variant
+/// reusing a label, or a hostile report). Duplicates are folded with the
+/// *worst* status winning, not the last: [`HarnessResult::is_green`] reads
+/// every row in order too, so "any non-`PASS` row makes the name red" is the
+/// only rule under which a per-subtest flip can never contradict the
+/// per-test verdict it sits inside.
+///
+/// Last-wins would let a `FAIL` row hidden behind a later `PASS` produce a
+/// spurious "went red" delta for a test whose greenness did not change, and a
+/// `PASS` hidden behind a `FAIL` would hide a real flip. Ties are broken by
+/// first appearance, so the reported status string is stable for a given
+/// document.
 fn subtest_statuses(result: &HarnessResult) -> BTreeMap<&str, &SubtestStatus> {
-    result
-        .subtests
-        .iter()
-        .map(|s| (s.name.as_str(), &s.status))
-        .collect()
+    let mut folded: BTreeMap<&str, &SubtestStatus> = BTreeMap::new();
+    for sub in &result.subtests {
+        match folded.get(sub.name.as_str()) {
+            // Only a non-passing status can displace an entry: that is the
+            // row `is_green` would go red on.
+            Some(existing) if **existing != SubtestStatus::Pass => {}
+            Some(_) if sub.status == SubtestStatus::Pass => {}
+            _ => {
+                folded.insert(sub.name.as_str(), &sub.status);
+            }
+        }
+    }
+    folded
 }
 
 /// Path depth used by the CLI when it does not ask for another one.
@@ -299,6 +329,17 @@ pub const DEFAULT_PREFIX_DEPTH: usize = 1;
 /// and the count plus the prefix is the actionable part; the ids are there
 /// only to give a human a starting point.
 pub const MAX_IDS_PER_GROUP: usize = 8;
+
+/// How many characters of one test id or prefix a markdown cell keeps before
+/// it stops and appends `…`.
+///
+/// Ids come from report documents and can be any length: without a cap a
+/// single multi-megabyte id would dominate the table (and the terminal it is
+/// printed in) while telling a human nothing past the first line. The cap is
+/// applied to the raw text before escaping, so a cell never ends inside an
+/// escape sequence, and it never affects the counts — those are computed from
+/// the untruncated ids.
+pub const MAX_CELL_CHARS: usize = 256;
 
 /// The directory prefix a test id belongs to, `depth` levels deep.
 ///
@@ -536,7 +577,15 @@ fn ids_cell(tests: &[String]) -> String {
         if i > 0 {
             cell.push_str(", ");
         }
-        cell.push_str(&md_cell(id));
+        let rendered = md_cell(id);
+        if rendered.is_empty() {
+            // A blank cell reads like a rendering failure, not like an id.
+            // Only a genuinely empty id reaches this: every other id has at
+            // least one character, escaped or replaced.
+            cell.push_str("(empty)");
+        } else {
+            cell.push_str(&rendered);
+        }
     }
     if tests.len() > shown {
         cell.push_str(&format!(" and {} more", tests.len() - shown));
@@ -550,32 +599,101 @@ fn ids_cell(tests: &[String]) -> String {
 /// A code span reads better for a path, but a backtick inside the value
 /// would close the span early and leave the rest of the cell (including a
 /// `|`, once unescaped) to be read as markdown, so those values fall back to
-/// [`md_cell`].
+/// [`md_cell`]. Inside the span the escapes are [`code_cell`]'s: a path that
+/// contains `<` or `&` keeps them literally, because a renderer shows a code
+/// span as typed.
 fn code_or_plain(s: &str) -> String {
     if s.contains('`') {
         md_cell(s)
     } else {
-        format!("`{}`", md_cell(s))
+        format!("`{}`", code_cell(s))
     }
 }
 
-/// Make `s` safe for one markdown table cell.
+/// Whether `c` is formatting a reader cannot see, only be confused by.
+///
+/// Bidi overrides and isolates reorder the glyphs around them, so a cell
+/// carrying U+202E can render as something other than the id it contains;
+/// zero-width characters and the soft hyphen hide content outright. None of
+/// them belong in a triage table.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Make `s` safe for one markdown table cell, outside any inline span.
 ///
 /// Test ids come from report documents, so they are attacker-shaped input as
-/// far as this renderer is concerned: an unescaped `|` would open a new
-/// column and a newline would break the row (and could forge a following
-/// row). Control characters have no readable form in a cell and become the
-/// replacement character.
+/// far as this renderer is concerned, and each of these escapes closes one
+/// way out of the cell:
+///
+/// - `|` would open a new column and a newline would break the row (and could
+///   forge a following row);
+/// - `\\` is escaped first-class so that a literal `\|` in an id cannot be
+///   read back as an escaped pipe and then as a column break;
+/// - `<` and `&` would let an id inject raw HTML or an entity into a renderer
+///   that honours either.
+///
+/// A backtick is deliberately *not* escaped here, and does not need to be: a
+/// cell is split on its unescaped pipes before any inline parsing, so a lone
+/// backtick cannot reach past the cell it is in. The path that could swallow a
+/// separator is the code span, and [`code_or_plain`] refuses to open one when
+/// the value contains a backtick at all.
 fn md_cell(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    escape_cell(s, true)
+}
+
+/// Make `s` safe inside a code span in a table cell.
+///
+/// A code span is already literal text — `<` and `&` are shown as typed, and
+/// escaping them here would print `&amp;` where the id said `&` — so only the
+/// characters that can break out of the *cell* are escaped: the pipe (which
+/// splits a GFM cell even inside a span), the backslash that would otherwise
+/// pair with it, and the unprintable characters that would break the row.
+fn code_cell(s: &str) -> String {
+    escape_cell(s, false)
+}
+
+/// Shared escaper. `escape_markup` adds the inline-markup escapes, which are
+/// only correct outside a code span.
+///
+/// Control characters and invisible formatting have no readable form in a
+/// cell: line and paragraph separators become a space, everything else the
+/// replacement character. The result is capped at [`MAX_CELL_CHARS`]
+/// characters counted on the *raw* text (`…` marks the cut), so an
+/// arbitrarily long id cannot bloat the output and a cut can never land in
+/// the middle of an escape sequence.
+fn escape_cell(s: &str, escape_markup: bool) -> String {
+    let mut out = String::with_capacity(s.len().min(MAX_CELL_CHARS));
+    let mut budget = MAX_CELL_CHARS;
+    let mut truncated = false;
     for c in s.chars() {
+        if budget == 0 {
+            truncated = true;
+            break;
+        }
+        budget -= 1;
         match c {
             '|' => out.push_str("\\|"),
             '\\' => out.push_str("\\\\"),
-            '\n' | '\r' | '\t' => out.push(' '),
-            c if c.is_control() => out.push('\u{FFFD}'),
+            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            '<' if escape_markup => out.push_str("&lt;"),
+            '&' if escape_markup => out.push_str("&amp;"),
+            c if c.is_control() || is_invisible_format(c) => out.push('\u{FFFD}'),
             c => out.push(c),
         }
+    }
+    if truncated {
+        // The raw text was cut, so say so rather than pretending the id ends
+        // here. A human reads the prefix; the count column stays truthful.
+        out.push('\u{2026}');
     }
     out
 }
@@ -899,11 +1017,12 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_subtest_names_follow_last_wins() {
+    fn duplicate_subtest_names_keep_the_page_red_whichever_order() {
         // A page can emit two assertions with the same name; the native
         // reporter keeps both rows and `is_green` reads them in order, so a
-        // FAIL anywhere in the sequence keeps the page red. Grimly named for
-        // the WPT ideal it documents; the recorded rows are what diff sees.
+        // FAIL anywhere in the sequence keeps the page red. The per-subtest
+        // view folds the same way (see `subtest_statuses`), which is what lets
+        // a delta inside such a test agree with its verdict.
         let base = set(&[report("/a.html", "OK", &[("one", "FAIL"), ("one", "PASS")])]);
         assert!(!base.get("/a.html").expect("present").is_green());
 
@@ -1214,5 +1333,593 @@ mod tests {
         assert!(shallow.contains("| regressed | 1 |\n"));
         assert!(deep.contains("| regressed | 1 |\n"));
         assert_eq!(shallow, a);
+    }
+
+    // ---- adversarial report names ---------------------------------------
+    //
+    // A report document is untrusted input: ids and subtest names are
+    // attacker-shaped strings, and a renderer that trusts them can be made to
+    // emit a malformed table, an invisible payload, or a megabyte-sized row.
+    // These tests pin the escaping rules that stop each of those, end to end
+    // through the same JSON parse path production uses.
+
+    /// JSON-quote an arbitrary string, escaping control characters as
+    /// `\\uXXXX`.
+    ///
+    /// The plain [`q`] helper above only handles `"` and `\\`, which is enough
+    /// for the readable fixtures; a hostile id cannot be spelled into a report
+    /// document at all without this, because a raw control character is a JSON
+    /// parse error.
+    fn q_esc(s: &str) -> String {
+        let mut out = String::from("\"");
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                c if (c as u32) < 0x20 || c as u32 == 0x7F => {
+                    out.push_str(&format!("\\u{:04x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    /// One native report document whose ids may contain control characters.
+    fn report_esc(test: &str, harness: &str, subs: &[(&str, &str)]) -> String {
+        let tests: Vec<String> = subs
+            .iter()
+            .map(|(name, status)| {
+                format!(
+                    "{{\"name\": {}, \"status\": {}}}",
+                    q_esc(name),
+                    q_esc(status)
+                )
+            })
+            .collect();
+        format!(
+            "{{\"test\": {}, \"harness_status\": {}, \"tests\": [{}]}}",
+            q_esc(test),
+            q_esc(harness),
+            tests.join(", ")
+        )
+    }
+
+    /// Split one markdown row on unescaped pipes. The leading and trailing
+    /// empty entries are the row's own delimiters, so a three-column row
+    /// yields five items.
+    fn row_cells(row: &str) -> Vec<String> {
+        let mut cells = Vec::new();
+        let mut cur = String::new();
+        let mut after_backslash = false;
+        for c in row.chars() {
+            match c {
+                '\\' if !after_backslash => {
+                    after_backslash = true;
+                    cur.push(c);
+                }
+                '|' if !after_backslash => cells.push(std::mem::take(&mut cur)),
+                _ => {
+                    after_backslash = false;
+                    cur.push(c);
+                }
+            }
+        }
+        cells.push(cur);
+        cells
+    }
+
+    /// Every row of every table must have exactly as many cells as that
+    /// table's own header: no id opened a column of its own, and no escaped
+    /// pipe swallowed a separator.
+    ///
+    /// The width is taken per table rather than assumed, because the count
+    /// table is two columns wide and the group tables are `columns`, and a
+    /// hostile id must break neither. A blank line ends a table.
+    fn assert_rows_intact(md: &str, columns: usize) {
+        let mut width: Option<usize> = None;
+        for line in md.lines() {
+            if !line.starts_with('|') {
+                width = None;
+                continue;
+            }
+            let cells = row_cells(line).len() - 2;
+            match width {
+                None => {
+                    assert!(
+                        cells == 2 || cells == columns,
+                        "unexpected table header {line:?}"
+                    );
+                    width = Some(cells);
+                }
+                Some(expected) => assert_eq!(
+                    cells, expected,
+                    "row did not split into {expected} cells: {line:?}"
+                ),
+            }
+        }
+    }
+
+    /// No rendered line may carry a character that breaks a row, hides text,
+    /// or reorders what a reader sees.
+    fn assert_no_unprintable(md: &str) {
+        for line in md.lines() {
+            for c in line.chars() {
+                assert!(!c.is_control(), "control {c:?} survived in {line:?}");
+                assert!(
+                    !is_invisible_format(c),
+                    "invisible {c:?} survived in {line:?}"
+                );
+                assert!(
+                    !matches!(c, '\u{2028}' | '\u{2029}'),
+                    "line separator survived in {line:?}"
+                );
+            }
+        }
+    }
+
+    /// Count the block of backslashes immediately before the truncation
+    /// marker, so a test can prove the cut did not land inside an escape.
+    fn trailing_backslashes_before_marker(cell: &str) -> usize {
+        let Some(marker) = cell.find('\u{2026}') else {
+            return 0;
+        };
+        cell[..marker]
+            .chars()
+            .rev()
+            .take_while(|c| *c == '\\')
+            .count()
+    }
+
+    #[test]
+    fn md_cell_escapes_every_way_out_of_a_cell() {
+        // One character per escape class, applied to a lone value.
+        assert_eq!(md_cell("a|b"), "a\\|b");
+        assert_eq!(md_cell("a\\b"), "a\\\\b");
+        // A bare backtick is safe in a plain cell — the cell was already split
+        // on its pipes, and this path never opens a span — so it is kept.
+        assert_eq!(md_cell("a`b"), "a`b");
+        // The way a backtick *could* swallow a separator is the code-span
+        // path, and that one refuses to open a span at all.
+        assert_eq!(code_or_plain("a`b|c"), md_cell("a`b|c"));
+        assert!(!code_or_plain("a`b|c").starts_with('`'));
+        assert_eq!(md_cell("a<b"), "a&lt;b");
+        assert_eq!(md_cell("a&b"), "a&amp;b");
+        assert_eq!(md_cell("a\nb"), "a b");
+        assert_eq!(md_cell("a\rb"), "a b");
+        assert_eq!(md_cell("a\tb"), "a b");
+        assert_eq!(md_cell("a\u{2028}b"), "a b");
+        assert_eq!(md_cell("a\u{2029}b"), "a b");
+        assert_eq!(md_cell("a\u{0}b"), "a\u{FFFD}b");
+        assert_eq!(md_cell("a\u{7F}b"), "a\u{FFFD}b");
+        // A literal `\|` in an id must not read back as an escaped pipe and
+        // then as a column break: the backslash is doubled first.
+        assert_eq!(md_cell("a\\|b"), "a\\\\\\|b");
+        // Backtick, `<` and `&` stay literal inside a code span; the pipe
+        // still has to be escaped there, because GFM splits cells first.
+        assert_eq!(code_cell("a|b"), "a\\|b");
+        assert_eq!(code_cell("a`b"), "a`b");
+        assert_eq!(code_cell("a<b&c"), "a<b&c");
+        assert_eq!(code_cell("a\u{0}b"), "a\u{FFFD}b");
+    }
+
+    #[test]
+    fn invisible_formatting_cannot_reorder_or_hide_a_cell() {
+        // Bidi overrides/isolates, zero-width joiners, the soft hyphen and a
+        // BOM all render as nothing or as reordering: none may pass through.
+        for hidden in [
+            '\u{00AD}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{200E}', '\u{200F}', '\u{202A}',
+            '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2060}', '\u{2061}', '\u{2062}',
+            '\u{2063}', '\u{2064}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{206A}',
+            '\u{206F}', '\u{FEFF}',
+        ] {
+            let cell = md_cell(&format!("a{hidden}b"));
+            assert_eq!(cell, "a\u{FFFD}b", "{hidden:?} survived");
+            assert_eq!(code_cell(&format!("a{hidden}b")), "a\u{FFFD}b");
+        }
+        // Ordinary non-ASCII is not touched: an id can legitimately be UTF-8.
+        assert_eq!(md_cell("café/😀.html"), "café/😀.html");
+        // Nor is a zero-width-looking but printable character.
+        assert_eq!(md_cell("a·b"), "a·b");
+    }
+
+    #[test]
+    fn long_ids_are_truncated_before_escaping() {
+        // One id far longer than the cap, built from a repeated two-character
+        // unit so a cut could plausibly land between an escape and its target.
+        let long = "a|".repeat(MAX_CELL_CHARS);
+        let cell = md_cell(&long);
+        // The raw text was cut at exactly the cap, so `…` is present.
+        assert!(cell.ends_with('\u{2026}'), "no truncation marker: {cell:?}");
+        // The visible content is the cap's worth of raw characters, not more.
+        let body = cell.trim_end_matches('\u{2026}');
+        assert_eq!(body.chars().filter(|c| *c != '\\').count(), MAX_CELL_CHARS);
+        // Every `|` in the kept prefix became an escaped pipe, so the cut
+        // landed on a character boundary and never inside an escape: an odd
+        // number of trailing backslashes would mean half an escape survived.
+        assert_eq!(body.matches("\\|").count(), MAX_CELL_CHARS / 2);
+        assert_eq!(trailing_backslashes_before_marker(&cell) % 2, 0);
+    }
+
+    #[test]
+    fn truncation_marker_appears_only_when_the_id_was_cut() {
+        let exact: String = "x".repeat(MAX_CELL_CHARS);
+        assert_eq!(md_cell(&exact), exact);
+        assert!(!md_cell(&exact).contains('\u{2026}'));
+
+        let one_over: String = "x".repeat(MAX_CELL_CHARS + 1);
+        let cell = md_cell(&one_over);
+        assert!(cell.ends_with('\u{2026}'));
+        // Cap plus the one-character marker, and nothing else.
+        assert_eq!(cell.chars().count(), MAX_CELL_CHARS + 1);
+        assert!(cell.starts_with("xxx"));
+        // Empty stays empty: the marker is for a cut, not for nothing.
+        assert_eq!(md_cell(""), "");
+        assert_eq!(code_cell(""), "");
+    }
+
+    #[test]
+    fn hostile_ids_cannot_forge_a_table_row_or_column() {
+        // Every escape class at once, in a real render.
+        let hostile = "/a|b\tc\nd\u{7}e/f\u{202E}g.html";
+        let diff = DiffSummary {
+            regressed: vec![hostile.to_owned()],
+            ..DiffSummary::default()
+        };
+        let md = markdown_summary(&diff, 1);
+        assert_rows_intact(&md, 3);
+        assert_no_unprintable(&md);
+        // The pipe is escaped, so the row still has exactly three cells.
+        assert!(md.contains("/a\\|b"), "pipe unescaped: {md}");
+        // No raw newline reached the output: every row is its own line.
+        // Header, four bucket rows, one section header and its row.
+        let rows: Vec<&str> = md.lines().filter(|l| l.starts_with('|')).collect();
+        assert_eq!(rows.len(), 9, "rows were merged: {rows:?}");
+        // The counts are computed from the untruncated id, so they still say
+        // what happened even though the cell shows an escaped version.
+        assert!(md.contains("| regressed | 1 |\n"));
+    }
+
+    #[test]
+    fn hostile_ids_survive_markdown_diff_too() {
+        // The other renderer (which takes both runs) must share the escaping.
+        let base = set(&[report_esc("/a|b.html", "OK", &[("one", "PASS")])]);
+        let cur = set(&[report_esc("/a|b.html", "OK", &[("one", "FAIL")])]);
+        let md = markdown_diff(&base, &cur, 1);
+        assert_rows_intact(&md, 3);
+        assert_no_unprintable(&md);
+        assert!(md.contains("| regressed | 1 |\n"));
+        assert!(md.contains("/a\\|b.html"), "unescaped in diff render: {md}");
+        // The group prefix is `/` for a root-level test, so the row reads as a
+        // code span and the id keeps its escaped pipe.
+        assert!(md.contains("| `/` | 1 |"));
+    }
+
+    #[test]
+    fn prefix_cells_escape_their_own_directory_names() {
+        // The prefix is built out of the id's directories, so a hostile
+        // directory name reaches the prefix cell with no id involved.
+        let diff = DiffSummary {
+            fixed: vec!["/we|ird<&`x/a.html".to_owned()],
+            ..DiffSummary::default()
+        };
+        let md = markdown_summary(&diff, 1);
+        // A backtick forces the plain fallback, which escapes the pipe and the
+        // markup characters but keeps the backtick (a plain cell has no span
+        // for it to close).
+        assert!(md.contains("| /we\\|ird&lt;&amp;`x | 1 |"), "cell: {md}");
+        // The id in the same row carries the same escapes.
+        assert!(md.contains("/we\\|ird&lt;&amp;`x/a.html"), "id cell: {md}");
+        assert_rows_intact(&md, 3);
+        assert_no_unprintable(&md);
+
+        // Without a backtick the prefix is a code span: markup-ish characters
+        // stay literal (a renderer shows them as typed), the pipe does not.
+        let plain = markdown_summary(
+            &DiffSummary {
+                fixed: vec!["/we|ird<&x/a.html".to_owned()],
+                ..DiffSummary::default()
+            },
+            1,
+        );
+        assert!(plain.contains("| `/we\\|ird<&x` | 1 |"), "cell: {plain}");
+        assert_rows_intact(&plain, 3);
+    }
+
+    #[test]
+    fn very_long_id_cannot_bloat_the_table() {
+        // A megabyte id in one bucket: the cell must stay bounded while the
+        // count stays truthful.
+        let huge = format!("/css/{}/x.html", "y".repeat(1 << 20));
+        let diff = DiffSummary {
+            new_failing: vec![huge.clone()],
+            ..DiffSummary::default()
+        };
+        let md = markdown_summary(&diff, 1);
+        assert!(
+            md.len() < 4096,
+            "output was {} bytes for one id: the cell was not capped",
+            md.len()
+        );
+        assert!(md.contains('\u{2026}'), "no truncation marker: {md}");
+        assert!(md.contains("| new-failing | 1 |\n"));
+        assert_rows_intact(&md, 3);
+        // The prefix survived intact because it is short; only the file name
+        // was cut.
+        assert!(md.contains("| `/css` | 1 |"));
+
+        // And it is still one row, not many.
+        let rows: Vec<&str> = md.lines().filter(|l| l.starts_with('|')).collect();
+        assert_eq!(rows.len(), 9, "rows: {rows:?}");
+    }
+
+    #[test]
+    fn long_ids_in_a_group_are_truncated_individually() {
+        // Several long ids in one group: each cell is capped, and the group
+        // counts (and the remainder note) still come from the real list.
+        let ids: Vec<String> = (0..MAX_IDS_PER_GROUP + 3)
+            .map(|i| format!("/css/{}-{i}.html", "z".repeat(MAX_CELL_CHARS)))
+            .collect();
+        let diff = DiffSummary {
+            regressed: ids.clone(),
+            ..DiffSummary::default()
+        };
+        let md = markdown_summary(&diff, 1);
+        let row = md
+            .lines()
+            .find(|l| l.starts_with("| `/css` |"))
+            .expect("group row");
+        assert!(row.contains(&format!(" and {} more ", 3)), "row: {row}");
+        // Each shown id contributed at most the cap plus its escape marker.
+        assert!(
+            row.len() < MAX_IDS_PER_GROUP * (MAX_CELL_CHARS * 2 + 16),
+            "row was {} bytes: cells were not capped",
+            row.len()
+        );
+        assert!(row.contains('\u{2026}'));
+        assert_rows_intact(&md, 3);
+        assert!(md.contains(&format!("| regressed | {} |\n", ids.len())));
+    }
+
+    #[test]
+    fn duplicate_subtest_names_fold_to_the_worst_status() {
+        // A page can emit two assertions with one name. Folding is worst-wins,
+        // matching `is_green`, so the per-subtest view can never claim a test
+        // is green when its verdict says otherwise.
+        let base = set(&[report("/a.html", "OK", &[("one", "FAIL"), ("one", "PASS")])]);
+        let result = base.get("/a.html").expect("present");
+        assert!(!result.is_green(), "the FAIL row must keep the page red");
+        assert_eq!(
+            subtest_statuses(result)
+                .get("one")
+                .map(|s| s.as_str().to_owned()),
+            Some("FAIL".to_owned()),
+        );
+
+        // The mirror case: PASS then FAIL keeps the page red and still reads
+        // FAIL, so the answer does not depend on row order.
+        let flipped = set(&[report("/a.html", "OK", &[("one", "PASS"), ("one", "FAIL")])]);
+        assert!(!flipped.get("/a.html").expect("present").is_green());
+        assert_eq!(
+            subtest_statuses(flipped.get("/a.html").expect("present"))
+                .get("one")
+                .map(|s| s.as_str().to_owned()),
+            Some("FAIL".to_owned()),
+        );
+
+        // A duplicate pair of PASSes is still a pass.
+        let clean = set(&[report("/a.html", "OK", &[("one", "PASS"), ("one", "PASS")])]);
+        assert!(clean.get("/a.html").expect("present").is_green());
+        assert_eq!(
+            subtest_statuses(clean.get("/a.html").expect("present"))
+                .get("one")
+                .map(|s| s.as_str().to_owned()),
+            Some("PASS".to_owned()),
+        );
+    }
+
+    #[test]
+    fn duplicate_subtests_cannot_hide_a_subtest_flip() {
+        // The inconsistency this rule exists to prevent: a `FAIL` row hidden
+        // behind a later `PASS` of the same name. Under last-wins the test is
+        // reported as fixed while no subtest is reported as flipped, because
+        // the folding saw two passes. Worst-wins keeps the two views agreeing.
+        let base = set(&[report("/a.html", "OK", &[("one", "FAIL"), ("one", "PASS")])]);
+        let cur = set(&[report("/a.html", "OK", &[("one", "PASS")])]);
+
+        let d = diff_reports(&base, &cur);
+        assert_eq!(d.fixed, vec!["/a.html"], "the test really did go green");
+
+        let deltas = subtest_deltas(&base, &cur);
+        assert_eq!(deltas.len(), 1, "the flip must be reported: {deltas:?}");
+        assert_eq!(deltas[0].subtest, "one");
+        assert!(deltas[0].went_green, "the direction must be green-ward");
+        assert_eq!(deltas[0].status_baseline, "FAIL");
+        assert_eq!(deltas[0].status_current, "PASS");
+
+        // Both views agree on the direction: the test went green and its one
+        // subtest went green. Under last-wins the second half would be empty
+        // while the first stayed populated, which is the contradiction this
+        // rule removes.
+        assert!(d.fixed.contains(&deltas[0].test));
+    }
+
+    #[test]
+    fn duplicate_subtest_rows_never_invent_a_delta() {
+        // No flip anywhere: the duplicate rows disagree, but the folded
+        // worst status is FAIL on both sides, so nothing is reported.
+        let base = set(&[report("/a.html", "OK", &[("one", "FAIL"), ("one", "PASS")])]);
+        let cur = set(&[report("/a.html", "OK", &[("one", "PASS"), ("one", "FAIL")])]);
+        assert!(subtest_deltas(&base, &cur).is_empty());
+        assert_eq!(diff_reports(&base, &cur), DiffSummary::default());
+        // The markdown from both runs still has no subtest flips.
+        assert!(markdown_diff(&base, &cur, 1).contains("| subtest flips | 0 |\n"));
+    }
+
+    #[test]
+    fn control_characters_in_ids_do_not_disturb_the_counts() {
+        // The counts must come from the id list, never from what the cell
+        // happens to render: a name that escapes to nothing still counts.
+        let base = set(&[report_esc("/a\u{0}b.html", "OK", &[("one", "PASS")])]);
+        let cur = set(&[report_esc("/a\u{0}b.html", "OK", &[("one", "FAIL")])]);
+
+        let d = diff_reports(&base, &cur);
+        assert_eq!(d.regressed, vec!["/a\u{0}b.html"], "id was normalized");
+        assert_eq!(d.total_changed(), 1);
+
+        let md = markdown_summary(&d, 1);
+        assert!(md.contains("| regressed | 1 |\n"));
+        assert!(md.contains("| `/` | 1 |"));
+        assert_rows_intact(&md, 3);
+        assert_no_unprintable(&md);
+        // The NUL became the replacement character in the cell only.
+        assert!(md.contains("/a\u{FFFD}b.html"), "cell: {md}");
+    }
+
+    #[test]
+    fn ids_that_differ_only_in_escaped_characters_stay_distinct() {
+        // Escaping is a rendering concern; it must not merge two ids that
+        // collide once escaped, or a run could lose a test.
+        let base = set(&[
+            report_esc("/a b.html", "OK", &[("one", "PASS")]),
+            report_esc("/a\tb.html", "OK", &[("one", "PASS")]),
+            report_esc("/a\nb.html", "OK", &[("one", "PASS")]),
+        ]);
+        assert_eq!(base.len(), 3, "distinct ids were folded together");
+
+        let cur = set(&[
+            report_esc("/a b.html", "OK", &[("one", "FAIL")]),
+            report_esc("/a\tb.html", "OK", &[("one", "FAIL")]),
+            report_esc("/a\nb.html", "OK", &[("one", "FAIL")]),
+        ]);
+        assert_eq!(diff_reports(&base, &cur).regressed.len(), 3);
+
+        // All three render into the same visible cell text, which is the
+        // documented cost of flattening the whitespace: the count is what
+        // tells a human three tests changed.
+        let md = markdown_summary(&diff_reports(&base, &cur), 1);
+        assert!(md.contains("| regressed | 3 |\n"));
+        assert_eq!(md.matches("/a b.html").count(), 3);
+        assert_rows_intact(&md, 3);
+    }
+
+    #[test]
+    fn empty_id_renders_a_marker_not_a_blank_cell() {
+        // A report can name a test `""`. A blank cell reads like a rendering
+        // failure, so the cell says so explicitly; the id itself is untouched
+        // and still sorts and counts like any other.
+        let base = set(&[report_esc("", "OK", &[("one", "PASS")])]);
+        let cur = set(&[report_esc("", "OK", &[("one", "FAIL")])]);
+        assert!(base.contains(""), "the empty id is a real test id");
+
+        let d = diff_reports(&base, &cur);
+        assert_eq!(d.regressed, vec![""]);
+
+        let md = markdown_summary(&d, 1);
+        assert!(md.contains("| `/` | 1 | (empty) |"), "cell: {md}");
+        assert_rows_intact(&md, 3);
+        assert!(
+            !md.lines().any(|l| l.ends_with("|  |")),
+            "a blank cell survived: {md}"
+        );
+    }
+
+    #[test]
+    fn truncation_never_splits_a_multibyte_character() {
+        // The cap counts characters, not bytes, so a cut inside a multi-byte
+        // scalar is impossible by construction; this pins it.
+        let wide: String = "😀".repeat(MAX_CELL_CHARS + 5);
+        let cell = md_cell(&wide);
+        assert!(cell.ends_with('\u{2026}'));
+        let body = cell.trim_end_matches('\u{2026}');
+        assert_eq!(body.chars().count(), MAX_CELL_CHARS);
+        assert!(body.chars().all(|c| c == '😀'));
+
+        // A combining sequence is cut between code points, which is a
+        // documented cost of a character-count cap; the text stays valid UTF-8
+        // either way, which is the property that matters here.
+        let combining = format!("{}e\u{301}", "x".repeat(MAX_CELL_CHARS));
+        let cell = md_cell(&combining);
+        assert!(cell.ends_with('\u{2026}'));
+        assert!(std::str::from_utf8(cell.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn prefix_of_survives_hostile_path_shapes() {
+        // prefix_of is public and is fed raw ids, so its own arithmetic has to
+        // hold up: no panic on empty, NUL, control characters, or extreme
+        // depth, and the leading-slash invariant never breaks.
+        for id in [
+            "",
+            "/",
+            "//",
+            "///",
+            "\u{0}",
+            "/a\u{0}b/c.html",
+            "/\u{202E}/x.html",
+            "/a/b",
+            "a/b/c.html",
+            "/very/deep/path/that/keeps/going/and/going/x.html",
+        ] {
+            for depth in [0, 1, 2, 3, 99] {
+                let prefix = prefix_of(id, depth);
+                assert!(
+                    prefix.starts_with('/'),
+                    "prefix of {id:?} at {depth} was {prefix:?}"
+                );
+                // Never more directory levels than asked for (the root is the
+                // one-segment floor when depth is 0).
+                let levels = prefix.matches('/').count();
+                assert!(
+                    levels <= depth.max(1),
+                    "prefix of {id:?} at {depth} had {levels} levels: {prefix:?}"
+                );
+            }
+        }
+        // An id made only of a control character is still one directory.
+        assert_eq!(prefix_of("/a\u{0}b/c.html", 1), "/a\u{0}b");
+        // A very long single segment is kept whole here; capping belongs to
+        // the renderer, not to the grouping key, or two ids could merge.
+        let long_seg = "y".repeat(MAX_CELL_CHARS * 4);
+        assert_eq!(
+            prefix_of(&format!("/{long_seg}/x.html"), 1),
+            format!("/{long_seg}")
+        );
+    }
+
+    #[test]
+    fn hostile_names_keep_grouping_and_order_deterministic() {
+        // Grouping keys come from the raw ids, so hostile characters must not
+        // change how a run buckets — and two insertion orders must still
+        // render byte-identically.
+        let ids: Vec<String> = vec![
+            "/css/a|b.html".to_owned(),
+            "/css/c\nd.html".to_owned(),
+            "/css/e\u{202E}f.html".to_owned(),
+            "/dom/g<h&i.html".to_owned(),
+        ];
+        let mut reversed = ids.clone();
+        reversed.reverse();
+
+        let forward = group_by_prefix(&ids, 1);
+        let backward = group_by_prefix(&reversed, 1);
+        assert_eq!(forward, backward);
+        let prefixes: Vec<&str> = forward.iter().map(|g| g.prefix.as_str()).collect();
+        assert_eq!(prefixes, vec!["/css", "/dom"]);
+        assert_eq!(forward[0].len(), 3);
+
+        let to_md = |list: &[String]| {
+            markdown_summary(
+                &DiffSummary {
+                    regressed: list.to_vec(),
+                    ..DiffSummary::default()
+                },
+                1,
+            )
+        };
+        assert_eq!(to_md(&ids), to_md(&reversed));
+        assert_rows_intact(&to_md(&ids), 3);
+        assert_no_unprintable(&to_md(&ids));
     }
 }
