@@ -903,6 +903,29 @@ pub fn animations_for_target(target_key: &str) -> Vec<AnimationState> {
     })
 }
 
+/// Every registry entry in creation order (ascending id).
+///
+/// `Element.getAnimations()` / `Document.getAnimations()` iterate this
+/// in creation order and filter by target key and in-effect state. The
+/// registry itself is global per realm, exactly like the browser's
+/// document timeline.
+pub fn all_animations() -> Vec<AnimationState> {
+    REGISTRY.with(|registry| {
+        let mut out: Vec<AnimationState> = registry.borrow().values().cloned().collect();
+        out.sort_by_key(|s| s.id);
+        out
+    })
+}
+
+/// Whether an animation is "in effect" and therefore reported by
+/// `getAnimations()`: cancelled (`Idle`) entries are gone, and a
+/// `Finished` entry with `fill: none` no longer contributes anything.
+/// Running and paused entries are always reported.
+pub fn is_in_effect(state: &AnimationState) -> bool {
+    !matches!(state.play_state, PlayState::Idle)
+        && (state.play_state != PlayState::Finished || state.options.fill != Fill::None)
+}
+
 /// Number of live registry entries (tests and diagnostics only).
 #[allow(dead_code)]
 pub fn animation_count() -> usize {

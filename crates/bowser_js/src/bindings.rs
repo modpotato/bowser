@@ -261,6 +261,10 @@ const STYLE_KEY: &str = "\u{0}bowser:style";
 /// `crate::animation` for the key format): a `Float` carrying the
 /// `u64` registry id (the `PARSE_CTX_KEY` precedent for `u64` ids).
 const ANIMATION_KEY: &str = "\u{0}bowser:animation";
+/// Dense `[id, animation-object]` pair array on the page global: the
+/// one wrapper per registry id that `getAnimations()` must return so
+/// that a later call sees the *same* `Animation` identity.
+const ANIMATION_CACHE_KEY: &str = "\u{0}bowser:animation-cache";
 /// FontFace handle, stored on `FontFace` wrapper objects (see the
 /// FontFace/FontFaceSet section): the key into
 /// [`GcRoots::font_faces`].
@@ -5639,6 +5643,12 @@ fn install_web_apis_inner(
             // wrappers share this prototype, so they see `animate`
             // too, where browsers give `undefined`.
             def_native(heap, element_proto, "animate", n_element_animate)?;
+            def_native(
+                heap,
+                element_proto,
+                "getAnimations",
+                n_element_get_animations,
+            )?;
             Ok(())
         },
     )?;
@@ -5740,6 +5750,7 @@ fn install_web_apis_inner(
             def_native(heap, doc_obj, "getElementById", n_get_element_by_id)?;
             def_native(heap, doc_obj, "elementsFromPoint", n_elements_from_point)?;
             def_native(heap, doc_obj, "elementFromPoint", n_element_from_point)?;
+            def_native(heap, doc_obj, "getAnimations", n_document_get_animations)?;
             def_native(heap, doc_obj, "querySelector", n_query_selector)?;
             def_native(heap, doc_obj, "querySelectorAll", n_query_selector_all)?;
             // w79fix: `Document` has no `hasAttribute` and no
@@ -24094,17 +24105,178 @@ fn build_animation_object(heap: &mut Heap, id: u64) -> Result<Value, NativeError
     Ok(Value::Object(obj))
 }
 
+/// Return (creating on first use) the per-realm wrapper cache. The
+/// array is owned by the global, so it is a GC root: no `Gc` handle
+/// is kept in a Rust-side table.
+fn animation_cache(heap: &mut Heap, global: Gc<Object>) -> Result<Gc<Object>, NativeError> {
+    if let Some(Property {
+        value: Value::Object(arr),
+        ..
+    }) = heap.get_property(global, Wtf8::from_str(ANIMATION_CACHE_KEY))
+    {
+        return Ok(arr);
+    }
+    let arr = heap
+        .new_dense_array()
+        .map_err(|_| NativeError::OutOfMemory)?;
+    with_temp_root(
+        heap,
+        Value::Object(arr),
+        |heap| -> Result<(), NativeError> {
+            def(heap, global, ANIMATION_CACHE_KEY, Value::Object(arr))
+                .map_err(|_| NativeError::OutOfMemory)
+        },
+    )?;
+    Ok(arr)
+}
+
+/// The canonical JS wrapper for registry id `id`, memoised per realm.
+fn animation_object_cached(
+    heap: &mut Heap,
+    global: Option<Gc<Object>>,
+    id: u64,
+) -> Result<Value, NativeError> {
+    if let Some(global) = global {
+        let arr = animation_cache(heap, global)?;
+        let len = heap.dense_len(arr);
+        for i in 0..len {
+            let Some(Value::Object(pair)) = heap.dense_get(arr, i) else {
+                continue;
+            };
+            let is_id = matches!(
+                heap.get_property(pair, Wtf8::from_str("0")),
+                Some(Property { value: Value::Float(n), .. }) if n == id as f64
+            );
+            if !is_id {
+                continue;
+            }
+            if let Some(Property { value, .. }) = heap.get_property(pair, Wtf8::from_str("1")) {
+                return Ok(value);
+            }
+        }
+        let built = build_animation_object(heap, id)?;
+        with_temp_root(heap, built, |heap| -> Result<(), NativeError> {
+            let pair = heap
+                .new_dense_array()
+                .map_err(|_| NativeError::OutOfMemory)?;
+            with_temp_root(heap, Value::Object(pair), |heap| {
+                heap.dense_push(pair, Value::Float(id as f64))?;
+                heap.dense_push(pair, built)
+            })
+            .map_err(|_| NativeError::OutOfMemory)?;
+            heap.dense_push(arr, Value::Object(pair))
+                .map_err(|_| NativeError::OutOfMemory)
+        })?;
+        Ok(built)
+    } else {
+        build_animation_object(heap, id)
+    }
+}
+
+/// Report only in-effect animations whose target key is in `keys`.
+fn get_animations_for(
+    heap: &mut Heap,
+    global: Option<Gc<Object>>,
+    keys: HashSet<String>,
+) -> Result<Value, NativeError> {
+    let ids: Vec<u64> = crate::animation::all_animations()
+        .into_iter()
+        .filter(|s| keys.contains(&s.target_key) && crate::animation::is_in_effect(s))
+        .map(|s| s.id)
+        .collect();
+    let arr = heap
+        .new_dense_array()
+        .map_err(|_| NativeError::OutOfMemory)?;
+    with_temp_root(
+        heap,
+        Value::Object(arr),
+        |heap| -> Result<(), NativeError> {
+            for id in ids {
+                let value = animation_object_cached(heap, global, id)?;
+                heap.dense_push(arr, value)
+                    .map_err(|_| NativeError::OutOfMemory)?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(Value::Object(arr))
+}
+
+fn global_of(heap: &Heap, this: Value, method: &str) -> Result<Option<Gc<Object>>, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let global = rc.borrow().gc_roots.borrow().document_wrapper;
+    let _ = method;
+    Ok(global)
+}
+
+/// `Element.prototype.getAnimations({subtree})`.
+fn n_element_get_animations(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let global = rc.borrow().gc_roots.borrow().document_wrapper;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let mut subtree = false;
+    if let Some(first) = args.first() {
+        match *first {
+            Value::Undefined | Value::Null => {}
+            Value::Object(o) => {
+                if let Some(Property { value, .. }) =
+                    heap.get_property(o, Wtf8::from_str("subtree"))
+                {
+                    subtree = value.is_truthy();
+                }
+            }
+            _ => return Err(err_type("getAnimations: options must be an object")),
+        }
+    }
+    let doc = {
+        let g = rc.borrow();
+        g.live_document()?
+    };
+    let mut keys = HashSet::new();
+    keys.insert(format!("prod:{node:?}"));
+    if subtree {
+        for n in doc.borrow().descendants(node) {
+            keys.insert(format!("prod:{n:?}"));
+        }
+    }
+    get_animations_for(heap, global, keys)
+}
+
+/// `Document.prototype.getAnimations()` — every in-effect animation
+/// targeting a production node, in creation order.
+fn n_document_get_animations(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let global = global_of(heap, this, "getAnimations")?;
+    let keys = crate::animation::all_animations()
+        .into_iter()
+        .map(|s| s.target_key)
+        .filter(|k| k.starts_with("prod:"))
+        .collect();
+    get_animations_for(heap, global, keys)
+}
+
 /// Shared `animate()` body once the target key is known: parse the
 /// arguments, register a running animation, and return its object.
 fn animate_for_target(
     heap: &mut Heap,
     target_key: String,
     args: &[Value],
+    cache_global: Option<Gc<Object>>,
 ) -> Result<Value, NativeError> {
     let keyframes = parse_keyframes(heap, args.first().copied().unwrap_or(Value::Undefined))?;
     let options = parse_animation_options(heap, args.get(1).copied().unwrap_or(Value::Undefined))?;
     let id = crate::animation::create_animation(target_key, keyframes, options);
-    build_animation_object(heap, id)
+    animation_object_cached(heap, cache_global, id)
 }
 
 /// `Element.animate(keyframes, options)` on the production surface.
@@ -24114,7 +24286,8 @@ fn n_element_animate(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Val
         let g = rc.borrow();
         target_node(heap, this, &g)?
     };
-    animate_for_target(heap, format!("prod:{node:?}"), args)
+    let global = rc.borrow().gc_roots.borrow().document_wrapper;
+    animate_for_target(heap, format!("prod:{node:?}"), args, global)
 }
 
 /// `Element.animate(keyframes, options)` on the parse shim. The key
@@ -24122,7 +24295,7 @@ fn n_element_animate(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Val
 /// `n_parse_get_computed_style` builds it (see `crate::animation`).
 fn n_parse_el_animate(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
     let (id, _host, el) = parse_el_host(heap, this, "animate")?;
-    animate_for_target(heap, format!("parse:{id}:{}", el.arena_index()), args)
+    animate_for_target(heap, format!("parse:{id}:{}", el.arena_index()), args, None)
 }
 
 fn n_animation_pause(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
@@ -62874,5 +63047,92 @@ mod float_cluster_regression_tests {
             ),
             "https://example.com:8443"
         );
+    }
+
+    // getAnimations(): in-effect animations only, with one stable
+    // wrapper per animation id and subtree support on Element.
+    fn eval_with_page(html: &[u8], script: &str) -> String {
+        let mut vm = Vm::new();
+        let (doc, _) = Document::parse_html(html);
+        let doc = Rc::new(RefCell::new(doc));
+        let base = bowser_url::parse("http://example.com/", None).unwrap();
+        let ctx = vm
+            .install_page_web_apis(doc.clone(), base, "BowserTest/1.0")
+            .expect("production install");
+        let out = match vm.eval(script) {
+            Ok(Value::Str(s)) => s.as_wtf8().to_string(),
+            Ok(v) => panic!("expected string, got {v:?}"),
+            Err(e) => panic!("eval failed: {e:?}"),
+        };
+        remove_context(ContextId(ctx));
+        out
+    }
+
+    fn anim_page() -> &'static [u8] {
+        b"<html><head></head><body><div id='a'><span id='b'>x</span></div></body></html>"
+    }
+
+    #[test]
+    fn get_animations_is_installed_on_element_and_document() {
+        let out = eval_with_page(
+            anim_page(),
+            "[typeof document.getElementById('a').getAnimations, \
+              document.getElementById('a').getAnimations.length, \
+              typeof document.getAnimations, document.getAnimations.length].join('|');",
+        );
+        assert_eq!(out, "function|0|function|0");
+    }
+
+    #[test]
+    fn get_animations_returns_running_animation_and_identity_is_stable() {
+        let out = eval_with_page(
+            anim_page(),
+            "var el = document.getElementById('b'); \
+             var a = el.animate([{opacity:0},{opacity:1}], {duration:1000}); \
+             var b = el.getAnimations()[0]; \
+             var c = document.getAnimations()[0]; \
+             [a === b, b === c, el.getAnimations().length, document.getAnimations().length].join('|');",
+        );
+        assert_eq!(out, "true|true|1|1");
+    }
+
+    #[test]
+    fn get_animations_drops_canceled_and_finished_animations() {
+        let out = eval_with_page(
+            anim_page(),
+            "var el = document.getElementById('b'); \
+             var a = el.animate([{opacity:0},{opacity:1}], {duration:1000}); \
+             var before = el.getAnimations().length; \
+             a.cancel(); \
+             var afterCancel = el.getAnimations().length; \
+             var b = el.animate([{opacity:0},{opacity:1}], {duration:1000}); \
+             b.finish(); \
+             [before, afterCancel, el.getAnimations().length].join('|');",
+        );
+        assert_eq!(out, "1|0|0");
+    }
+
+    #[test]
+    fn get_animations_subtree_only_with_subtree_option() {
+        let out = eval_with_page(
+            anim_page(),
+            "var el = document.getElementById('b'); \
+             el.animate([{opacity:0},{opacity:1}], {duration:1000}); \
+             var parent = document.getElementById('a'); \
+             [parent.getAnimations().length, \
+              parent.getAnimations({subtree:true}).length, \
+              el.getAnimations({subtree:false}).length].join('|');",
+        );
+        assert_eq!(out, "0|1|1");
+    }
+
+    #[test]
+    fn get_animations_rejects_non_object_options() {
+        let out = eval_with_page(
+            anim_page(),
+            "var el = document.getElementById('a'); \
+             var out; try { el.getAnimations(1); out = 'no-throw'; }              catch (e) { out = e.name; } out;",
+        );
+        assert_eq!(out, "TypeError");
     }
 }
