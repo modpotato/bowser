@@ -182,6 +182,9 @@ mod bindings_resize;
 /// realm's own `fetch` native (see `bindings_sendbeacon`).
 mod bindings_sendbeacon;
 mod bindings_storage;
+/// `navigator.storage` (`StorageManager`) surface: quota/usage estimate,
+/// persistence queries and an explicit unsupported `getDirectory()`.
+mod bindings_storage_manager;
 /// CSS Typed OM page surface (`CSSUnitValue`, `CSSKeywordValue`, …).
 mod bindings_typed_om;
 /// `WebGLRenderingContext` stub surface: constants, state recording and

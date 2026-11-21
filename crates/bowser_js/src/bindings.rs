@@ -618,6 +618,7 @@ pub fn remove_context(id: ContextId) {
     crate::bindings_visibility::remove_visibility_context(id);
     crate::bindings_webgl::remove_webgl_context(id);
     crate::bindings_clipboard::remove_clipboard_context(id);
+    crate::bindings_storage_manager::remove_storage_manager_context(id);
     // Canvas 2D contexts the page created: drop the Rust-side state,
     // the paint-side node bindings, and the registry lists (the
     // registry is process-global, so without this a closed tab would
@@ -6365,6 +6366,7 @@ fn install_web_apis_inner(
 
     // Visibility / focus host state for `document.visibilityState`.
     crate::bindings_visibility::install_visibility(heap, global, ctx)?;
+    crate::bindings_storage_manager::install_storage_manager(heap, global, ContextId(id))?;
 
     // `URL`/`URLSearchParams`/encoding globals.
     crate::bindings_url::install_url(heap, global, &base_url_for_ctor)?;
