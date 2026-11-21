@@ -5273,6 +5273,16 @@ fn install_web_apis_inner(
             def_native(heap, element_proto, "setAttribute", n_set_attribute)?;
             def_native(heap, element_proto, "removeAttribute", n_remove_attribute)?;
             def_native(heap, element_proto, "appendChild", n_append_child)?;
+            {
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "cloneNode",
+                    n_clone_node,
+                    1,
+                )
+                .map_err(|_| AllocError)?;
+                def(heap, element_proto, "cloneNode", Value::Object(f))?;
+            }
             def_native(heap, element_proto, "insertBefore", n_insert_before)?;
             def_native(heap, element_proto, "removeChild", n_remove_child)?;
             // ChildNode / ParentNode / adjacent-position tree mutation
@@ -5799,6 +5809,14 @@ fn install_web_apis_inner(
             def_native(heap, doc_obj, "elementsFromPoint", n_elements_from_point)?;
             def_native(heap, doc_obj, "elementFromPoint", n_element_from_point)?;
             def_native(heap, doc_obj, "getAnimations", n_document_get_animations)?;
+            for (name, func) in [
+                ("importNode", n_import_node as NativeFn),
+                ("adoptNode", n_adopt_node as NativeFn),
+            ] {
+                let f = crate::builtin_string_number::new_native_function(heap, name, func, 1)
+                    .map_err(|_| AllocError)?;
+                def(heap, doc_obj, name, Value::Object(f))?;
+            }
             def_native(heap, doc_obj, "querySelector", n_query_selector)?;
             def_native(heap, doc_obj, "querySelectorAll", n_query_selector_all)?;
             // w79fix: `Document` has no `hasAttribute` and no
@@ -14830,6 +14848,106 @@ fn n_element_prepend(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Val
     };
     resync_after_insert(heap, &rc, &touched)?;
     Ok(Value::Undefined)
+}
+
+/// `Node.cloneNode(deep)`: clone the receiver's DOM node in this document.
+///
+/// The clone is always detached. `deep === false` still copies a clonable
+/// shadow root (the DOM core's `cloneNode` does that step unconditionally).
+/// Chrome's boolean conversion is ordinary `ToBoolean` (an omitted argument
+/// is `false`; no `TypeError` for non-booleans). The DOM node is cloned via
+/// `Document::clone_node`, and the fresh node is wrapped for JS; wrappers of
+/// existing tree nodes are unaffected.
+fn n_clone_node(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let deep = args
+        .first()
+        .copied()
+        .unwrap_or(Value::Undefined)
+        .is_truthy();
+    let clone = {
+        let g = rc.borrow();
+        g.live_document()?.borrow_mut().clone_node(node, deep)
+    };
+    let mut g = rc.borrow_mut();
+    wrap_node(heap, &mut g, clone).map_err(|_| NativeError::OutOfMemory)
+}
+
+/// `Document.importNode(node, deep)`: clone `node` into this document.
+///
+/// The DOM engine has a single document arena, so the source and the target
+/// are necessarily the same document here; the clone is detached, like
+/// `cloneNode`'s. The first argument must be one of this realm's node
+/// wrappers (or the document wrapper), otherwise a `TypeError`.
+fn n_import_node(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let Some(node_val) = args.first().copied() else {
+        return Err(err_type(
+            "Failed to execute 'importNode' on 'Document': 1 argument required, but only 0 present.",
+        ));
+    };
+    let Value::Object(_) = node_val else {
+        return Err(err_type(
+            "Failed to execute 'importNode' on 'Document': parameter 1 is not of type 'Node'.",
+        ));
+    };
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, node_val, &g).map_err(|_| {
+            err_type(
+                "Failed to execute 'importNode' on 'Document': parameter 1 is not of type 'Node'.",
+            )
+        })?
+    };
+    let deep = args.get(1).copied().unwrap_or(Value::Undefined).is_truthy();
+    let clone = {
+        let g = rc.borrow();
+        g.live_document()?.borrow_mut().clone_node(node, deep)
+    };
+    let mut g = rc.borrow_mut();
+    wrap_node(heap, &mut g, clone).map_err(|_| NativeError::OutOfMemory)
+}
+
+/// `Document.adoptNode(node)`: detach `node` from its parent (if any) and
+/// return it. With one document arena there is no owner transfer to do;
+/// this is the observable part of the spec algorithm. A non-Node first
+/// argument is a `TypeError`.
+fn n_adopt_node(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let Some(node_val) = args.first().copied() else {
+        return Err(err_type(
+            "Failed to execute 'adoptNode' on 'Document': 1 argument required, but only 0 present.",
+        ));
+    };
+    let Value::Object(_) = node_val else {
+        return Err(err_type(
+            "Failed to execute 'adoptNode' on 'Document': parameter 1 is not of type 'Node'.",
+        ));
+    };
+    let (node, parent) = {
+        let g = rc.borrow();
+        let node = target_node(heap, node_val, &g).map_err(|_| {
+            err_type(
+                "Failed to execute 'adoptNode' on 'Document': parameter 1 is not of type 'Node'.",
+            )
+        })?;
+        let doc_rc = g.live_document()?;
+        let doc = doc_rc.borrow();
+        (node, doc.parent(node))
+    };
+    if let Some(parent) = parent {
+        {
+            let g = rc.borrow();
+            g.live_document()?.borrow_mut().remove_child(parent, node);
+        }
+        let mut g = rc.borrow_mut();
+        after_dom_mutation(heap, &mut g, &[parent, node])?;
+    }
+    Ok(node_val)
 }
 
 /// `ParentNode.replaceChildren(...nodes)`: remove the receiver's children,
@@ -63456,6 +63574,105 @@ mod float_cluster_regression_tests {
 
     fn anim_page() -> &'static [u8] {
         b"<html><head></head><body><div id='a'><span id='b'>x</span></div></body></html>"
+    }
+
+    #[test]
+    fn clone_node_is_installed_with_chrome_shape() {
+        let out = eval_with_page(
+            anim_page(),
+            "var c = document.getElementById('a').cloneNode; \
+             [typeof c, c.name, c.length, typeof document.importNode, \
+              document.importNode.name, document.importNode.length, \
+              typeof document.adoptNode, document.adoptNode.name, \
+              document.adoptNode.length].join('|');",
+        );
+        assert_eq!(
+            out,
+            "function|cloneNode|1|function|importNode|1|function|adoptNode|1"
+        );
+    }
+
+    #[test]
+    fn clone_node_shallow_and_deep() {
+        let out = eval_with_page(
+            anim_page(),
+            "var a = document.getElementById('a'); \
+             var shallow = a.cloneNode(); \
+             var deep = a.cloneNode(true); \
+             [shallow.tagName, shallow.childNodes.length, \
+              deep.tagName, deep.childNodes.length, deep.textContent, \
+              shallow.parentNode === null, deep.parentNode === null].join('|');",
+        );
+        assert_eq!(out, "DIV|0|DIV|1|x|true|true");
+    }
+
+    #[test]
+    fn clone_node_uses_ordinary_to_boolean() {
+        let out = eval_with_page(
+            anim_page(),
+            "var a = document.getElementById('a'); \
+             [a.cloneNode(0).childNodes.length, a.cloneNode(1).childNodes.length, \
+              a.cloneNode('').childNodes.length, a.cloneNode('x').childNodes.length, \
+              a.cloneNode(null).childNodes.length, a.cloneNode({}).childNodes.length].join('|');",
+        );
+        assert_eq!(out, "0|1|0|1|0|1");
+    }
+
+    #[test]
+    fn import_node_clones_into_this_document() {
+        let out = eval_with_page(
+            anim_page(),
+            "var a = document.getElementById('a'); \
+             var shallow = document.importNode(a, false); \
+             var deep = document.importNode(a, true); \
+             [shallow.tagName, shallow.childNodes.length, \
+              deep.tagName, deep.childNodes.length, deep.textContent].join('|');",
+        );
+        assert_eq!(out, "DIV|0|DIV|1|x");
+    }
+
+    #[test]
+    fn import_node_rejects_non_nodes() {
+        let out = eval_with_page(
+            anim_page(),
+            "var out; \
+             try { document.importNode(); out = 'ok'; } catch (e) { out = e.name + ':' + e.message; } \
+             var mid; \
+             try { document.importNode(42, true); mid = 'ok'; } catch (e) { mid = e.name + ':' + e.message; } \
+             out + '|' + mid;",
+        );
+        assert_eq!(
+            out,
+            "TypeError:Failed to execute 'importNode' on 'Document': 1 argument required, but only 0 present.|TypeError:Failed to execute 'importNode' on 'Document': parameter 1 is not of type 'Node'."
+        );
+    }
+
+    #[test]
+    fn adopt_node_detaches_and_returns_same_node() {
+        let out = eval_with_page(
+            anim_page(),
+            "var a = document.getElementById('a'), b = document.getElementById('b'); \
+             var r = document.adoptNode(b); \
+             [r === b, b.parentNode === null, a.childNodes.length, \
+              document.getElementById('a').childNodes.length].join('|');",
+        );
+        assert_eq!(out, "true|true|0|0");
+    }
+
+    #[test]
+    fn adopt_node_rejects_non_nodes() {
+        let out = eval_with_page(
+            anim_page(),
+            "var out; \
+             try { document.adoptNode(); out = 'ok'; } catch (e) { out = e.name + ':' + e.message; } \
+             var mid; \
+             try { document.adoptNode('x'); mid = 'ok'; } catch (e) { mid = e.name + ':' + e.message; } \
+             out + '|' + mid;",
+        );
+        assert_eq!(
+            out,
+            "TypeError:Failed to execute 'adoptNode' on 'Document': 1 argument required, but only 0 present.|TypeError:Failed to execute 'adoptNode' on 'Document': parameter 1 is not of type 'Node'."
+        );
     }
 
     #[test]
