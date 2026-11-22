@@ -5909,6 +5909,23 @@ fn install_web_apis_inner(
                     Property::data(Value::Object(f)),
                 )?;
             }
+            // Legacy document collections. Installed as own getters on
+            // the document wrapper (browsers put them on
+            // `Document.prototype`, but this engine models document as
+            // an upgraded element wrapper with an element-prototype
+            // chain). They return NodeList-shaped snapshots — see
+            // `DocCollection` for the divergences.
+            for (name, get) in [
+                ("forms", n_document_forms_get as NativeFn),
+                ("images", n_document_images_get as NativeFn),
+                ("scripts", n_document_scripts_get as NativeFn),
+                ("links", n_document_links_get as NativeFn),
+                ("anchors", n_document_anchors_get as NativeFn),
+                ("embeds", n_document_embeds_get as NativeFn),
+                ("plugins", n_document_plugins_get as NativeFn),
+            ] {
+                def_accessor(heap, doc_obj, name, get, n_readonly_set)?;
+            }
             def_native(heap, doc_obj, "createElement", n_create_element)?;
             def_native(heap, doc_obj, "createElementNS", n_create_element_ns)?;
             def_native(heap, doc_obj, "createTextNode", n_create_text_node)?;
@@ -13997,6 +14014,125 @@ fn n_get_elements_by_name(
     )?;
     Ok(Value::Object(arr))
 }
+
+/// Which legacy `document` collection a getter exposes.
+///
+/// All seven are `HTMLCollection`s in browsers; this engine has no
+/// `HTMLCollection.prototype`, so the result is a NodeList-shaped array
+/// (documented divergence) with named properties for `namedItem`-style
+/// access. The snapshot is rebuilt on every getter read; a collection
+/// held across a later DOM mutation does not update (divergence).
+#[derive(Clone, Copy)]
+enum DocCollection {
+    Forms,
+    Images,
+    Scripts,
+    Links,
+    Anchors,
+    Embeds,
+    Plugins,
+}
+
+impl DocCollection {
+    fn matches(self, tag: &str, has_href: bool, has_name: bool) -> bool {
+        match self {
+            Self::Forms => tag == "form",
+            Self::Images => tag == "img",
+            Self::Scripts => tag == "script",
+            Self::Links => (tag == "a" || tag == "area") && has_href,
+            Self::Anchors => tag == "a" && has_name,
+            Self::Embeds => tag == "embed",
+            // Chrome aliases `plugins` to `embeds`: only `<embed>`
+            // elements, not `<object>`/`<applet>` (browser-probed).
+            Self::Plugins => tag == "embed",
+        }
+    }
+}
+
+fn document_collection(
+    heap: &mut Heap,
+    this: Value,
+    kind: DocCollection,
+) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let picked: Vec<(NodeId, Vec<String>)> = {
+        let doc = rc.borrow().live_document()?;
+        let doc = doc.borrow();
+        let mut out = Vec::new();
+        for node in doc.descendants(doc.root()) {
+            let dom::NodeKind::Element(el) = doc.kind(node) else {
+                continue;
+            };
+            if !matches!(el.namespace, Namespace::Html) {
+                continue;
+            }
+            let tag = el.tag_name.as_str();
+            let has_href = doc.get_attribute(node, "href").is_some();
+            let has_name = doc.get_attribute(node, "name").is_some();
+            if !kind.matches(tag, has_href, has_name) {
+                continue;
+            }
+            let mut names = Vec::new();
+            for attr in ["id", "name"] {
+                if let Some(v) = doc.get_attribute(node, attr)
+                    && !v.is_empty()
+                    && !names.iter().any(|n| n == v)
+                {
+                    names.push(v.to_string());
+                }
+            }
+            out.push((node, names));
+        }
+        out
+    };
+    let arr = heap
+        .alloc_object(Object::new(ObjectKind::Array))
+        .map_err(|_| NativeError::OutOfMemory)?;
+    let proto = rc.borrow().gc_roots.borrow().node_list_proto;
+    with_temp_root(
+        heap,
+        Value::Object(arr),
+        |heap| -> Result<(), NativeError> {
+            link_node_list_proto(heap, arr, proto);
+            let mut g = rc.borrow_mut();
+            let mut seen = std::collections::HashSet::new();
+            for (i, (node, names)) in picked.iter().enumerate() {
+                let wrapper =
+                    wrap_node(heap, &mut g, *node).map_err(|_| NativeError::OutOfMemory)?;
+                with_temp_root(heap, wrapper, |heap| -> Result<(), NativeError> {
+                    def(heap, arr, &i.to_string(), wrapper)
+                        .map_err(|_| NativeError::OutOfMemory)?;
+                    for name in names {
+                        if seen.insert(name.as_str()) {
+                            def(heap, arr, name, wrapper).map_err(|_| NativeError::OutOfMemory)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            def(heap, arr, "length", Value::Int(picked.len() as i32))
+                .map_err(|_| NativeError::OutOfMemory)?;
+            Ok(())
+        },
+    )?;
+    Ok(Value::Object(arr))
+}
+
+macro_rules! document_collection_getter {
+    ($name:ident, $kind:expr) => {
+        fn $name(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+            document_collection(heap, this, $kind)
+        }
+    };
+}
+
+document_collection_getter!(n_document_forms_get, DocCollection::Forms);
+document_collection_getter!(n_document_images_get, DocCollection::Images);
+document_collection_getter!(n_document_scripts_get, DocCollection::Scripts);
+document_collection_getter!(n_document_links_get, DocCollection::Links);
+document_collection_getter!(n_document_anchors_get, DocCollection::Anchors);
+document_collection_getter!(n_document_embeds_get, DocCollection::Embeds);
+document_collection_getter!(n_document_plugins_get, DocCollection::Plugins);
 
 fn n_get_elements_by_class_name(
     heap: &mut Heap,
@@ -62291,6 +62427,52 @@ mod tests {
                 .contains("getElementsByName: 1 argument required, but only 0 present"),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn document_collection_properties_filter_and_named_access() {
+        let (mut vm, _ctx, _doc) = snap_page_vm(
+            "<html><body><form id='f'></form><form name='g'></form>\
+             <img name='pic'><script></script>\
+             <a href='/x' name='lnk'>L</a><a name='onlyanchor'>A</a>\
+             <area href='/y'><embed id='e'><object id='o'></object>\
+             <svg><a href='/z'></a></svg></body></html>",
+        );
+        assert_eq!(snap_str(&mut vm, "document.forms.length;"), "2");
+        assert_eq!(snap_str(&mut vm, "document.forms.f.tagName;"), "FORM");
+        assert_eq!(snap_str(&mut vm, "document.forms[1].tagName;"), "FORM");
+        assert_eq!(
+            snap_str(&mut vm, "document.forms.g === document.forms[1];"),
+            "true"
+        );
+        assert_eq!(snap_str(&mut vm, "document.images.length;"), "1");
+        assert_eq!(snap_str(&mut vm, "document.images.pic.tagName;"), "IMG");
+        assert_eq!(snap_str(&mut vm, "document.scripts.length;"), "1");
+        // Chrome counts only HTML-namespace <a>/<area> with href here;
+        // the SVG <a href> is excluded (browser-probed).
+        assert_eq!(snap_str(&mut vm, "document.links.length;"), "2");
+        assert_eq!(snap_str(&mut vm, "document.links.lnk.tagName;"), "A");
+        assert_eq!(snap_str(&mut vm, "document.anchors.length;"), "2");
+        assert_eq!(snap_str(&mut vm, "document.embeds.length;"), "1");
+        assert_eq!(snap_str(&mut vm, "document.plugins.length;"), "1");
+        // Named lookup prefers the first match (HTMLCollection parity).
+        assert_eq!(
+            snap_str(&mut vm, "var old=document.forms; old.length;"),
+            "2"
+        );
+        vm.eval(
+            "var d2=document.createElement('form'); d2.setAttribute('id','f'); \
+             document.body.appendChild(d2);",
+        )
+        .unwrap();
+        assert_eq!(snap_str(&mut vm, "document.forms.length;"), "3");
+        assert_eq!(
+            snap_str(&mut vm, "document.forms.f === document.forms[0];"),
+            "true"
+        );
+        // Snapshots are rebuilt per read; an old reference stays stale
+        // (documented divergence from a live HTMLCollection).
+        assert_eq!(snap_str(&mut vm, "old.length;"), "2");
     }
 
     // ---- Node.normalize tests ---------------------------------------------
