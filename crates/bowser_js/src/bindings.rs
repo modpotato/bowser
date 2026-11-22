@@ -5560,6 +5560,19 @@ fn install_web_apis_inner(
             // document wrapper and text-node wrappers get them too; on the
             // shared prototype non-elements report `hasAttributes() === false`
             // even though Chrome has no such member on their prototype.
+            // Node.normalize(): merge contiguous text-node children (and
+            // drop empty ones) recursively. Uses a named native so the
+            // function's `name`/`length` match Chrome (normalize/0).
+            {
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "normalize",
+                    n_normalize,
+                    0,
+                )
+                .map_err(|_| AllocError)?;
+                def(heap, element_proto, "normalize", Value::Object(f))?;
+            }
             def_native(heap, element_proto, "hasChildNodes", n_has_child_nodes)?;
             def_native(heap, element_proto, "isSameNode", n_is_same_node)?;
             def_native(heap, element_proto, "isEqualNode", n_is_equal_node)?;
@@ -10178,10 +10191,84 @@ fn n_has_child_nodes(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Va
     Ok(Value::Bool(doc.borrow().first_child(node).is_some()))
 }
 
-/// Resolve a nullable `Node?` argument for `isSameNode`/`isEqualNode`.
-/// `null`/`undefined` and other primitives are simply "not the same node"
-/// (WebIDL nullable argument), unlike `compareDocumentPosition`, whose
-/// non-nullable argument throws on a primitive.
+// Resolve a nullable `Node?` argument for `isSameNode`/`isEqualNode`.
+// `null`/`undefined` and other primitives are simply "not the same node"
+// (WebIDL nullable argument), unlike `compareDocumentPosition`, whose
+// non-nullable argument throws on a primitive.
+// ---- Node.normalize() -------------------------------------------------
+//
+// `normalize()` merges contiguous text-node siblings into a single text
+// node and removes empty text nodes, recursively across the whole subtree.
+// Chrome's observable shape (verified in-page): comments and elements break
+// contiguity; an empty text node between two runs is removed so the two
+// runs become contiguous and merge; the return value is `undefined`.
+//
+// The mutation is done through public `Document` APIs so the existing
+// mutation-notify and dirty-flag machinery fires as for any other DOM edit,
+// then `after_dom_mutation_all` re-syncs wrapper `children`/`textContent`
+// snapshots (these would otherwise stay stale after text nodes vanish).
+
+fn normalize_subtree(doc: &mut Document, root: NodeId, touched: &mut Vec<NodeId>) {
+    let mut stack = vec![root];
+    while let Some(parent) = stack.pop() {
+        // Snapshot the raw child links first: removals below mutate them.
+        let mut kids = Vec::new();
+        let mut cur = doc.first_child(parent);
+        while let Some(k) = cur {
+            kids.push(k);
+            cur = doc.next_sibling(k);
+        }
+        let mut prev_text: Option<NodeId> = None;
+        for kid in kids {
+            let is_text = matches!(doc.kind(kid), NodeKind::Text(_));
+            if !is_text {
+                // Elements/fragments (and any future child-bearing kind)
+                // break a run and get their own child list normalized.
+                prev_text = None;
+                stack.push(kid);
+                continue;
+            }
+            let empty = matches!(doc.kind(kid), NodeKind::Text(t) if t.is_empty());
+            if empty {
+                doc.remove_child(parent, kid);
+                touched.push(parent);
+                // An empty run is removed but does NOT break contiguity:
+                // the previous text node stays the merge target.
+                continue;
+            }
+            if let Some(prev) = prev_text {
+                let mut combined = match doc.kind(prev) {
+                    NodeKind::Text(t) => t.to_string(),
+                    _ => String::new(),
+                };
+                if let NodeKind::Text(t) = doc.kind(kid) {
+                    combined.push_str(t.as_ref());
+                }
+                doc.set_text_content(prev, &combined);
+                doc.remove_child(parent, kid);
+                touched.push(prev);
+                touched.push(parent);
+            } else {
+                prev_text = Some(kid);
+            }
+        }
+    }
+}
+
+fn n_normalize(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let (rc, node) = node_core_receiver(heap, this)?;
+    let doc_rc = { rc.borrow().live_document()? };
+    let mut touched = Vec::new();
+    {
+        let mut doc = doc_rc.borrow_mut();
+        normalize_subtree(&mut doc, node, &mut touched);
+    }
+    if !touched.is_empty() {
+        after_dom_mutation_all(heap, &mut rc.borrow_mut(), &touched)?;
+    }
+    Ok(Value::Undefined)
+}
+
 fn n_is_same_node(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
     if args.is_empty() {
         return Err(err_type("isSameNode: 1 argument required"));
@@ -61525,6 +61612,82 @@ mod tests {
     /// Eval `expr`, rendering the primitive result as a string.
     fn snap_eval_err(vm: &mut Vm, expr: &str) -> bool {
         vm.eval(expr).is_err()
+    }
+
+    // ---- Node.normalize tests ---------------------------------------------
+    #[test]
+    fn normalize_merges_contiguous_text_and_drops_empty_runs() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body><div id=\"a\"></div></body></html>");
+        // Build the shape via script (createTextNode is available on the
+        // document wrapper): a|b, empty, c, d (empty), e.
+        vm.eval(
+            "var n=document.getElementById('a'); \
+             n.appendChild(document.createTextNode('a')); \
+             n.appendChild(document.createTextNode('b')); \
+             n.appendChild(document.createTextNode('')); \
+             n.appendChild(document.createComment('k')); \
+             n.appendChild(document.createTextNode('c')); \
+             n.appendChild(document.createTextNode('')); \
+             n.appendChild(document.createTextNode('d'));",
+        )
+        .unwrap();
+        let before = snap_str(&mut vm, "n.childNodes.length;");
+        assert_eq!(before, "7");
+        assert_eq!(snap_str(&mut vm, "n.normalize() === undefined;"), "true");
+        assert_eq!(snap_str(&mut vm, "n.childNodes.length;"), "3");
+        assert_eq!(snap_str(&mut vm, "n.childNodes[0].nodeValue;"), "ab");
+        // Engine gap: the comment wrapper exposes `nodeName` but not `nodeType`.
+        assert_eq!(snap_str(&mut vm, "n.childNodes[1].nodeName;"), "#comment");
+        assert_eq!(snap_str(&mut vm, "n.childNodes[2].nodeValue;"), "cd");
+        assert_eq!(snap_str(&mut vm, "n.textContent;"), "abcd");
+    }
+
+    #[test]
+    fn normalize_is_recursive_across_element_children() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body><div id=\"a\"></div></body></html>");
+        vm.eval(
+            "var outer=document.getElementById('a'); \
+             var inner=document.createElement('span'); \
+             inner.appendChild(document.createTextNode('x')); \
+             inner.appendChild(document.createTextNode('y')); \
+             outer.appendChild(inner); \
+             outer.appendChild(document.createTextNode('p')); \
+             outer.appendChild(document.createTextNode('q'));",
+        )
+        .unwrap();
+        vm.eval("outer.normalize();").unwrap();
+        assert_eq!(snap_str(&mut vm, "inner.childNodes.length;"), "1");
+        assert_eq!(snap_str(&mut vm, "inner.textContent;"), "xy");
+        assert_eq!(snap_str(&mut vm, "outer.childNodes.length;"), "2");
+        assert_eq!(snap_str(&mut vm, "outer.textContent;"), "xypq");
+    }
+
+    #[test]
+    fn normalize_on_document_and_text_node_is_a_no_op() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body><div id=\"a\">xy</div></body></html>");
+        assert_eq!(
+            snap_str(&mut vm, "document.normalize() === undefined;"),
+            "true"
+        );
+        assert_eq!(
+            snap_str(
+                &mut vm,
+                "document.getElementById('a').childNodes[0].normalize() === undefined;"
+            ),
+            "true"
+        );
+        assert_eq!(
+            snap_str(&mut vm, "document.getElementById('a').textContent;"),
+            "xy"
+        );
+    }
+
+    #[test]
+    fn normalize_function_shape_matches_chrome() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body></body></html>");
+        assert_eq!(snap_str(&mut vm, "typeof document.normalize;"), "function");
+        assert_eq!(snap_str(&mut vm, "document.normalize.length;"), "0");
+        assert_eq!(snap_str(&mut vm, "document.normalize.name;"), "normalize");
     }
 
     fn snap_str(vm: &mut Vm, expr: &str) -> String {
