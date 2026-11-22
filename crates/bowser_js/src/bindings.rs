@@ -5895,6 +5895,20 @@ fn install_web_apis_inner(
                 "getElementsByTagName",
                 n_get_elements_by_tag_name,
             )?;
+            {
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "getElementsByName",
+                    n_get_elements_by_name,
+                    1,
+                )
+                .map_err(|_| AllocError)?;
+                heap.define_property_str(
+                    doc_obj,
+                    "getElementsByName",
+                    Property::data(Value::Object(f)),
+                )?;
+            }
             def_native(heap, doc_obj, "createElement", n_create_element)?;
             def_native(heap, doc_obj, "createElementNS", n_create_element_ns)?;
             def_native(heap, doc_obj, "createTextNode", n_create_text_node)?;
@@ -13916,6 +13930,62 @@ fn n_query_selector_all(
                 // collector: root it across the allocating `def` (its
                 // key interning can trigger a threshold collection)
                 // until the array links it in, like `n_child_nodes_get`.
+                with_temp_root(heap, w, |heap| {
+                    def(heap, arr, &i.to_string(), w).map_err(|_| NativeError::OutOfMemory)
+                })?;
+            }
+            def(heap, arr, "length", Value::Int(nodes.len() as i32))
+                .map_err(|_| NativeError::OutOfMemory)?;
+            Ok(())
+        },
+    )?;
+    Ok(Value::Object(arr))
+}
+
+/// `document.getElementsByName(name)`: a NodeList-shaped snapshot of all
+/// elements in document order whose `name` attribute matches exactly.
+/// Chrome returns a live NodeList; this snapshot matches the engine's
+/// existing `getElementsByClassName`/`getElementsByTagName` model.
+///
+/// The result has no `constructor` property: the engine's bare `NodeList`
+/// prototype is shared and does not carry one (unlike Chrome's `NodeList`).
+/// The shape test pins that divergence.
+fn n_get_elements_by_name(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    if args.is_empty() {
+        return Err(err_type(
+            "getElementsByName: 1 argument required, but only 0 present",
+        ));
+    }
+    let rc = apis_rc(heap, this)?;
+    let name = arg_to_string(&mut *heap, args[0])?;
+    let nodes: Vec<_> = {
+        let g = rc.borrow();
+        let doc = g.live_document()?;
+        let doc = doc.borrow();
+        doc.descendants(doc.root())
+            .into_iter()
+            .filter(|n| {
+                matches!(doc.kind(*n), NodeKind::Element(_))
+                    && doc.get_attribute(*n, "name") == Some(name.as_str())
+            })
+            .collect()
+    };
+    let arr = heap
+        .alloc_object(Object::new(ObjectKind::Array))
+        .map_err(|_| NativeError::OutOfMemory)?;
+    let proto = rc.borrow().gc_roots.borrow().node_list_proto;
+    with_temp_root(
+        heap,
+        Value::Object(arr),
+        |heap| -> Result<(), NativeError> {
+            link_node_list_proto(heap, arr, proto);
+            let mut g = rc.borrow_mut();
+            for (i, n) in nodes.iter().enumerate() {
+                let w = wrap_node(heap, &mut g, *n).map_err(|_| NativeError::OutOfMemory)?;
                 with_temp_root(heap, w, |heap| {
                     def(heap, arr, &i.to_string(), w).map_err(|_| NativeError::OutOfMemory)
                 })?;
@@ -62172,6 +62242,55 @@ mod tests {
     /// Eval `expr`, rendering the primitive result as a string.
     fn snap_eval_err(vm: &mut Vm, expr: &str) -> bool {
         vm.eval(expr).is_err()
+    }
+
+    // ---- Document.getElementsByName tests ----------------------------------
+    #[test]
+    fn get_elements_by_name_shape_and_matches() {
+        let (mut vm, _ctx, _doc) = snap_page_vm(
+            "<html><body><input name='x'><span name='x'>S</span><i name='y'>Y</i><b>B</b></body></html>",
+        );
+        assert!(matches!(
+            vm.eval(
+                "[typeof document.getElementsByName, document.getElementsByName.name, \
+                 document.getElementsByName.length].join('|')"
+            ),
+            Ok(Value::Str(ref v)) if v.as_wtf8().as_ascii_str() == "function|getElementsByName|1"
+        ));
+        let probe = vm.eval(
+            "var l = document.getElementsByName('x'); \
+             [l.length, l.constructor.name, l[0].tagName, \
+              l[0].getAttribute('name'), l[1].tagName].join('|')",
+        );
+        assert!(matches!(
+            probe,
+            Ok(Value::Str(ref v)) if v.as_wtf8().as_ascii_str() == "2||INPUT|x|SPAN"
+        ));
+        assert!(matches!(
+            vm.eval("document.getElementsByName('missing').length === 0"),
+            Ok(Value::Bool(true))
+        ));
+    }
+
+    #[test]
+    fn get_elements_by_name_dynamic_and_coercion() {
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><input name='5'><span name='5'>S</span></body></html>");
+        assert!(matches!(
+            vm.eval(
+                "var l = document.getElementsByName(5); \
+                 var el = document.createElement('i'); el.setAttribute('name', '5'); \
+                 document.body.appendChild(el); \
+                 [l.length, document.getElementsByName('5').length].join('|')"
+            ),
+            Ok(Value::Str(ref v)) if v.as_wtf8().as_ascii_str() == "2|3"
+        ));
+        let err = vm.eval("document.getElementsByName()").unwrap_err();
+        assert!(
+            format!("{err:?}")
+                .contains("getElementsByName: 1 argument required, but only 0 present"),
+            "{err:?}"
+        );
     }
 
     // ---- Node.normalize tests ---------------------------------------------
