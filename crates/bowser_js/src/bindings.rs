@@ -5573,6 +5573,20 @@ fn install_web_apis_inner(
                 .map_err(|_| AllocError)?;
                 def(heap, element_proto, "normalize", Value::Object(f))?;
             }
+            // DOM `Text.splitText(offset)`: on the shared node prototype
+            // (all wrappers share it in this engine). Non-Text receivers
+            // report a TypeError at call time; Chrome exposes the method
+            // on Text.prototype only — documented divergence.
+            {
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "splitText",
+                    n_split_text,
+                    1,
+                )
+                .map_err(|_| AllocError)?;
+                def(heap, element_proto, "splitText", Value::Object(f))?;
+            }
             def_native(heap, element_proto, "hasChildNodes", n_has_child_nodes)?;
             def_native(heap, element_proto, "isSameNode", n_is_same_node)?;
             def_native(heap, element_proto, "isEqualNode", n_is_equal_node)?;
@@ -10521,6 +10535,91 @@ fn n_node_value_set(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Valu
     }
     after_dom_mutation_all(heap, &mut rc.borrow_mut(), &[node])?;
     Ok(Value::Undefined)
+}
+
+/// Byte index in `s` corresponding to UTF-16 code-unit offset `units`.
+///
+/// Surrogate pairs count as two units. A mid-surrogate offset rounds forward
+/// to the next whole character — the DOM arena stores Rust `String`, which
+/// cannot hold a lone surrogate, so `splitText` cannot reproduce Chrome's
+/// two-lone-surrogate split in that one case (documented divergence).
+fn utf16_byte_index(s: &str, units: u32) -> usize {
+    let target = units as u64;
+    let mut seen: u64 = 0;
+    for (idx, ch) in s.char_indices() {
+        if seen >= target {
+            return idx;
+        }
+        seen += ch.len_utf16() as u64;
+    }
+    s.len()
+}
+
+/// DOM `Text.splitText(offset)`: split this text node into two at the given
+/// UTF-16 offset, returning the freshly created right-hand node. The original
+/// node keeps `[0, offset)`; a new sibling holds `[offset, end)`.
+fn n_split_text(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    // WebIDL requires the offset argument; Chrome reports a TypeError before
+    // touching the node when it is missing (undefined passed explicitly is
+    // fine and converts to 0).
+    if args.is_empty() {
+        return Err(err_type(
+            "splitText: 1 argument required, but only 0 present",
+        ));
+    }
+    let (rc, node) = node_core_receiver(heap, this)?;
+    let is_text = {
+        let g = rc.borrow();
+        let doc = g.live_document()?;
+        matches!(doc.borrow().kind(node), NodeKind::Text(_))
+    };
+    if !is_text {
+        return Err(err_type("splitText: receiver is not a Text node"));
+    }
+    let offset = {
+        let n = crate::builtin_object_array::to_number(
+            args.first().copied().unwrap_or(Value::Undefined),
+        )?;
+        if !n.is_finite() {
+            0
+        } else {
+            let m = n.trunc() % 4294967296.0;
+            (if m < 0.0 { m + 4294967296.0 } else { m }) as u32
+        }
+    };
+    let (data, parent, next) = {
+        let g = rc.borrow();
+        let doc = g.live_document()?;
+        let doc = doc.borrow();
+        let data = match doc.kind(node) {
+            NodeKind::Text(s) => s.to_string(),
+            _ => unreachable!("checked above"),
+        };
+        (data, doc.parent(node), doc.next_sibling(node))
+    };
+    let units = data.encode_utf16().count() as u64;
+    if offset as u64 > units {
+        return Err(err_type(format!(
+            "splitText: offset {} is larger than the Text's length {}",
+            offset, units
+        )));
+    }
+    let byte_idx = utf16_byte_index(&data, offset);
+    let (head, tail) = data.split_at(byte_idx);
+    let new_node = {
+        let g = rc.borrow();
+        let doc = g.live_document()?;
+        let mut doc = doc.borrow_mut();
+        let new_node = doc.create_text_node(tail);
+        doc.set_text_content(node, head);
+        if let Some(p) = parent {
+            doc.insert_before(p, new_node, next);
+        }
+        new_node
+    };
+    after_dom_mutation_all(heap, &mut rc.borrow_mut(), &[node, new_node])?;
+    let mut g = rc.borrow_mut();
+    wrap_node(heap, &mut g, new_node).map_err(Into::into)
 }
 
 fn n_base_uri_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
@@ -46116,6 +46215,161 @@ mod tests {
             ),
             "I,B,2"
         );
+    }
+
+    // -- Text.splitText -------------------------------------------------
+
+    fn split_data(fx: &mut Fixture, wrapper: Value) -> String {
+        match n_node_value_get(&mut fx.heap, wrapper, &[]).unwrap() {
+            Value::Str(s) => s.as_wtf8().to_string(),
+            other => panic!("unexpected nodeValue: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn split_text_basic_returns_new_sibling_and_splits_data() {
+        let mut fx = setup("<html><body><div id=\"root\"></div></body></html>");
+        let root = call_get_element_by_id(&mut fx, "root");
+        let s = str_val(&mut fx, "abcdef");
+        let document = global_prop(&fx, "document");
+        let text = n_create_text_node(&mut fx.heap, document, &[s]).unwrap();
+        n_append_child(&mut fx.heap, root, &[text]).unwrap();
+        let expected_head = str_val(&mut fx, "ab");
+        let expected_tail = str_val(&mut fx, "cdef");
+        let new = n_split_text(&mut fx.heap, text, &[Value::Int(2)]).unwrap();
+        assert_ne!(node_of(&fx, new), node_of(&fx, text));
+        assert_eq!(
+            n_node_value_get(&mut fx.heap, text, &[]).unwrap(),
+            expected_head
+        );
+        assert_eq!(
+            n_node_value_get(&mut fx.heap, new, &[]).unwrap(),
+            expected_tail
+        );
+        // Same parent, new node directly after the original.
+        let doc = fx.apis.borrow().live_document().unwrap();
+        let doc = doc.borrow();
+        let tid = node_of(&fx, text);
+        let nid = node_of(&fx, new);
+        assert_eq!(doc.parent(tid), doc.parent(nid));
+        assert_eq!(doc.next_sibling(tid), Some(nid));
+    }
+
+    #[test]
+    fn split_text_uses_utf16_units_with_mid_surrogate_rounding_forward() {
+        let mut fx = setup("<html><body></body></html>");
+        let s = str_val(&mut fx, "A\u{1f600}B");
+        let document = global_prop(&fx, "document");
+        let text = n_create_text_node(&mut fx.heap, document, &[s]).unwrap();
+        // 4 UTF-16 units: A(1) + emoji(2) + B(1). Unit 2 lands mid-pair;
+        // the Rust arena cannot hold a lone surrogate, so we round forward
+        // to the next whole character (the start of B). Divergence from
+        // Chrome, which splits into two lone-surrogate halves.
+        let new = n_split_text(&mut fx.heap, text, &[Value::Int(2)]).unwrap();
+        assert_eq!(split_data(&mut fx, text), "A\u{1f600}");
+        assert_eq!(split_data(&mut fx, new), "B");
+        // Unit 3 is also the start of B.
+        let s2 = str_val(&mut fx, "A\u{1f600}B");
+        let document2 = global_prop(&fx, "document");
+        let text2 = n_create_text_node(&mut fx.heap, document2, &[s2]).unwrap();
+        let new2 = n_split_text(&mut fx.heap, text2, &[Value::Int(3)]).unwrap();
+        assert_eq!(split_data(&mut fx, text2), "A\u{1f600}");
+        assert_eq!(split_data(&mut fx, new2), "B");
+    }
+
+    #[test]
+    fn split_text_validates_offset_and_receiver() {
+        let mut fx = setup("<html><body><div id=\"root\"></div></body></html>");
+        let s = str_val(&mut fx, "abc");
+        let document = global_prop(&fx, "document");
+        let text = n_create_text_node(&mut fx.heap, document, &[s]).unwrap();
+        assert!(n_split_text(&mut fx.heap, text, &[]).is_err());
+        // An explicit undefined converts to 0 (Chrome parity).
+        let whole = n_split_text(&mut fx.heap, text, &[Value::Undefined]).unwrap();
+        assert_eq!(split_data(&mut fx, whole), "abc");
+        assert_eq!(split_data(&mut fx, text), "");
+        assert!(n_split_text(&mut fx.heap, text, &[Value::Int(4)]).is_err());
+        // WebIDL unsigned long: -1 wraps to 4294967295, still out of range.
+        assert!(n_split_text(&mut fx.heap, text, &[Value::Int(-1)]).is_err());
+        // Non-text receiver is rejected.
+        let root = call_get_element_by_id(&mut fx, "root");
+        assert!(n_split_text(&mut fx.heap, root, &[Value::Int(0)]).is_err());
+        // Boundary offsets are accepted (fresh node: the earlier split
+        // emptied `text`).
+        let document3 = global_prop(&fx, "document");
+        let text3 = n_create_text_node(&mut fx.heap, document3, &[s]).unwrap();
+        let head = n_split_text(&mut fx.heap, text3, &[Value::Int(0)]).unwrap();
+        assert_eq!(split_data(&mut fx, head), "abc");
+        assert_eq!(split_data(&mut fx, text3), "");
+    }
+
+    #[test]
+    fn split_text_detached_node_has_no_parent() {
+        let mut fx = setup("<html><body></body></html>");
+        let s = str_val(&mut fx, "xy");
+        let document = global_prop(&fx, "document");
+        let text = n_create_text_node(&mut fx.heap, document, &[s]).unwrap();
+        let new = n_split_text(&mut fx.heap, text, &[Value::Int(1)]).unwrap();
+        assert_eq!(split_data(&mut fx, text), "x");
+        assert_eq!(split_data(&mut fx, new), "y");
+        let doc = fx.apis.borrow().live_document().unwrap();
+        assert_eq!(doc.borrow().parent(node_of(&fx, new)), None);
+    }
+
+    #[test]
+    fn split_text_is_exposed_on_the_shared_node_prototype() {
+        let mut fx = setup("<html><body></body></html>");
+        let s = str_val(&mut fx, "z");
+        let document = global_prop(&fx, "document");
+        let text = n_create_text_node(&mut fx.heap, document, &[s]).unwrap();
+        let Value::Object(text_obj) = text else {
+            panic!("text wrapper is not an object")
+        };
+        let f = walk_proto_chain(&fx.heap, text_obj, |o| {
+            fx.heap
+                .get_property(o, Wtf8::from_str("splitText"))
+                .map(|p| p.value)
+        })
+        .expect("splitText on the shared node prototype");
+        match f {
+            Value::Object(f) => {
+                assert_eq!(
+                    fx.heap
+                        .get_property(f, Wtf8::from_str("name"))
+                        .unwrap()
+                        .value,
+                    str_val(&mut fx, "splitText")
+                );
+                assert_eq!(
+                    fx.heap
+                        .get_property(f, Wtf8::from_str("length"))
+                        .unwrap()
+                        .value,
+                    Value::Int(1)
+                );
+            }
+            other => panic!("splitText is not a function: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn split_text_via_page_script() {
+        let mut vm = Vm::new();
+        let (doc, _) = Document::parse_html(
+            b"<!doctype html><html><body><div id=\"r\">hello</div></body></html>",
+        );
+        let doc = Rc::new(RefCell::new(doc));
+        let base = bowser_url::parse("http://example.com/", None).unwrap();
+        vm.install_page_web_apis(doc.clone(), base, "BowserTest/1.0")
+            .expect("production install");
+        let out = vm.eval(
+            "var r=document.getElementById('r'); var t=r.childNodes[0];\
+             var n=t.splitText(2); t.nodeValue+','+n.nodeValue+','+r.childNodes.length+','+r.childNodes[1].nodeValue+','+typeof t.splitText+','+t.splitText.length"
+        ).unwrap();
+        match out {
+            Value::Str(s) => assert_eq!(s.as_wtf8().to_string(), "he,llo,2,llo,function,1"),
+            other => panic!("unexpected eval result: {other:?}"),
+        }
     }
 
     // -- events ---------------------------------------------------------
