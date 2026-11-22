@@ -5926,6 +5926,20 @@ fn install_web_apis_inner(
             ] {
                 def_accessor(heap, doc_obj, name, get, n_readonly_set)?;
             }
+            // Document metadata: getter-only live views of the parse result
+            // and the document URL. Chrome installs these on the prototype;
+            // the engine models the document wrapper as the observable
+            // object, so they are own accessors here.
+            for (name, get) in [
+                ("compatMode", n_document_compat_mode_get as NativeFn),
+                ("characterSet", n_document_character_set_get as NativeFn),
+                ("inputEncoding", n_document_input_encoding_get as NativeFn),
+                ("contentType", n_document_content_type_get as NativeFn),
+                ("URL", n_document_url_get as NativeFn),
+                ("documentURI", n_document_document_uri_get as NativeFn),
+            ] {
+                def_accessor(heap, doc_obj, name, get, n_readonly_set)?;
+            }
             def_native(heap, doc_obj, "createElement", n_create_element)?;
             def_native(heap, doc_obj, "createElementNS", n_create_element_ns)?;
             def_native(heap, doc_obj, "createTextNode", n_create_text_node)?;
@@ -14133,6 +14147,79 @@ document_collection_getter!(n_document_links_get, DocCollection::Links);
 document_collection_getter!(n_document_anchors_get, DocCollection::Anchors);
 document_collection_getter!(n_document_embeds_get, DocCollection::Embeds);
 document_collection_getter!(n_document_plugins_get, DocCollection::Plugins);
+
+// ---------------------------------------------------------------------------
+// Document metadata accessors (compatMode, characterSet, inputEncoding,
+// contentType, URL, documentURI). Chrome exposes these as getter-only
+// accessors on `Document.prototype`; this engine's document wrapper owns
+// them directly, like the legacy collection getters above. All six are
+// derived live from the document and the context's base URL.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum DocMetadata {
+    CompatMode,
+    CharacterSet,
+    InputEncoding,
+    ContentType,
+    Url,
+    DocumentUri,
+}
+
+/// Chrome's display name for an encoding: the spec's canonical name is
+/// lowercase, but DOM `characterSet` upper-cases the UTF names (and
+/// `inputEncoding` is a deprecated alias for the same value).
+fn encoding_display_name(encoding: bowser_encoding::Encoding) -> &'static str {
+    match encoding {
+        bowser_encoding::Encoding::Utf8 => "UTF-8",
+        bowser_encoding::Encoding::Utf16Be => "UTF-16BE",
+        bowser_encoding::Encoding::Utf16Le => "UTF-16LE",
+        other => other.name(),
+    }
+}
+
+fn n_document_metadata_get(
+    heap: &mut Heap,
+    this: Value,
+    kind: DocMetadata,
+) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let text = match kind {
+        DocMetadata::Url | DocMetadata::DocumentUri => rc.borrow().base_url.serialize(),
+        _ => {
+            let doc = rc.borrow().live_document()?;
+            let doc = doc.borrow();
+            match kind {
+                DocMetadata::CompatMode => match doc.quirks_mode() {
+                    QuirksMode::NoQuirks | QuirksMode::LimitedQuirks => "CSS1Compat",
+                    QuirksMode::Quirks => "BackCompat",
+                }
+                .to_owned(),
+                DocMetadata::CharacterSet | DocMetadata::InputEncoding => {
+                    encoding_display_name(doc.encoding()).to_owned()
+                }
+                DocMetadata::ContentType => "text/html".to_owned(),
+                DocMetadata::Url | DocMetadata::DocumentUri => unreachable!(),
+            }
+        }
+    };
+    Ok(Value::Str(heap.alloc_str(&text)?))
+}
+
+macro_rules! document_metadata_getter {
+    ($name:ident, $kind:expr) => {
+        fn $name(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+            n_document_metadata_get(heap, this, $kind)
+        }
+    };
+}
+
+document_metadata_getter!(n_document_compat_mode_get, DocMetadata::CompatMode);
+document_metadata_getter!(n_document_character_set_get, DocMetadata::CharacterSet);
+document_metadata_getter!(n_document_input_encoding_get, DocMetadata::InputEncoding);
+document_metadata_getter!(n_document_content_type_get, DocMetadata::ContentType);
+document_metadata_getter!(n_document_url_get, DocMetadata::Url);
+document_metadata_getter!(n_document_document_uri_get, DocMetadata::DocumentUri);
 
 fn n_get_elements_by_class_name(
     heap: &mut Heap,
@@ -62704,6 +62791,47 @@ mod tests {
             Value::Undefined => "undefined".to_string(),
             v => panic!("unexpected value from {expr:?}: {v:?}"),
         }
+    }
+
+    // ---- Document metadata accessors ----------------------------------------
+
+    #[test]
+    fn document_metadata_defaults_and_url() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body></body></html>");
+        assert_eq!(snap_str(&mut vm, "document.compatMode"), "BackCompat");
+        assert_eq!(snap_str(&mut vm, "document.characterSet"), "UTF-8");
+        assert_eq!(snap_str(&mut vm, "document.inputEncoding"), "UTF-8");
+        assert_eq!(snap_str(&mut vm, "document.contentType"), "text/html");
+        assert_eq!(snap_str(&mut vm, "document.URL"), "http://example.com/");
+        assert_eq!(
+            snap_str(&mut vm, "document.documentURI"),
+            "http://example.com/"
+        );
+    }
+
+    #[test]
+    fn document_metadata_tracks_parse_result() {
+        let (mut vm, _ctx, _doc) = snap_page_vm(
+            "<!doctype html><html><head><meta charset=\"iso-8859-1\"></head><body>x</body></html>",
+        );
+        assert_eq!(snap_str(&mut vm, "document.compatMode"), "CSS1Compat");
+        assert_eq!(snap_str(&mut vm, "document.characterSet"), "windows-1252");
+        assert_eq!(snap_str(&mut vm, "document.inputEncoding"), "windows-1252");
+    }
+
+    #[test]
+    fn document_metadata_accessors_ignore_writes() {
+        let (mut vm, _ctx, _doc) = snap_page_vm(SNAP_HTML);
+        let desc = snap_str(
+            &mut vm,
+            "(()=>{const d=Object.getOwnPropertyDescriptor(document,'compatMode'); \
+                 return typeof d.get + '/' + typeof d.set;})()",
+        );
+        assert_eq!(desc, "function/function");
+        vm.eval("document.compatMode = 'BackCompat'; document.URL = 'x';")
+            .expect("writes to read-only accessors do not throw in sloppy mode");
+        assert_eq!(snap_str(&mut vm, "document.compatMode"), "BackCompat");
+        assert_eq!(snap_str(&mut vm, "document.URL"), "http://example.com/");
     }
 
     const SNAP_HTML: &str = "<html><head></head><body><div id=\"a\"></div></body></html>";
