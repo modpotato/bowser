@@ -5861,6 +5861,20 @@ fn install_web_apis_inner(
             def_native(heap, doc_obj, "createElementNS", n_create_element_ns)?;
             def_native(heap, doc_obj, "createTextNode", n_create_text_node)?;
             def_native(heap, doc_obj, "createComment", n_create_comment)?;
+            {
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "createProcessingInstruction",
+                    n_create_processing_instruction,
+                    2,
+                )
+                .map_err(|_| AllocError)?;
+                heap.define_property_str(
+                    doc_obj,
+                    "createProcessingInstruction",
+                    Property::data(Value::Object(f)),
+                )?;
+            }
             def_native(
                 heap,
                 doc_obj,
@@ -13920,6 +13934,111 @@ fn n_create_comment(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Valu
     };
     let mut g = rc.borrow_mut();
     wrap_node(heap, &mut g, node).map_err(|_| NativeError::OutOfMemory)
+}
+
+/// `document.createProcessingInstruction(target, data)`: a detached PI
+/// wrapper. The XML Name check follows the DOM spec's Name production (a
+/// letter/"_" first, then letters/digits/".","-","_",":"); Chrome accepts a
+/// leading ":" and rejects U+0000-U+0020, lone surrogates, and digits/"."
+/// at the start. Errors are `TypeError` with the DOM name in the message,
+/// matching `createElementNS`.
+fn n_create_processing_instruction(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    const NAME: &str = "createProcessingInstruction";
+    if args.len() < 2 {
+        return Err(err_type(format!(
+            "{NAME}: 2 arguments required, but only {} present",
+            args.len()
+        )));
+    }
+    let rc = apis_rc(heap, this)?;
+    // WebIDL conversion order: both DOMString args convert before the XML
+    // Name validation, and a throwing ToPrimitive propagates first.
+    let target = arg_to_string(&mut *heap, args[0])?;
+    let data = arg_to_string(&mut *heap, args[1])?;
+    let mut chars = target.chars();
+    let name_ok = chars
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_' || c == ':')
+        && chars.all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+        && !target.chars().any(|c| c.is_control());
+    if !name_ok {
+        return Err(err_type(format!(
+            "{NAME}: InvalidCharacterError: invalid XML Name"
+        )));
+    }
+    let node = {
+        let g = rc.borrow();
+        g.live_document()?
+            .borrow_mut()
+            .create_processing_instruction(&target, &data)
+    };
+    let wrapper = {
+        let mut g = rc.borrow_mut();
+        wrap_node(heap, &mut g, node).map_err(|_| NativeError::OutOfMemory)?
+    };
+    let wrapper = match wrapper {
+        Value::Object(o) => o,
+        _ => return Err(err_type("createProcessingInstruction: wrapper failed")),
+    };
+    let wrapper_value = Value::Object(wrapper);
+    // Production wrappers share one element prototype, and `sync_props`
+    // only reflects `nodeName`/`textContent`: a PI's `nodeType`, `target`
+    // and `data` have no host-side reflection yet (the same pre-existing
+    // gap that leaves comment wrappers without `nodeType`). Stamp them
+    // on this wrapper. `data` is a *live accessor* so a later `nodeValue`
+    // write (which updates the DOM payload) is observable here too.
+    with_temp_root(heap, wrapper_value, |heap| {
+        def(heap, wrapper, "nodeType", Value::Int(7)).map_err(|_| NativeError::OutOfMemory)?;
+        let target_s = heap
+            .alloc_str(&target)
+            .map_err(|_| NativeError::OutOfMemory)?;
+        def(heap, wrapper, "target", Value::Str(target_s)).map_err(|_| NativeError::OutOfMemory)?;
+        def_accessor(heap, wrapper, "data", n_pi_data_get, n_pi_data_set)
+            .map_err(|_| NativeError::OutOfMemory)?;
+        Ok::<(), NativeError>(())
+    })?;
+    Ok(Value::Object(wrapper))
+}
+
+/// `ProcessingInstruction.data` getter — reads the live DOM payload, so a
+/// `nodeValue` assignment made through the shared Node accessor is visible.
+fn n_pi_data_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let (rc, node) = node_core_receiver(heap, this)?;
+    let doc = rc.borrow().live_document()?;
+    let data = {
+        let doc = doc.borrow();
+        match doc.kind(node) {
+            NodeKind::ProcessingInstruction { data, .. } => Some(data.to_string()),
+            _ => None,
+        }
+    };
+    match data {
+        Some(s) => Ok(heap
+            .alloc_str(&s)
+            .map_err(|_| NativeError::OutOfMemory)?
+            .into()),
+        None => Ok(Value::Null),
+    }
+}
+
+/// `ProcessingInstruction.data` setter — DOMString conversion happens even
+/// for null/undefined (matching the `nodeValue` setter's WebIDL order).
+fn n_pi_data_set(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let (rc, node) = node_core_receiver(heap, this)?;
+    let v = args.first().copied().unwrap_or(Value::Undefined);
+    let data = if matches!(v, Value::Null | Value::Undefined) {
+        String::new()
+    } else {
+        arg_to_string(heap, v)?
+    };
+    let doc = rc.borrow().live_document()?;
+    doc.borrow_mut().set_text_content(node, &data);
+    after_dom_mutation_all(heap, &mut rc.borrow_mut(), &[node])?;
+    Ok(Value::Undefined)
 }
 
 /// `document.createDocumentFragment`: detached fragment wrapper.
@@ -61688,6 +61807,146 @@ mod tests {
         assert_eq!(snap_str(&mut vm, "typeof document.normalize;"), "function");
         assert_eq!(snap_str(&mut vm, "document.normalize.length;"), "0");
         assert_eq!(snap_str(&mut vm, "document.normalize.name;"), "normalize");
+    }
+
+    // ---- createProcessingInstruction tests -----------------------------
+    #[test]
+    fn create_processing_instruction_shape_and_fields() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body></body></html>");
+        assert_eq!(
+            snap_str(&mut vm, "typeof document.createProcessingInstruction;"),
+            "function"
+        );
+        assert_eq!(
+            snap_str(&mut vm, "document.createProcessingInstruction.length;"),
+            "2"
+        );
+        assert_eq!(
+            snap_str(&mut vm, "document.createProcessingInstruction.name;"),
+            "createProcessingInstruction"
+        );
+        vm.eval(
+            "var pi = document.createProcessingInstruction('xml-stylesheet', 'href=\"x\"');\n\
+             globalThis.pi = pi;",
+        )
+        .unwrap();
+        assert_eq!(snap_str(&mut vm, "pi.nodeType;"), "7");
+        assert_eq!(snap_str(&mut vm, "pi.nodeName;"), "xml-stylesheet");
+        assert_eq!(snap_str(&mut vm, "pi.target;"), "xml-stylesheet");
+        assert_eq!(snap_str(&mut vm, "pi.data;"), "href=\"x\"");
+        assert_eq!(snap_str(&mut vm, "pi.nodeValue;"), "href=\"x\"");
+        assert_eq!(snap_str(&mut vm, "pi.textContent;"), "href=\"x\"");
+        assert_eq!(snap_str(&mut vm, "pi.childNodes.length;"), "0");
+        assert_eq!(snap_str(&mut vm, "pi.parentNode;"), "null");
+    }
+
+    #[test]
+    fn create_processing_instruction_data_is_writable_via_node_value() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body></body></html>");
+        vm.eval(
+            "var pi = document.createProcessingInstruction('t', 'a');\n\
+             globalThis.pi = pi;\n\
+             pi.nodeValue = 'b';",
+        )
+        .unwrap();
+        assert_eq!(snap_str(&mut vm, "pi.data;"), "b");
+        assert_eq!(snap_str(&mut vm, "pi.target;"), "t");
+    }
+
+    #[test]
+    fn create_processing_instruction_data_write_refreshes_text_content_cache() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body></body></html>");
+        vm.eval(
+            "var pi = document.createProcessingInstruction('t', 'a');\n\
+             globalThis.pi = pi;\n\
+             globalThis.before = pi.textContent;",
+        )
+        .unwrap();
+        assert_eq!(snap_str(&mut vm, "before;"), "a");
+        vm.eval("pi.data = 'bbb';").unwrap();
+        assert_eq!(snap_str(&mut vm, "pi.textContent;"), "bbb");
+        vm.eval("pi.nodeValue = 'ccc';").unwrap();
+        assert_eq!(snap_str(&mut vm, "pi.textContent;"), "ccc");
+    }
+
+    #[test]
+    fn create_processing_instruction_insert_and_serialize() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body></body></html>");
+        vm.eval(
+            "var d = document.createElement('div');\n\
+             var pi = document.createProcessingInstruction('xml-stylesheet', 'href=\"x\"');\n\
+             d.appendChild(pi);\n\
+             globalThis.d = d;\n\
+             globalThis.pi = pi;",
+        )
+        .unwrap();
+        assert_eq!(snap_str(&mut vm, "pi.parentNode === d;"), "true");
+        assert_eq!(snap_str(&mut vm, "d.childNodes.length;"), "1");
+        assert_eq!(
+            snap_str(&mut vm, "d.outerHTML;"),
+            "<div><?xml-stylesheet href=\"x\"?></div>"
+        );
+    }
+
+    #[test]
+    fn create_processing_instruction_rejects_bad_targets_and_bad_arity() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body></body></html>");
+        for (label, script) in [
+            ("empty", "document.createProcessingInstruction('', 'x');"),
+            (
+                "digit",
+                "document.createProcessingInstruction('1xml', 'x');",
+            ),
+            ("dot", "document.createProcessingInstruction('.xml', 'x');"),
+            ("space", "document.createProcessingInstruction('a b', 'x');"),
+            ("lt", "document.createProcessingInstruction('a<b', 'x');"),
+            (
+                "question",
+                "document.createProcessingInstruction('a?', 'x');",
+            ),
+            ("noargs", "document.createProcessingInstruction();"),
+            ("onearg", "document.createProcessingInstruction('x');"),
+        ] {
+            let err = vm.eval(script).unwrap_err();
+            let msg = format!("{err:?}");
+            assert!(msg.contains("TypeError"), "{label}: {msg}");
+        }
+        // Chrome accepts these targets.
+        for target in ["_x", "a:b", "a-b", "a.b", "a1", ":x", "XML", "\u{00e9}"] {
+            let script = format!(
+                "document.createProcessingInstruction('{target}', 'x').target === '{target}';"
+            );
+            assert_eq!(snap_str(&mut vm, &script), "true", "target {target:?}");
+        }
+    }
+
+    #[test]
+    fn create_processing_instruction_converts_arguments_in_order() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body></body></html>");
+        vm.eval(
+            "var targetCalls = 0, dataCalls = 0;\n\
+             var target = { toString: function() { targetCalls++; return 't'; } };\n\
+             var data = { toString: function() { dataCalls++; return 'd'; } };\n\
+             var pi = document.createProcessingInstruction(target, data);\n\
+             globalThis.pi = pi;\n\
+             globalThis.calls = targetCalls + ':' + dataCalls;",
+        )
+        .unwrap();
+        assert_eq!(snap_str(&mut vm, "pi.target;"), "t");
+        assert_eq!(snap_str(&mut vm, "pi.data;"), "d");
+        assert_eq!(snap_str(&mut vm, "calls;"), "1:1");
+    }
+
+    #[test]
+    fn create_processing_instruction_rejects_symbols() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body></body></html>");
+        for script in [
+            "document.createProcessingInstruction(Symbol('x'), 'd');",
+            "document.createProcessingInstruction('t', Symbol('x'));",
+        ] {
+            let err = vm.eval(script).unwrap_err();
+            assert!(format!("{err:?}").contains("TypeError"));
+        }
     }
 
     fn snap_str(vm: &mut Vm, expr: &str) -> String {

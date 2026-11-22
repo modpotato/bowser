@@ -1206,6 +1206,18 @@ impl Document {
         self.alloc(NodeKind::Comment(data.to_string()))
     }
 
+    /// Create a detached processing-instruction node.
+    ///
+    /// The DOM `Document.createProcessingInstruction()` binding validates the
+    /// XML Name before reaching here; the crate stays a dumb factory so a
+    /// caller driving the tree sink can still mint any parsed target.
+    pub fn create_processing_instruction(&mut self, target: &str, data: &str) -> NodeId {
+        self.alloc(NodeKind::ProcessingInstruction {
+            target: target.to_string(),
+            data: data.to_string(),
+        })
+    }
+
     /// Create a detached document fragment node.
     pub fn create_document_fragment(&mut self) -> NodeId {
         self.alloc(NodeKind::DocumentFragment)
