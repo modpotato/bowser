@@ -5691,6 +5691,30 @@ fn install_web_apis_inner(
                 n_previous_element_sibling_get,
                 n_readonly_set,
             )?;
+            // Element child reflection (ParentNode): first/last element
+            // child + the element-child count. Text/comment nodes are
+            // skipped; `null` at either end, `0` for an empty element.
+            def_accessor(
+                heap,
+                element_proto,
+                "firstElementChild",
+                n_first_element_child_get,
+                n_readonly_set,
+            )?;
+            def_accessor(
+                heap,
+                element_proto,
+                "lastElementChild",
+                n_last_element_child_get,
+                n_readonly_set,
+            )?;
+            def_accessor(
+                heap,
+                element_proto,
+                "childElementCount",
+                n_child_element_count_get,
+                n_readonly_set,
+            )?;
             // w80: `parentElement` (see `n_parent_element_get`):
             // previously `undefined` on production wrappers, which
             // broke any `el.parentElement.classList` chain.
@@ -8036,6 +8060,78 @@ fn element_sibling_get(heap: &mut Heap, this: Value, next: bool) -> Result<Value
         }
         None => Ok(Value::Null),
     }
+}
+
+/// `Element.firstElementChild` / `Element.lastElementChild`: the first
+/// or last child that is an element, skipping text/comment/PI nodes,
+/// or `null` when there is none. Live prototype accessors (like the
+/// sibling/parent accessors above), with the same resolve-id-under-a-
+/// short-borrow-then-wrap discipline as [`element_sibling_get`].
+fn n_element_child_get(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = target_node(heap, this, &rc.borrow())?;
+    // `first` is passed by the two thin wrappers below; the DOM crate
+    // already exposes `first_element_child`, but no `last_element_child`,
+    // so walk the raw sibling links backwards for the latter (the same
+    // convention `element_sibling_get` uses for the child list).
+    let first = args[0] == Value::Bool(true);
+    let child = {
+        let doc_rc = rc.borrow().live_document()?;
+        let doc = doc_rc.borrow();
+        if first {
+            doc.first_element_child(node)
+        } else {
+            let mut cursor = doc.last_child(node);
+            while let Some(c) = cursor {
+                if matches!(doc.kind(c), NodeKind::Element(_)) {
+                    break;
+                }
+                cursor = doc.previous_sibling(c);
+            }
+            cursor
+        }
+    };
+    match child {
+        Some(c) => {
+            let mut g = rc.borrow_mut();
+            Ok(wrap_node(heap, &mut g, c)?)
+        }
+        None => Ok(Value::Null),
+    }
+}
+
+fn n_first_element_child_get(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    n_element_child_get(heap, this, &[Value::Bool(true)])
+}
+
+fn n_last_element_child_get(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    n_element_child_get(heap, this, &[Value::Bool(false)])
+}
+
+/// `Element.childElementCount`: the number of element children,
+/// skipping text/comment/PI nodes. Delegates to the DOM crate's
+/// allocation-free helper (0 for foreign ids / empty elements).
+fn n_child_element_count_get(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = target_node(heap, this, &rc.borrow())?;
+    let count = {
+        let doc_rc = rc.borrow().live_document()?;
+        let doc = doc_rc.borrow();
+        doc.child_element_count(node)
+    };
+    Ok(Value::Float(count as f64))
 }
 
 /// `NonDocumentTypeChildNode.parentElement` (w80): the element
@@ -45929,6 +46025,97 @@ mod tests {
         assert_eq!(prev(&mut fx, s1), Value::Null);
         let pr_s2 = prev(&mut fx, s2);
         assert_eq!(node_of(&fx, pr_s2), s1_id);
+    }
+
+    #[test]
+    fn element_child_reflection_first_last_count() {
+        // Element child reflection (ParentNode): firstElementChild /
+        // lastElementChild skip text/comment nodes and return `null` at
+        // the ends; childElementCount counts element children only.
+        // Chrome-verified: all three are live prototype getters with
+        // length 0.
+        let mut fx = setup(
+            "<html><body><div id=\"root\">lead<!--c--><span id=\"a\">A</span>gap<b id=\"b\">B</b>tail</div></body></html>",
+        );
+        let proto = fx.apis.borrow().gc_roots.borrow().element_proto.unwrap();
+        for name in ["firstElementChild", "lastElementChild", "childElementCount"] {
+            assert!(
+                fx.heap.get_accessor(proto, Wtf8::from_str(name)).is_some(),
+                "missing accessor {name}"
+            );
+        }
+        let root = call_get_element_by_id(&mut fx, "root");
+        let a = call_get_element_by_id(&mut fx, "a");
+        let b = call_get_element_by_id(&mut fx, "b");
+        let a_id = node_of(&fx, a);
+        let b_id = node_of(&fx, b);
+        let first = n_first_element_child_get(&mut fx.heap, root, &[]).unwrap();
+        assert_eq!(node_of(&fx, first), a_id);
+        let last = n_last_element_child_get(&mut fx.heap, root, &[]).unwrap();
+        assert_eq!(node_of(&fx, last), b_id);
+        let count = n_child_element_count_get(&mut fx.heap, root, &[]).unwrap();
+        assert_eq!(count, Value::Float(2.0));
+        // A leaf element: `null` / `null` / 0.
+        let count_a = n_child_element_count_get(&mut fx.heap, a, &[]).unwrap();
+        assert_eq!(count_a, Value::Float(0.0));
+        assert_eq!(
+            n_first_element_child_get(&mut fx.heap, a, &[]).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            n_last_element_child_get(&mut fx.heap, a, &[]).unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn element_child_reflection_is_live_and_via_page_script() {
+        // The accessors are live: mutating children changes the results,
+        // and page script sees them through the shared element prototype.
+        let mut fx = setup("<html><body><div id=\"root\"></div></body></html>");
+        let root = call_get_element_by_id(&mut fx, "root");
+        assert_eq!(
+            n_child_element_count_get(&mut fx.heap, root, &[]).unwrap(),
+            Value::Float(0.0)
+        );
+        assert_eq!(
+            n_first_element_child_get(&mut fx.heap, root, &[]).unwrap(),
+            Value::Null
+        );
+        // Append two element children (with a text node between).
+        let doc = global_prop(&fx, "document");
+        let span_tag = str_val(&mut fx, "span");
+        let s1 = n_create_element(&mut fx.heap, doc, &[span_tag]).unwrap();
+        let s2 = n_create_element(&mut fx.heap, doc, &[span_tag]).unwrap();
+        let text = str_val(&mut fx, "gap");
+        let t = n_create_text_node(&mut fx.heap, doc, &[text]).unwrap();
+        n_append_child(&mut fx.heap, root, &[s1]).unwrap();
+        n_append_child(&mut fx.heap, root, &[t]).unwrap();
+        n_append_child(&mut fx.heap, root, &[s2]).unwrap();
+        assert_eq!(
+            n_child_element_count_get(&mut fx.heap, root, &[]).unwrap(),
+            Value::Float(2.0)
+        );
+        let live_first = n_first_element_child_get(&mut fx.heap, root, &[]).unwrap();
+        let live_last = n_last_element_child_get(&mut fx.heap, root, &[]).unwrap();
+        assert_eq!(node_of(&fx, live_first), node_of(&fx, s1));
+        assert_eq!(node_of(&fx, live_last), node_of(&fx, s2));
+        // Through page script on a real Vm.
+        let mut vm = Vm::new();
+        let (doc, _) = Document::parse_html(
+            b"<!doctype html><html><body><div id=\"r\">x<i>A</i>y<b>B</b>z</div></body></html>",
+        );
+        let doc = Rc::new(RefCell::new(doc));
+        let base = bowser_url::parse("http://example.com/", None).unwrap();
+        vm.install_page_web_apis(doc.clone(), base, "BowserTest/1.0")
+            .expect("production install");
+        assert_eq!(
+            node_list_str(
+                &mut vm,
+                "var r=document.getElementById('r'); r.firstElementChild.tagName+','+r.lastElementChild.tagName+','+r.childElementCount"
+            ),
+            "I,B,2"
+        );
     }
 
     // -- events ---------------------------------------------------------
