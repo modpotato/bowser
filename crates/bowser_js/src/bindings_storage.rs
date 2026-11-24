@@ -21,7 +21,8 @@
 //! * `location.assign(url)` (validates against the tab base URL, pushes a
 //!   stub-history entry) and `location.reload()` (stub no-op).
 //! * `json()`, `arrayBuffer()`, `text()`, `body`, `bodyUsed`, and `headers` on fetch `Response`
-//!   objects, plus `Headers.forEach` / `entries` / `keys` / `values`.
+//!   objects, plus `Headers.forEach` / `entries` / `keys` / `values` and
+//!   `getSetCookie` (all Set-Cookie values in insertion order).
 //!
 //! # How the `Response` methods get there
 //!
@@ -1595,42 +1596,65 @@ fn new_headers_object(
     let obj = heap
         .alloc_object(Object::new(ObjectKind::Ordinary))
         .map_err(|_| oom())?;
-    def_data(heap, obj, CTX_KEY, Value::Int(ctx as i32))?;
-    def_data(heap, obj, HEADERS_KEY, Value::Int(handle as i32))?;
-    // Frozen iteration snapshot: pair arrays in insertion order. Stored on
-    // the wrapper so the iteration methods never hold a `STATE` borrow
-    // across a callback (the snapshot cannot be mutated from script).
-    let snapshot = headers_snapshot_value(heap, &headers)?;
-    with_temp_root(heap, snapshot, |heap| {
-        def_data(heap, obj, HEADERS_SNAPSHOT_KEY, snapshot)
-    })?;
-    def_native_here(heap, obj, "get", n_headers_get)?;
-    def_native_here(heap, obj, "has", n_headers_has)?;
-    // Iteration: per Fetch, `entries` doubles as `[Symbol.iterator]`; the
-    // module docs cover the plain-Array-result divergence (arrays are
-    // iterable over pair arrays, so destructuring works).
-    def_native_here(heap, obj, "forEach", n_headers_for_each)?;
-    def_native_here(heap, obj, "entries", n_headers_entries)?;
-    def_native_here(heap, obj, "keys", n_headers_keys)?;
-    def_native_here(heap, obj, "values", n_headers_values)?;
-    // Same function object for `values` and `[Symbol.iterator]` (Fetch:
-    // entries is the default). Real well-known symbol key, same
-    // attributes as the NodeList iterator install in bindings.rs.
-    let entries_fn = native_object(heap, n_headers_iter).map_err(|_| oom())?;
-    with_temp_root(heap, entries_fn, |heap| {
-        let iterator_sym = heap.well_known_symbol(WellKnown::Iterator)?;
-        heap.define_property_key(
-            obj,
-            PropKey::Symbol(iterator_sym),
-            Property {
-                value: entries_fn,
-                writable: true,
-                enumerable: false,
-                configurable: true,
-            },
-        )
-    })
-    .map_err(|_| oom())?;
+    // The wrapper is not reachable from the global while its methods and
+    // snapshot are installed, so every allocation in this window needs an
+    // explicit temporary root (Rust-side `Gc` handles are not roots).
+    with_temp_root(
+        heap,
+        Value::Object(obj),
+        |heap| -> Result<(), NativeError> {
+            def_data(heap, obj, CTX_KEY, Value::Int(ctx as i32))?;
+            def_data(heap, obj, HEADERS_KEY, Value::Int(handle as i32))?;
+            // Frozen iteration snapshot: pair arrays in insertion order. Stored on
+            // the wrapper so the iteration methods never hold a `STATE` borrow
+            // across a callback (the snapshot cannot be mutated from script).
+            let snapshot = headers_snapshot_value(heap, &headers)?;
+            with_temp_root(heap, snapshot, |heap| {
+                def_data(heap, obj, HEADERS_SNAPSHOT_KEY, snapshot)
+            })?;
+            def_native_here(heap, obj, "get", n_headers_get)?;
+            def_native_here(heap, obj, "has", n_headers_has)?;
+            // `getSetCookie` is newer than the surrounding helpers, so it gets the
+            // spec-visible function name and arity rather than `def_native_here`'s
+            // anonymous function object.
+            let get_set_cookie = crate::builtin_string_number::new_native_function(
+                heap,
+                "getSetCookie",
+                n_headers_get_set_cookie,
+                0,
+            )
+            .map_err(|_| oom())?;
+            with_temp_root(heap, Value::Object(get_set_cookie), |heap| {
+                def_data(heap, obj, "getSetCookie", Value::Object(get_set_cookie))
+            })?;
+            // Iteration: per Fetch, `entries` doubles as `[Symbol.iterator]`; the
+            // module docs cover the plain-Array-result divergence (arrays are
+            // iterable over pair arrays, so destructuring works).
+            def_native_here(heap, obj, "forEach", n_headers_for_each)?;
+            def_native_here(heap, obj, "entries", n_headers_entries)?;
+            def_native_here(heap, obj, "keys", n_headers_keys)?;
+            def_native_here(heap, obj, "values", n_headers_values)?;
+            // Same function object for `values` and `[Symbol.iterator]` (Fetch:
+            // entries is the default). Real well-known symbol key, same
+            // attributes as the NodeList iterator install in bindings.rs.
+            let entries_fn = native_object(heap, n_headers_iter).map_err(|_| oom())?;
+            with_temp_root(heap, entries_fn, |heap| {
+                let iterator_sym = heap.well_known_symbol(WellKnown::Iterator)?;
+                heap.define_property_key(
+                    obj,
+                    PropKey::Symbol(iterator_sym),
+                    Property {
+                        value: entries_fn,
+                        writable: true,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                )
+            })
+            .map_err(|_| oom())?;
+            Ok(())
+        },
+    )?;
     Ok(Value::Object(obj))
 }
 
@@ -1688,6 +1712,36 @@ fn headers_snapshot_value(
         },
     )?;
     Ok(Value::Object(pairs))
+}
+
+/// `Headers.getSetCookie()`: every field whose name is `Set-Cookie`, in
+/// insertion order. Unlike `get`, this does not coalesce duplicate fields;
+/// the Fetch spec exposes them individually for cookie processing.
+fn n_headers_get_set_cookie(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let (_, entries) = headers_snapshot(heap, this, "getSetCookie")?;
+    let cookies: Vec<Value> = entries
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let Value::Str(name) = name else {
+                return None;
+            };
+            if name.as_wtf8().is_ascii()
+                && name
+                    .as_wtf8()
+                    .as_ascii_str()
+                    .eq_ignore_ascii_case("set-cookie")
+            {
+                Some(value)
+            } else {
+                None
+            }
+        })
+        .collect();
+    array_of(heap, &cookies)
 }
 
 /// Validate a `Headers` receiver and return its iteration snapshot: the
@@ -2856,6 +2910,50 @@ mod tests {
             call!(fx, h, "has", [s(&mut fx, "missing")]).unwrap(),
             Value::Bool(false)
         );
+    }
+
+    #[test]
+    fn headers_get_set_cookie_preserves_every_cookie_field() {
+        let mut fx = setup("http://example.com/");
+        let h = new_headers_object(
+            &mut fx.heap,
+            fx.ctx.0,
+            vec![
+                ("Set-Cookie".to_string(), "a=1".to_string()),
+                ("X-Custom".to_string(), "v".to_string()),
+                ("set-cookie".to_string(), "b=2".to_string()),
+            ],
+        )
+        .unwrap();
+        // A Rust-side `Value` is not a GC root: the native's array
+        // allocations can trigger a collection while this test still needs
+        // the wrapper for the follow-up method-shape assertions.
+        let h_root = fx.heap.protect(h);
+        let got = call!(fx, h, "getSetCookie", []).unwrap();
+        let Value::Object(arr) = got else {
+            panic!("expected array");
+        };
+        assert_eq!(prop(&fx, Value::Object(arr), "length"), Value::Int(2));
+        assert_eq!(str_of(&fx, prop(&fx, Value::Object(arr), "0")), "a=1");
+        assert_eq!(str_of(&fx, prop(&fx, Value::Object(arr), "1")), "b=2");
+
+        let method = prop(&fx, h, "getSetCookie");
+        assert_eq!(str_of(&fx, prop(&fx, method, "name")), "getSetCookie");
+        assert_eq!(prop(&fx, method, "length"), Value::Int(0));
+        let ObjectKind::NativeFunction(nf) = object_kind(obj_of(method)) else {
+            panic!("getSetCookie is not a native function");
+        };
+        assert!(nf(&mut fx.heap, Value::Undefined, &[]).is_err());
+        fx.heap.release_temp(h_root);
+
+        let empty = new_headers_object(&mut fx.heap, fx.ctx.0, vec![]).unwrap();
+        let empty_root = fx.heap.protect(empty);
+        let got = call!(fx, empty, "getSetCookie", []).unwrap();
+        let Value::Object(arr) = got else {
+            panic!("expected array");
+        };
+        assert_eq!(prop(&fx, Value::Object(arr), "length"), Value::Int(0));
+        fx.heap.release_temp(empty_root);
     }
 
     // -- enricher -----------------------------------------------------------
