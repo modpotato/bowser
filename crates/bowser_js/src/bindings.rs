@@ -162,6 +162,10 @@ use bowser_paint::fonts::{FontCache, FontStyle, SharedFontCache};
 /// would be a `vm.rs` change, outside this fix's scope, so the
 /// locked global copy is the sound option here.
 pub(crate) const CTX_KEY: &str = "\u{0}bowser:ctx";
+/// Per-realm `window.name` value. Stored on the global under a hidden key so
+/// the value belongs to the realm, not to a tab identity or the engine's
+/// single shared DOM state.
+const WINDOW_NAME_KEY: &str = "\u{0}bowser:window-name";
 /// Node handle, stored on element/document wrapper objects.
 const NODE_KEY: &str = "\u{0}bowser:node";
 /// Brand slot on `NodeList.prototype`: the `NodeList.prototype.*` natives
@@ -6316,6 +6320,21 @@ fn install_web_apis_inner(
     def_native(heap, global, "scrollTo", n_scroll_to)?;
     def_native(heap, global, "scroll", n_scroll_to)?;
     def_native(heap, global, "scrollBy", n_scroll_by)?;
+    // HTML's `window.name`: a per-realm string accessor (writable and
+    // configurable on the global in Chrome). The backing slot is hidden so
+    // name writes cannot shadow built-ins named by the page.
+    let name_get =
+        crate::builtin_string_number::new_native_function(heap, "get name", n_window_name_get, 0)
+            .map_err(|_| ApiError::OutOfMemory)?;
+    let name_set =
+        crate::builtin_string_number::new_native_function(heap, "set name", n_window_name_set, 1)
+            .map_err(|_| ApiError::OutOfMemory)?;
+    heap.define_accessor(
+        global,
+        Wtf8::from_str("name"),
+        AccessorProp::new(Value::Object(name_get), Value::Object(name_set)),
+    )
+    .map_err(|_| ApiError::OutOfMemory)?;
     def_accessor(heap, global, "scrollX", n_scroll_x_get, n_readonly_set)?;
     def_accessor(heap, global, "scrollY", n_scroll_y_get, n_readonly_set)?;
     def_accessor(heap, global, "pageXOffset", n_scroll_x_get, n_readonly_set)?;
@@ -7651,6 +7670,34 @@ fn float_to_string(f: f64) -> String {
         };
     }
     format!("{f}")
+}
+
+/// `window.name` getter. The value is a hidden own slot on the realm's
+/// global, which keeps separate pages' names separate and survives GC with
+/// the global itself. Missing slot means the spec's initial empty string.
+fn n_window_name_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let Value::Object(global) = this else {
+        return Ok(Value::Str(heap.alloc_str("")?));
+    };
+    match heap.get_property(global, Wtf8::from_str(WINDOW_NAME_KEY)) {
+        Some(prop) => Ok(prop.value),
+        None => Ok(Value::Str(heap.alloc_str("")?)),
+    }
+}
+
+/// `window.name` setter: WebIDL `DOMString` conversion, including invoking
+/// `toString` on objects. Symbols throw from the ToString boundary exactly
+/// like other DOMString-taking web APIs in this crate.
+fn n_window_name_set(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let Value::Object(global) = this else {
+        return Ok(Value::Undefined);
+    };
+    // A setter always arrives with one argument; an explicit `undefined`
+    // stringifies to "undefined" just as in Chrome.
+    let value = arg_to_string(heap, args.first().copied().unwrap_or(Value::Undefined))?;
+    let text = heap.alloc_str(&value)?;
+    def(heap, global, WINDOW_NAME_KEY, Value::Str(text))?;
+    Ok(Value::Undefined)
 }
 
 fn arg_to_delay(v: Value) -> Result<u64, NativeError> {
@@ -64999,6 +65046,44 @@ mod tests {
             .expect("writes to read-only accessors do not throw in sloppy mode");
         assert_eq!(snap_str(&mut vm, "document.compatMode"), "BackCompat");
         assert_eq!(snap_str(&mut vm, "document.URL"), "http://example.com/");
+    }
+
+    #[test]
+    fn window_name_is_a_per_realm_string_accessor() {
+        let (mut vm, _ctx, _doc) = snap_page_vm(SNAP_HTML);
+        assert_eq!(snap_str(&mut vm, "window.name"), "");
+        let desc = snap_str(
+            &mut vm,
+            "(()=>{const d=Object.getOwnPropertyDescriptor(window,'name'); \
+                 return [typeof d.writable,d.enumerable,d.configurable,d.get.length,d.set.length].join('/');})()",
+        );
+        assert_eq!(desc, "undefined/true/true/0/1");
+        vm.eval("window.name = 123;")
+            .expect("number converts to DOMString");
+        assert_eq!(snap_str(&mut vm, "window.name"), "123");
+        vm.eval("window.name = {toString(){ return 'x'; }};")
+            .expect("object ToString hook runs at the DOMString boundary");
+        assert_eq!(snap_str(&mut vm, "window.name"), "x");
+        vm.eval("window.name = null;")
+            .expect("null converts to string");
+        assert_eq!(snap_str(&mut vm, "window.name"), "null");
+    }
+
+    #[test]
+    fn window_name_rejects_symbols_and_is_not_shared_between_realms() {
+        let (mut vm, _ctx, _doc) = snap_page_vm(SNAP_HTML);
+        let err = snap_str(
+            &mut vm,
+            "(()=>{try{window.name=Symbol('n'); return 'no-throw';}catch(e){return e.name;}})()",
+        );
+        assert_eq!(err, "TypeError");
+        assert_eq!(snap_str(&mut vm, "window.name"), "");
+
+        let (mut other, _, _) = snap_page_vm(SNAP_HTML);
+        assert_eq!(snap_str(&mut other, "window.name"), "");
+        vm.eval("window.name = 'first';").expect("name write");
+        assert_eq!(snap_str(&mut vm, "window.name"), "first");
+        assert_eq!(snap_str(&mut other, "window.name"), "");
     }
 
     const SNAP_HTML: &str = "<html><head></head><body><div id=\"a\"></div></body></html>";
