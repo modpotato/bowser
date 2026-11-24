@@ -81,6 +81,9 @@ mod bindings_canvas;
 /// `navigator.clipboard`: copy/paste text through a per-context buffer
 /// with promise-like thenables (see `bindings_clipboard`).
 mod bindings_clipboard;
+/// `console.table`: tabular console output rendered via `console.log`
+/// (see `bindings_console_table`).
+mod bindings_console_table;
 /// `crypto.getRandomValues`/`randomUUID`: CSPRNG-backed WebCrypto
 /// surface over `bowser_net::crypto` (see `bindings_crypto`).
 mod bindings_crypto;
