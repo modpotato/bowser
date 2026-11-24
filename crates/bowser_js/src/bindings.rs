@@ -16652,13 +16652,68 @@ fn prod_class_tokens(rc: &Rc<RefCell<WebApis>>, node: NodeId) -> Result<Vec<Stri
     Ok(g.live_document()?
         .borrow()
         .get_attribute(node, "class")
-        .map(|v| v.split_whitespace().map(str::to_string).collect())
+        .map(|v| {
+            v.split(|c: char| c.is_ascii_whitespace())
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
         .unwrap_or_default())
 }
 
 /// Hidden key caching the live `classList` view on a production
 /// element wrapper (`el.classList === el.classList`).
 const EL_CLASS_LIST_KEY: &str = "\u{0}bowser:el-class-list";
+
+/// Define a DOMTokenList method with spec-correct `name` and `length`.
+/// (`def_native` leaves both empty; Chrome reports `replace.length === 2`
+/// and `item.length === 1`.)
+fn def_class_list_method(
+    heap: &mut Heap,
+    obj: Gc<Object>,
+    name: &str,
+    f: NativeFn,
+    length: u32,
+) -> Result<(), NativeError> {
+    let fun = crate::builtin_string_number::new_native_function(heap, name, f, length)?;
+    heap.define_property_str(obj, name, Property::data(Value::Object(fun)))?;
+    Ok(())
+}
+
+/// The spec's `replace` token transform: returns `false` when `old_token`
+/// is absent, otherwise removes it and appends `new_token` unless already
+/// present. Both tokens must be non-empty with no ASCII whitespace.
+fn class_list_replace(
+    tokens: &mut Vec<String>,
+    old_token: &str,
+    new_token: &str,
+) -> Result<bool, NativeError> {
+    // Infra "ASCII whitespace" is TAB/LF/FF/CR/SPACE. Chrome accepts
+    // NBSP, U+2003 and even U+000B inside a token; `char::is_whitespace`
+    // would reject those (verified against Chromium 158).
+    fn valid(t: &str) -> bool {
+        !t.is_empty() && !t.bytes().any(|b| b.is_ascii_whitespace())
+    }
+    if !valid(old_token) || !valid(new_token) {
+        return Err(NativeError::SyntaxError(
+            "The token provided must not be empty or contain whitespace".to_string(),
+        ));
+    }
+    let Some(index) = tokens.iter().position(|t| t == old_token) else {
+        return Ok(false);
+    };
+    // DOMTokenList.replace replaces the first matching token, drops any
+    // pre-existing copy of the replacement, and keeps the substituted
+    // token at the first match position (Chrome parity).
+    tokens.remove(index);
+    let removed_before = tokens[..index]
+        .iter()
+        .filter(|t| t.as_str() == new_token)
+        .count();
+    tokens.retain(|t| t != new_token);
+    tokens.insert(index - removed_before, new_token.to_string());
+    Ok(true)
+}
 
 /// Wrap a minimal `DOMTokenList` view for the production element's
 /// `class` attribute. Every method reads/writes the attribute, so views
@@ -16684,14 +16739,87 @@ fn wrap_prod_class_list(heap: &mut Heap, this: Value) -> Result<Value, NativeErr
                     def(heap, obj, key, p.value).map_err(oom)?;
                 }
             }
+            def_accessor(
+                heap,
+                obj,
+                "length",
+                n_prod_class_list_length,
+                n_readonly_set,
+            )
+            .map_err(oom)?;
+            def_accessor(
+                heap,
+                obj,
+                "value",
+                n_prod_class_list_value,
+                n_prod_class_list_value_set,
+            )
+            .map_err(oom)?;
             def_native(heap, obj, "add", n_prod_class_list_add).map_err(oom)?;
             def_native(heap, obj, "remove", n_prod_class_list_remove).map_err(oom)?;
             def_native(heap, obj, "toggle", n_prod_class_list_toggle).map_err(oom)?;
             def_native(heap, obj, "contains", n_prod_class_list_contains).map_err(oom)?;
+            def_class_list_method(heap, obj, "item", n_prod_class_list_item, 1)?;
+            def_class_list_method(heap, obj, "replace", n_prod_class_list_replace, 2)?;
             Ok(())
         },
     )?;
     Ok(Value::Object(obj))
+}
+
+/// Live `DOMTokenList.length` / `value` for the production `class` view.
+fn n_prod_class_list_length(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    Ok(Value::Int(prod_class_tokens(&rc, node)?.len() as i32))
+}
+
+fn n_prod_class_list_value(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    // `value` is the RAW `class` attribute, not a token normalization:
+    // Chrome keeps doubled spaces and embedded newlines verbatim.
+    let value = {
+        let g = rc.borrow();
+        let doc = g.live_document()?;
+        doc.borrow()
+            .get_attribute(node, "class")
+            .unwrap_or("")
+            .to_string()
+    };
+    Ok(Value::Str(heap.alloc_str(&value)?))
+}
+
+fn n_prod_class_list_value_set(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let value = arg_to_string(heap, args.first().copied().unwrap_or(Value::Undefined))?;
+    rc.borrow_mut()
+        .live_document()?
+        .borrow_mut()
+        .set_attribute(node, "class", &value);
+    Ok(Value::Undefined)
 }
 
 fn n_class_list_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
@@ -16771,7 +16899,7 @@ fn n_prod_class_list_toggle(
     let mut rest = args.iter().copied();
     let token = {
         let s = arg_to_string(&mut *heap, rest.next().unwrap_or(Value::Undefined))?;
-        if s.is_empty() || s.split_whitespace().count() != 1 {
+        if !class_list_token_ok(&s) {
             return Err(err_type("classList token must be a single non-empty token"));
         }
         s
@@ -16793,6 +16921,70 @@ fn n_prod_class_list_toggle(
         .borrow_mut()
         .set_attribute(node, "class", &cur.join(" "));
     Ok(Value::Bool(want))
+}
+
+/// `DOMTokenList.item(index)`: unsigned-long conversion, out-of-range
+/// answers null. A missing argument is a TypeError (Chrome parity).
+fn class_list_item_arg(_heap: &mut Heap, args: &[Value]) -> Result<Option<usize>, NativeError> {
+    let Some(v) = args.first() else {
+        return Err(err_type("1 argument required, but only 0 present."));
+    };
+    let n = crate::builtin_object_array::to_number(*v)?;
+    // WebIDL unsigned long: NaN/±∞/±0 convert to 0, other values are
+    // truncated and wrapped modulo 2^32 (so -1 becomes 4294967295).
+    if !n.is_finite() {
+        return Ok(Some(0));
+    }
+    Ok(Some(n.trunc().rem_euclid(4_294_967_296.0) as usize))
+}
+
+fn n_prod_class_list_item(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let Some(index) = class_list_item_arg(heap, args)? else {
+        return Ok(Value::Null);
+    };
+    let tokens = prod_class_tokens(&rc, node)?;
+    match tokens.get(index) {
+        Some(t) => Ok(Value::Str(heap.alloc_str(t)?)),
+        None => Ok(Value::Null),
+    }
+}
+
+fn n_prod_class_list_replace(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    if args.len() < 2 {
+        return Err(err_type(
+            "2 arguments required, but only ".to_string() + &args.len().to_string() + " present.",
+        ));
+    }
+    let old_token = arg_to_string(&mut *heap, args[0])?;
+    let new_token = arg_to_string(&mut *heap, args[1])?;
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let mut tokens = prod_class_tokens(&rc, node)?;
+    let changed = class_list_replace(&mut tokens, &old_token, &new_token)?;
+    if changed {
+        rc.borrow_mut().live_document()?.borrow_mut().set_attribute(
+            node,
+            "class",
+            &tokens.join(" "),
+        );
+    }
+    Ok(Value::Bool(changed))
 }
 
 fn n_prod_class_list_contains(
@@ -41219,10 +41411,28 @@ fn wrap_parse_class_list(heap: &mut Heap, id: u64, el_key: u64) -> Result<Gc<Obj
             let oom = |_: AllocError| NativeError::OutOfMemory;
             def(heap, obj, PARSE_CTX_KEY, Value::Float(id as f64)).map_err(oom)?;
             def(heap, obj, PARSE_EL_KEY, Value::Int(el_key as i32)).map_err(oom)?;
+            def_accessor(
+                heap,
+                obj,
+                "length",
+                n_parse_class_list_length,
+                n_readonly_set,
+            )
+            .map_err(oom)?;
+            def_accessor(
+                heap,
+                obj,
+                "value",
+                n_parse_class_list_value,
+                n_parse_class_list_value_set,
+            )
+            .map_err(oom)?;
             def_native(heap, obj, "add", n_parse_class_list_add).map_err(oom)?;
             def_native(heap, obj, "remove", n_parse_class_list_remove).map_err(oom)?;
             def_native(heap, obj, "toggle", n_parse_class_list_toggle).map_err(oom)?;
             def_native(heap, obj, "contains", n_parse_class_list_contains).map_err(oom)?;
+            def_class_list_method(heap, obj, "item", n_parse_class_list_item, 1)?;
+            def_class_list_method(heap, obj, "replace", n_parse_class_list_replace, 2)?;
             Ok(())
         },
     )?;
@@ -41236,8 +41446,25 @@ fn parse_class_tokens(
     host.get_attributes(el)
         .into_iter()
         .find(|(n, _)| n.eq_ignore_ascii_case("class"))
-        .map(|(_, v)| v.split_whitespace().map(str::to_string).collect())
+        .map(|(_, v)| split_ascii_ws(&v).map(str::to_string).collect())
         .unwrap_or_default()
+}
+
+/// Infra ASCII whitespace: TAB/LF/FF/CR/SPACE. `DOMTokenList` splits on
+/// these five code points only. `str::split_whitespace` is Unicode-aware
+/// and would wrongly treat NBSP/U+2003 as token separators (Chrome keeps
+/// them inside a token).
+fn is_ascii_ws(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\u{000c}' | '\r' | ' ')
+}
+
+fn split_ascii_ws(s: &str) -> impl Iterator<Item = &str> {
+    s.split(is_ascii_ws).filter(|t| !t.is_empty())
+}
+
+/// A token is a non-empty DOMString with no ASCII whitespace.
+fn class_list_token_ok(s: &str) -> bool {
+    !s.is_empty() && !s.chars().any(is_ascii_ws)
 }
 
 /// JS truthiness for the `classList.toggle` force argument.
@@ -41284,12 +41511,50 @@ fn parse_class_list_args(heap: &mut Heap, args: &[Value]) -> Result<Vec<String>,
         .copied()
         .map(|v| {
             let s = arg_to_string(&mut *heap, v)?;
-            if s.is_empty() || s.split_whitespace().count() != 1 {
+            if !class_list_token_ok(&s) {
                 return Err(err_type("classList token must be a single non-empty token"));
             }
             Ok(s)
         })
         .collect()
+}
+
+/// Live `DOMTokenList.length` / `value` for the parse-shim `class` view.
+fn n_parse_class_list_length(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let (_, host, el) = parse_el_host(heap, this, "classList.length")?;
+    Ok(Value::Int(
+        parse_class_tokens(deref_parse_host(host), el).len() as i32,
+    ))
+}
+
+fn n_parse_class_list_value(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let (_, host, el) = parse_el_host(heap, this, "classList.value")?;
+    let value = deref_parse_host(host)
+        .get_attributes(el)
+        .into_iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("class"))
+        .map(|(_, v)| v)
+        .unwrap_or_default();
+    Ok(Value::Str(heap.alloc_str(&value)?))
+}
+
+fn n_parse_class_list_value_set(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let (_id, host, el) = parse_el_host(heap, this, "classList.value")?;
+    let value = arg_to_string(heap, args.first().copied().unwrap_or(Value::Undefined))?;
+    deref_parse_host(host).set_attribute(el, "class", &value);
+    Ok(Value::Undefined)
 }
 
 fn n_parse_class_list_add(
@@ -41333,7 +41598,7 @@ fn n_parse_class_list_toggle(
     let mut rest = args.iter().copied();
     let token = {
         let s = arg_to_string(&mut *heap, rest.next().unwrap_or(Value::Undefined))?;
-        if s.is_empty() || s.split_whitespace().count() != 1 {
+        if !class_list_token_ok(&s) {
             return Err(err_type("classList token must be a single non-empty token"));
         }
         s
@@ -41353,6 +41618,44 @@ fn n_parse_class_list_toggle(
     }
     host_ref.set_attribute(el, "class", &cur.join(" "));
     Ok(Value::Bool(want))
+}
+
+fn n_parse_class_list_item(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let (_id, host, el) = parse_el_host(heap, this, "classList.item")?;
+    let Some(index) = class_list_item_arg(heap, args)? else {
+        return Ok(Value::Null);
+    };
+    let tokens = parse_class_tokens(deref_parse_host(host), el);
+    match tokens.get(index) {
+        Some(t) => Ok(Value::Str(heap.alloc_str(t)?)),
+        None => Ok(Value::Null),
+    }
+}
+
+fn n_parse_class_list_replace(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    if args.len() < 2 {
+        return Err(err_type(
+            "2 arguments required, but only ".to_string() + &args.len().to_string() + " present.",
+        ));
+    }
+    let old_token = arg_to_string(&mut *heap, args[0])?;
+    let new_token = arg_to_string(&mut *heap, args[1])?;
+    let (_id, host, el) = parse_el_host(heap, this, "classList.replace")?;
+    let host_ref = deref_parse_host(host);
+    let mut tokens = parse_class_tokens(host_ref, el);
+    let changed = class_list_replace(&mut tokens, &old_token, &new_token)?;
+    if changed {
+        host_ref.set_attribute(el, "class", &tokens.join(" "));
+    }
+    Ok(Value::Bool(changed))
 }
 
 fn n_parse_class_list_contains(
@@ -59053,6 +59356,18 @@ mod tests {
     }
 
     #[test]
+    fn prod_class_list_value_is_raw_and_tokens_use_ascii_ws() {
+        let (mut vm, _doc, ctx) = production_vm();
+        let ok = vm
+            .eval(
+                "var de = document.documentElement;                  de.setAttribute('class', 'a\\u00a0b c');                  var l = de.classList;                  var ascii = l.length === 2 && l.item(0) === 'a\\u00a0b' &&                              l.contains('a\\u00a0b') && !l.contains('a');                  l.value = '  x  y  ';                  var raw = de.getAttribute('class') === '  x  y  ' &&                            l.value === '  x  y  ' && l.length === 2;                  de.setAttribute('class', 'n\\u2003q');                  var em = l.length === 1 && l.item(0) === 'n\\u2003q';                  ascii && raw && em;",
+            )
+            .unwrap();
+        assert_eq!(ok, Value::Bool(true));
+        remove_context(ctx);
+    }
+
+    #[test]
     fn prod_class_list_same_object() {
         let (mut vm, _doc, ctx) = production_vm();
         // WebIDL `[SameObject]`: repeated reads return the same view,
@@ -59071,6 +59386,27 @@ mod tests {
              if (!de.classList.contains('z')) throw new Error('toggle visible in other view'); \
              a.remove('y', 'z'); \
              if (de.className !== '') throw new Error('remove: ' + de.className);",
+        )
+        .unwrap();
+        remove_context(ctx);
+    }
+
+    #[test]
+    fn prod_class_list_item_and_replace() {
+        let (mut vm, _doc, ctx) = production_vm();
+        vm.eval(
+            "(function(){                var de = document.documentElement;                de.className = 'x y z';                var l = de.classList;                if (l.length !== 3 || l.value !== 'x y z') throw new Error('initial');                if (l.item(1) !== 'y') throw new Error('item(1)');                if (l.item(-1) !== null || l.item(9) !== null) throw new Error('item oob');
+                if (l.item(NaN) !== 'x' || l.item(Infinity) !== 'x' || l.item(1.9) !== 'y' || l.item('1') !== 'y') throw new Error('item coercion');                if (l.replace('y','q') !== true || de.className !== 'x q z') throw new Error('replace');                if (l.replace('nope','w') !== false || de.className !== 'x q z') throw new Error('replace missing');                if (l.replace('q','x') !== true || de.className !== 'x z') throw new Error('replace duplicate');                if (l.item.length !== 1 || l.replace.length !== 2) throw new Error('lengths');                try { l.replace('x',''); throw new Error('no throw for empty token'); }                catch (e) { if (e.name !== 'SyntaxError') throw new Error('replace error: ' + e.name); }                try { l.item(); throw new Error('no throw for missing index'); }                catch (e) { if (e.name !== 'TypeError') throw new Error('item error: ' + e.name); }              })();",
+        )
+        .unwrap();
+        remove_context(ctx);
+    }
+
+    #[test]
+    fn prod_class_list_replace_uses_ascii_whitespace_only() {
+        let (mut vm, _doc, ctx) = production_vm();
+        vm.eval(
+            "(function(){                var de = document.documentElement;                var l = de.classList;                var nbsp = String.fromCharCode(160);                var em = String.fromCharCode(0x2003);                var vt = String.fromCharCode(11);                de.className = 'x';                if (l.replace('x', nbsp) !== true || de.className !== nbsp) throw new Error('nbsp token');                if (l.replace(nbsp, em) !== true || de.className !== em) throw new Error('em-space token');                if (l.replace(em, vt) !== true || de.className !== vt) throw new Error('vertical-tab token');                de.className = 'x';                try { l.replace('x', '\\t'); throw new Error('no throw for ASCII whitespace'); }                catch (e) { if (e.name !== 'SyntaxError') throw new Error('whitespace error: ' + e.name); }                if (de.className !== 'x') throw new Error('failed replace mutated the attribute');              })();",
         )
         .unwrap();
         remove_context(ctx);
