@@ -5391,6 +5391,26 @@ fn install_web_apis_inner(
             def_native(heap, element_proto, "hasAttribute", n_has_attribute)?;
             def_native(heap, element_proto, "setAttribute", n_set_attribute)?;
             def_native(heap, element_proto, "removeAttribute", n_remove_attribute)?;
+            // Namespace-aware attribute reads (DOM §4.9). Installed with
+            // `new_native_function` so `name`/`length` match Chrome's 2.
+            {
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "getAttributeNS",
+                    n_get_attribute_ns,
+                    2,
+                )
+                .map_err(|_| AllocError)?;
+                def(heap, element_proto, "getAttributeNS", Value::Object(f))?;
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "hasAttributeNS",
+                    n_has_attribute_ns,
+                    2,
+                )
+                .map_err(|_| AllocError)?;
+                def(heap, element_proto, "hasAttributeNS", Value::Object(f))?;
+            }
             def_native(heap, element_proto, "appendChild", n_append_child)?;
             {
                 let f = crate::builtin_string_number::new_native_function(
@@ -16720,6 +16740,76 @@ fn n_has_attribute(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value
     let doc_rc = g.live_document()?;
     let doc = doc_rc.borrow();
     Ok(Value::Bool(doc.get_attribute(node, &name).is_some()))
+}
+
+/// Coerce the `namespace` argument of the `*NS` attribute methods.
+///
+/// DOM treats both `null` and the empty string as "no namespace"; every
+/// other value is stringified. Symbols throw through `arg_to_string`, matching
+/// Chrome's `TypeError`.
+fn attr_ns_arg(heap: &mut Heap, v: Value) -> Result<Option<String>, NativeError> {
+    match v {
+        Value::Null | Value::Undefined => Ok(None),
+        Value::Str(s) if s.as_wtf8().is_empty() => Ok(None),
+        other => Ok(Some(arg_to_string(heap, other)?)),
+    }
+}
+
+/// `Element.getAttributeNS(namespace, localName)`.
+///
+/// Bowser only stores namespaces on parser-created foreign attributes
+/// (`xlink:*`, `xml:*`, `xmlns:*`); attributes added through `setAttribute`
+/// are unnamespaced. The lookup itself is the DOM crate's exact
+/// `(namespace, localName)` matcher.
+fn n_get_attribute_ns(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    if args.len() < 2 {
+        return Err(err_type(format!(
+            "getAttributeNS: 2 arguments required, but only {} present",
+            args.len()
+        )));
+    }
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let ns = attr_ns_arg(heap, args[0])?;
+    let local_name = arg_to_string(heap, args[1])?;
+    let g = rc.borrow();
+    let doc_rc = g.live_document()?;
+    let doc = doc_rc.borrow();
+    match doc.get_attribute_ns(node, ns.as_deref(), &local_name) {
+        Some(v) => heap
+            .alloc_str(v)
+            .map(Value::Str)
+            .map_err(|_| NativeError::OutOfMemory),
+        None => Ok(Value::Null),
+    }
+}
+
+/// `Element.hasAttributeNS(namespace, localName)` — presence form of
+/// [`n_get_attribute_ns`] with identical argument coercion.
+fn n_has_attribute_ns(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    if args.len() < 2 {
+        return Err(err_type(format!(
+            "hasAttributeNS: 2 arguments required, but only {} present",
+            args.len()
+        )));
+    }
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let ns = attr_ns_arg(heap, args[0])?;
+    let local_name = arg_to_string(heap, args[1])?;
+    let g = rc.borrow();
+    let doc_rc = g.live_document()?;
+    let doc = doc_rc.borrow();
+    Ok(Value::Bool(
+        doc.get_attribute_ns(node, ns.as_deref(), &local_name)
+            .is_some(),
+    ))
 }
 
 fn n_set_attribute(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
@@ -64810,6 +64900,77 @@ mod tests {
                 .contains("getElementsByName: 1 argument required, but only 0 present"),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn attribute_ns_methods_read_parser_namespaces() {
+        let (mut vm, _ctx, _doc) = snap_page_vm(
+            "<html><body><svg><a id='x' xlink:href='/u' xml:lang='en' data-z='1'>X</a></svg></body></html>",
+        );
+        assert!(matches!(
+            vm.eval(
+                "var a = document.getElementById('x'); \
+                 [typeof a.getAttributeNS, a.getAttributeNS.name, a.getAttributeNS.length, \
+                  typeof a.hasAttributeNS, a.hasAttributeNS.name, a.hasAttributeNS.length].join('|')"
+            ),
+            Ok(Value::Str(ref v))
+                if v.as_wtf8().as_ascii_str()
+                    == "function|getAttributeNS|2|function|hasAttributeNS|2"
+        ));
+        assert_eq!(
+            snap_str(
+                &mut vm,
+                "var a = document.getElementById('x'); \
+                 [a.getAttributeNS('http://www.w3.org/1999/xlink', 'href'), \
+                  a.hasAttributeNS('http://www.w3.org/1999/xlink', 'href'), \
+                  a.getAttributeNS('http://www.w3.org/XML/1998/namespace', 'lang'), \
+                  a.getAttributeNS(null, 'data-z'), \
+                  a.getAttributeNS('', 'data-z')].join('|');"
+            ),
+            "/u|true|en|1|1"
+        );
+        assert_eq!(
+            snap_str(
+                &mut vm,
+                "var a = document.getElementById('x'); \
+                 [String(a.getAttributeNS('http://www.w3.org/1999/xlink', 'title')), \
+                  String(a.getAttributeNS('urn:bogus', 'href')), \
+                  String(a.getAttributeNS(null, 'href')), \
+                  String(a.getAttributeNS('http://www.w3.org/1999/xlink', 'href:q'))].join('|');"
+            ),
+            "null|null|null|null"
+        );
+        // Script-set attributes are unnamespaced; a prefixed qualified name
+        // added with setAttribute is NOT an XLink attribute.
+        assert_eq!(
+            snap_str(
+                &mut vm,
+                "var a = document.getElementById('x'); \
+                 a.setAttribute('data-k', 'v'); a.setAttribute('xlink:title', 't'); \
+                 [a.getAttributeNS(null, 'data-k'), a.hasAttributeNS(null, 'data-k'), \
+                  String(a.getAttributeNS('http://www.w3.org/1999/xlink', 'title'))].join('|');"
+            ),
+            "v|true|null"
+        );
+        assert!(snap_eval_err(
+            &mut vm,
+            "document.getElementById('x').getAttributeNS(Symbol('x'), 'href')"
+        ));
+        // Chrome enforces WebIDL arity for both methods; a missing argument
+        // is a synchronous TypeError rather than an undefined default.
+        for method in ["getAttributeNS", "hasAttributeNS"] {
+            for (args, count) in [("", 0), ("'http://www.w3.org/1999/xlink'", 1)] {
+                let err = vm
+                    .eval(&format!("document.getElementById('x').{method}({args})"))
+                    .unwrap_err();
+                assert!(
+                    format!("{err:?}").contains(&format!(
+                        "{method}: 2 arguments required, but only {count} present"
+                    )),
+                    "{err:?}"
+                );
+            }
+        }
     }
 
     #[test]
