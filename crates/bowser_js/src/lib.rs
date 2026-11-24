@@ -178,6 +178,9 @@ mod bindings_readablestream;
 /// delivering entries on the shared timer heap after layout settles
 /// (see `bindings_resize`).
 mod bindings_resize;
+/// Static `Response` factories (`error`, `json`, `redirect`) layered on the
+/// page realm's existing synthetic response machinery.
+mod bindings_response_static;
 /// `navigator.sendBeacon`: a boolean-returning keepalive POST built on the
 /// realm's own `fetch` native (see `bindings_sendbeacon`).
 mod bindings_sendbeacon;

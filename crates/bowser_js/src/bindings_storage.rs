@@ -1298,8 +1298,16 @@ fn n_enrich_response(heap: &mut Heap, _this: Value, args: &[Value]) -> Result<Va
     let Value::Object(r) = args.first().copied().unwrap_or(Value::Undefined) else {
         return Ok(Value::Undefined);
     };
+    enrich_response(heap, r)?;
+    Ok(Value::Undefined)
+}
+
+/// Install the extended `Response` surface on a response wrapper. Exposed for
+/// the static factories (`Response.error/json/redirect`), which mint response
+/// objects outside the fetch path.
+pub(crate) fn enrich_response(heap: &mut Heap, r: Gc<Object>) -> Result<(), NativeError> {
     if !is_response(heap, r) {
-        return Ok(Value::Undefined);
+        return Ok(());
     }
     // Snapshot the body through the existing synchronous v1 text(); the
     // headers and raw bytes come from the fetch owner's response table via
@@ -1357,7 +1365,7 @@ fn n_enrich_response(heap: &mut Heap, _this: Value, args: &[Value]) -> Result<Va
 
     let headers_obj = new_headers_object(heap, ctx, headers)?;
     def_data(heap, r, "headers", headers_obj)?;
-    Ok(Value::Undefined)
+    Ok(())
 }
 
 /// `Response.bodyUsed` getter: reads the flag stamped on the response by

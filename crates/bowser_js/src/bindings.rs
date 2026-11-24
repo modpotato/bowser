@@ -625,6 +625,7 @@ pub fn remove_context(id: ContextId) {
     crate::bindings_urlpattern::remove_urlpattern_context(id);
     crate::bindings_websocket::remove_websocket_context(id);
     crate::bindings_storage::remove_storage_context(id);
+    crate::bindings_response_static::remove_response_static_context(id);
     // Fullscreen/Dialog/WebGL/Clipboard per-context hosts (see
     // their respective modules).
     crate::bindings_fullscreen::remove_fullscreen_context(id);
@@ -2582,6 +2583,13 @@ impl WebApis {
     /// the private `responses` table).
     pub(crate) fn response_headers(&self, handle: u32) -> Option<&[(String, String)]> {
         self.responses.get(&handle).map(|r| r.headers.as_slice())
+    }
+
+    /// Number of live response bodies currently retained by the realm.
+    /// Used by static-factory tests to pin the shared retention cap.
+    #[cfg(test)]
+    pub(crate) fn retained_response_count(&self) -> usize {
+        self.responses.len()
     }
 
     /// Raw, already-decoded body bytes of the response behind `handle`.
@@ -6671,6 +6679,9 @@ fn install_web_apis_inner(
     // Storage/history/`Response` extensions; the global already carries
     // the web API surface installed above.
     crate::bindings_storage::install_storage(heap, global, ctx)?;
+    // Static `Response` factories patch the constructor's function object
+    // in place; install after the storage wrapper has enriched `Response`.
+    crate::bindings_response_static::install_response_static(heap, global, ctx)?;
 
     // Visibility / focus host state for `document.visibilityState`.
     crate::bindings_visibility::install_visibility(heap, global, ctx)?;
@@ -14124,6 +14135,75 @@ fn build_response_object(
         Ok(())
     })?;
     Ok(Value::Object(obj))
+}
+
+/// Mint a response object backed by a synthetic, in-memory network response.
+///
+/// This is the shared seam for the `Response.error/json/redirect` static
+/// factories: the fetch pipeline normally creates the response object and
+/// stores its bytes in [`WebApis::responses`], and the static factories need
+/// the same shape so `Response.prototype` methods work unchanged.
+pub(crate) fn mint_static_response(
+    heap: &mut Heap,
+    apis_rc: &Rc<RefCell<WebApis>>,
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    url: bowser_url::Url,
+) -> Result<Value, NativeError> {
+    let handle = {
+        let mut g = apis_rc.borrow_mut();
+        let handle = g.next_handle();
+        // Static factories bypass the fetch completion path, so they must
+        // observe the same 64-response retention cap as `BindingRunner` or
+        // repeated `Response.json()` calls would pin every body for the
+        // page's lifetime. The wrapper carries its own byte snapshot, so a
+        // capped handle cannot make an already-created response unusable.
+        const MAX_RETAINED_RESPONSES: usize = 64;
+        g.response_order.push(handle);
+        while g.response_order.len() > MAX_RETAINED_RESPONSES {
+            if let Some(old) = g.response_order.first().copied() {
+                g.responses.remove(&old);
+                g.response_order.remove(0);
+            }
+        }
+        g.responses.insert(
+            handle,
+            net_fetch::Response {
+                status,
+                headers,
+                body,
+                url,
+            },
+        );
+        handle
+    };
+    let url = {
+        let g = apis_rc.borrow();
+        let r = g.responses.get(&handle).expect("just inserted");
+        r.url.clone()
+    };
+    let obj = {
+        let mut g = apis_rc.borrow_mut();
+        let r = g.responses.get(&handle).expect("just inserted").clone();
+        build_response_object(heap, &mut g, handle, &r).map_err(|_| NativeError::OutOfMemory)?
+    };
+    // `build_response_object` derives `url` from the response; for the static
+    // factories that URL is the empty document URL, so overwrite with the
+    // serialized response URL after the heap borrow for allocation is done.
+    if let Value::Object(o) = obj {
+        let url_value = Value::Str(
+            heap.alloc_str(&url.serialize())
+                .map_err(|_| NativeError::OutOfMemory)?,
+        );
+        heap.define_property_str(o, "url", Property::data(url_value))
+            .map_err(|_| NativeError::OutOfMemory)?;
+    }
+    let Value::Object(o) = obj else {
+        unreachable!("build_response_object returns an object")
+    };
+    crate::bindings_storage::enrich_response(heap, o)?;
+    Ok(Value::Object(o))
 }
 
 /// Wrap a computed-style snapshot as a declaration object exposing
