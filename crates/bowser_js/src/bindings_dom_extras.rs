@@ -231,42 +231,42 @@ pub(crate) fn n_toggle_attribute(
         Some(v) => Some(v.is_truthy()),
     };
     let doc_rc = rc.borrow().live_document()?;
-    let mut doc = doc_rc.borrow_mut();
-    if !matches!(doc.kind(node), NodeKind::Element(_)) {
-        // The shared prototype means text/comment/document receivers reach
-        // this native; a browser would report the member as missing. Reject
-        // loudly instead of silently doing nothing.
-        return Err(NativeError::TypeError(
-            "toggleAttribute: receiver is not an element".to_owned(),
-        ));
-    }
-    let present = doc.has_attribute(node, &name);
+    let present = {
+        let doc = doc_rc.borrow();
+        if !matches!(doc.kind(node), NodeKind::Element(_)) {
+            // The shared prototype means text/comment/document receivers reach
+            // this native; a browser would report the member as missing. Reject
+            // loudly instead of silently doing nothing.
+            return Err(NativeError::TypeError(
+                "toggleAttribute: receiver is not an element".to_owned(),
+            ));
+        }
+        doc.has_attribute(node, &name)
+    };
     // `Document::set_attribute` keeps an existing value (it replaces by
     // name), so the "already present, force true" case is a no-op that
     // leaves the value alone — Chrome stores `"v"` unchanged there.
-    match force {
-        Some(true) => {
-            if !present {
-                doc.set_attribute(node, &name, "");
-            }
-            Ok(Value::Bool(true))
-        }
-        Some(false) => {
-            if present {
-                doc.remove_attribute(node, &name);
-            }
-            Ok(Value::Bool(false))
-        }
-        None => {
-            if present {
-                doc.remove_attribute(node, &name);
-                Ok(Value::Bool(false))
-            } else {
-                doc.set_attribute(node, &name, "");
-                Ok(Value::Bool(true))
-            }
+    let result = match force {
+        Some(true) => true,
+        Some(false) => false,
+        None => !present,
+    };
+    if !result && present {
+        // Detach any cached Attr node for this name (DOM: removing an
+        // attribute clears the Attr's ownerElement), mirroring
+        // `n_remove_attribute`. Must run BEFORE the DOM pair is removed
+        // so the hook freezes the LIVE value, not the mint-time slot.
+        let key = crate::bindings::attr_cache_key(&doc_rc.borrow(), node, &name);
+        crate::bindings::attr_on_attribute_removed(heap, this, &key);
+    }
+    if result != present {
+        if result {
+            doc_rc.borrow_mut().set_attribute(node, &name, "");
+        } else {
+            doc_rc.borrow_mut().remove_attribute(node, &name);
         }
     }
+    Ok(Value::Bool(result))
 }
 
 // ---------------------------------------------------------------------------

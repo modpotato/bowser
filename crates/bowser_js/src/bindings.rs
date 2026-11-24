@@ -534,6 +534,16 @@ pub fn web_apis(id: ContextId) -> Option<Rc<RefCell<WebApis>>> {
 /// objects already handed to JS keep working until their heap dies, but
 /// host calls will fail with "web api context is gone".
 pub fn remove_context(id: ContextId) {
+    // Attr listener buckets keyed by this context (see
+    // `GcRoots::attr_listeners`): the GcRoots Rc can outlive teardown
+    // through an embedder clone, so drop the page callbacks explicitly.
+    if let Some(apis) = REGISTRY.with(|r| r.borrow().contexts.get(&id.0).cloned()) {
+        apis.borrow()
+            .gc_roots
+            .borrow_mut()
+            .attr_listeners
+            .retain(|&(ctx, _), _| ctx != id.0);
+    }
     // Cancel queued/in-flight fetches immediately: the embedder may
     // still hold an Rc clone, in which case WebApis::drop would not run
     // yet and queued fetches would keep their network work alive.
@@ -1676,6 +1686,7 @@ fn register_context(id: u32, apis: WebApis) -> Rc<RefCell<WebApis>> {
 }
 
 /// One registered event listener.
+#[derive(Clone)]
 struct Listener {
     capture: bool,
     callback: Value,
@@ -1717,6 +1728,15 @@ struct EventDispatchState {
     /// `currentTarget`: the node whose listeners are currently running;
     /// `None` outside dispatch.
     current_target: Option<NodeId>,
+    /// `target`/`currentTarget` when the dispatch target is an `Attr`
+    /// wrapper (not a DOM-arena node): its hidden node-handle id. The
+    /// accessors return the cached Attr wrapper for these. `target`
+    /// persists after dispatch like the node variant; `current_target`
+    /// is cleared in the dispatch epilogue. `None` for ordinary node
+    /// dispatches.
+    attr_target: Option<u32>,
+    /// See [`EventDispatchState::attr_target`].
+    attr_current_target: Option<u32>,
     /// `eventPhase`: one of the `PHASE_*` values above.
     phase: u8,
     /// The propagation path captured at dispatch start (target first,
@@ -1770,6 +1790,8 @@ impl EventDispatchState {
             time_stamp,
             target: None,
             current_target: None,
+            attr_target: None,
+            attr_current_target: None,
             phase: PHASE_NONE,
             path: Vec::new(),
             stop_propagation: false,
@@ -1957,6 +1979,12 @@ struct GcRoots {
     /// evicted-and-reinterned type gets a fresh id, so a stale id can
     /// never alias a live bucket.
     next_event_type_id: u32,
+    /// Listeners registered on an `Attr` wrapper (keyed by the Attr's
+    /// hidden node-handle id). An Attr is not a DOM-arena node, so it
+    /// cannot use [`listeners`](Self::listeners); dispatch on an Attr
+    /// delivers only to its own bucket (an Attr has no tree parent, so
+    /// events never propagate). Values are traced like `listeners`.
+    attr_listeners: FnvHashMap<(u32, u32), Vec<Listener>>,
     promises: HashMap<u32, PendingPromise>,
     /// `setTimeout` callback id -> JS function (echoed in `FireTimer`).
     timer_callbacks: HashMap<u32, Value>,
@@ -1972,6 +2000,19 @@ struct GcRoots {
     /// and its identity. Never holds the document node itself (see
     /// [`wrap_node`]).
     wrapper_cache: HashMap<NodeId, Gc<Object>>,
+    /// Attr wrappers by their mint handle (see [`attr_mint`]). WEAK like
+    /// `wrapper_cache`: the `Trace` impl does not mark them and the
+    /// post-sweep hook evicts dead entries, so a detached Attr stops
+    /// pinning its wrapper. Event dispatch resolves `target`/
+    /// `currentTarget` Attr handles through here.
+    attr_wrappers: HashMap<u32, Gc<Object>>,
+    /// Attr prototype chain for this realm: `Attr.prototype`, the
+    /// Node-shaped middle prototype, and the EventTarget-shaped base
+    /// (see [`install_attr`]). Traced like the other `*_proto` slots
+    /// even though the global `Attr` binding already roots the chain.
+    attr_proto: Option<Gc<Object>>,
+    attr_node_proto: Option<Gc<Object>>,
+    attr_et_proto: Option<Gc<Object>>,
     /// The document wrapper, for refreshing `head`/`body`/
     /// `documentElement`/`title` after DOM mutations (test-only).
     document_wrapper: Option<Gc<Object>>,
@@ -2121,6 +2162,47 @@ impl GcRoots {
             }
         }
         (eid, bucket)
+    }
+
+    /// [`listener_bucket`](Self::listener_bucket) for an Attr handle:
+    /// the bucket lives in `attr_listeners`, so a node bucket and an
+    /// Attr bucket for the same type each hold their own claim.
+    fn attr_listener_bucket(&mut self, attr: u32, etype: &str) -> &mut Vec<Listener> {
+        let eid = self.intern_event_type(etype);
+        let fresh = !self.attr_listeners.contains_key(&(attr, eid));
+        let bucket = self.attr_listeners.entry((attr, eid)).or_default();
+        if fresh && let Some(t) = self.event_type_ids.get_mut(etype) {
+            t.buckets += 1;
+        }
+        bucket
+    }
+
+    /// Drop one Attr listener registration; an emptied bucket releases
+    /// the type's claim (see [`remove_listener`]).
+    fn remove_attr_listener(&mut self, attr: u32, etype: &str, capture: bool, callback: Value) {
+        let Some(eid) = self.event_type_id(etype) else {
+            return;
+        };
+        let emptied = match self.attr_listeners.get_mut(&(attr, eid)) {
+            Some(entry) => {
+                entry.retain(|l| !(l.capture == capture && l.callback == callback));
+                entry.is_empty()
+            }
+            None => false,
+        };
+        if emptied {
+            self.attr_listeners.remove(&(attr, eid));
+            let evict = match self.event_type_ids.get_mut(etype) {
+                Some(t) => {
+                    t.buckets = t.buckets.saturating_sub(1);
+                    t.buckets == 0
+                }
+                None => false,
+            };
+            if evict {
+                self.event_type_ids.remove(etype);
+            }
+        }
     }
 }
 
@@ -2373,6 +2455,15 @@ pub struct WebApis {
     next_seq: u64,
     next_handle: u32,
     node_handles: HashMap<u32, NodeId>,
+    /// The Attr wrapper of an in-flight Attr-targeted dispatch, stamped
+    /// onto fresh event wrappers by [`wrap_event_with_proto`]. Set only
+    /// around the wrap: a transient Value that becomes a strong heap-to-heap
+    /// reference on the event, so `event.target` outlives a detached Attr's
+    /// weak cache entry just as it does in Chrome.
+    attr_dispatch_target: Option<Value>,
+    /// Monotonic Attr mint order, backing `compareDocumentPosition`'s
+    /// disconnected-pair ordering (implementation-specific, DOM §4.4).
+    next_attr_seq: u32,
     events: HashMap<u32, dom::Event>,
     /// `Touch` structs behind JS `Touch` wrappers (see [`wrap_touch`]),
     /// keyed by the handle stored under [`TOUCH_KEY`]. Split out for the
@@ -2572,6 +2663,8 @@ impl WebApis {
             next_seq: 0,
             next_handle: 1,
             node_handles: HashMap::new(),
+            attr_dispatch_target: None,
+            next_attr_seq: 1,
             events: HashMap::new(),
             touches: HashMap::new(),
             event_states: HashMap::new(),
@@ -2766,7 +2859,7 @@ impl Drop for WebApis {
 // for the context's lifetime.
 unsafe impl Trace for GcRoots {
     fn trace(&self, t: &mut Tracer) {
-        for entries in self.listeners.values() {
+        for entries in self.listeners.values().chain(self.attr_listeners.values()) {
             for l in entries {
                 t.mark_value(l.callback);
                 // The stored `signal` option can hold an object.
@@ -2799,6 +2892,17 @@ unsafe impl Trace for GcRoots {
         // copies a wrapper out of the cache and uses it across a
         // potential collection must hold a temporary root (see
         // `sync_props`, `after_dom_mutation`, `n_child_nodes_get`).
+        // `attr_wrappers` holds WEAK values, like `wrapper_cache`: not
+        // marked here; the post-sweep hook evicts dead entries.
+        if let Some(p) = self.attr_proto {
+            t.mark_object(p);
+        }
+        if let Some(p) = self.attr_node_proto {
+            t.mark_object(p);
+        }
+        if let Some(p) = self.attr_et_proto {
+            t.mark_object(p);
+        }
         if let Some(d) = self.document_wrapper {
             t.mark_object(d);
         }
@@ -5125,6 +5229,9 @@ fn install_web_apis_inner(
                 guard
                     .wrapper_cache
                     .retain(|_, w| is_live(w.as_ptr() as *const () as usize));
+                guard
+                    .attr_wrappers
+                    .retain(|_, w| is_live(w.as_ptr() as *const () as usize));
             }
             // `try_borrow_mut` contention means the production root's
             // trace skipped this collection too (see [`ApisGcRoot`]) —
@@ -5881,6 +5988,16 @@ fn install_web_apis_inner(
             // `undefined` because the document has no such member at
             // all (unlike `querySelector`, which it redefines).
             def(heap, doc_obj, "hasAttribute", Value::Undefined)?;
+            // Chrome: the attribute-node trio is Element-only; the doc
+            // wrapper shares element_proto, so shadow it to undefined
+            // (same w79fix pattern as hasAttribute).
+            for name in [
+                "getAttributeNode",
+                "setAttributeNode",
+                "removeAttributeNode",
+            ] {
+                def(heap, doc_obj, name, Value::Undefined)?;
+            }
             def(heap, doc_obj, "nextElementSibling", Value::Undefined)?;
             def(heap, doc_obj, "previousElementSibling", Value::Undefined)?;
             def_native(
@@ -5964,6 +6081,8 @@ fn install_web_apis_inner(
                 "createDocumentFragment",
                 n_create_document_fragment,
             )?;
+            crate::bindings::install_attr(heap, global, element_proto, doc_obj, &apis.gc_roots)
+                .map_err(|_| AllocError)?;
             // `document.createRange` (see `bindings_range`).
             def_native(
                 heap,
@@ -10140,11 +10259,52 @@ fn n_compare_document_position(
 ) -> Result<Value, NativeError> {
     let rc = apis_rc(heap, this)?;
     let node = target_node(heap, this, &rc.borrow())?;
-    let other = compare_position_arg(
-        heap,
-        args.first().copied().unwrap_or(Value::Undefined),
-        &rc.borrow(),
-    )?;
+    let other_val = args.first().copied().unwrap_or(Value::Undefined);
+    // Attr arguments are Nodes too. The only in-tree relation is
+    // ownership: an element's live Attr follows it and is contained by
+    // it (Chrome-verified 20). Every other pairing is disconnected with
+    // an implementation-specific direction, mirroring the Attr-side
+    // arena-order rule in `n_attr_compare_document_position`.
+    if let Value::Object(obj) = other_val
+        && attr_hidden_int(heap, obj, ATTR_BRAND_KEY) == Some(1)
+        && attr_hidden_str(heap, obj, ATTR_NAME_KEY).is_some()
+    {
+        let owner = attr_owner_of(heap, obj);
+        if let Some((_, owner_node)) = owner
+            && owner_node == node
+            && attr_is_attached(heap, obj)
+        {
+            return Ok(Value::Int(
+                (DOCUMENT_POSITION_FOLLOWING | DOCUMENT_POSITION_CONTAINED_BY) as i32,
+            ));
+        }
+        let dir = match owner {
+            Some((_, owner_node)) if attr_is_attached(heap, obj) => {
+                let doc_rc = rc.borrow().live_document()?;
+                let doc = doc_rc.borrow();
+                let owner_connected = attr_node_connected(&doc, owner_node);
+                let node_connected = attr_node_connected(&doc, node);
+                if owner_connected && node_connected {
+                    if node.index() < owner_node.index() {
+                        DOCUMENT_POSITION_PRECEDING
+                    } else {
+                        DOCUMENT_POSITION_FOLLOWING
+                    }
+                } else {
+                    // The Attr's owner is connected but this node is
+                    // not: the Attr precedes (attr-side rule), so the
+                    // node follows.
+                    DOCUMENT_POSITION_FOLLOWING
+                }
+            }
+            _ => DOCUMENT_POSITION_PRECEDING,
+        };
+        return Ok(Value::Int(
+            (DOCUMENT_POSITION_DISCONNECTED | DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC | dir)
+                as i32,
+        ));
+    }
+    let other = compare_position_arg(heap, other_val, &rc.borrow())?;
     if node == other {
         return Ok(Value::Int(0));
     }
@@ -11008,6 +11168,12 @@ fn wrap_event_with_proto(
         }
         def(heap, obj, CTX_KEY, Value::Int(apis.id as i32))?;
         def(heap, obj, EVENT_KEY, Value::Int(handle as i32))?;
+        // An Attr-targeted dispatch stamps the Attr's handle so
+        // `event.target`/`currentTarget` return the Attr wrapper (an Attr
+        // is not a DOM-arena node; see `run_event_dispatch`).
+        if let Some(target) = apis.attr_dispatch_target {
+            def(heap, obj, ATTR_EVENT_TARGET_KEY, target)?;
+        }
         let etype = Value::Str(heap.alloc_str(&event.event_type)?);
         def(heap, obj, "type", etype)?;
         def(heap, obj, "bubbles", Value::Bool(event.bubbles))?;
@@ -13429,6 +13595,9 @@ fn event_node_prop(
 }
 
 fn n_event_target_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    if let Some(v) = attr_event_node_prop(heap, this, |s| s.attr_target)? {
+        return Ok(v);
+    }
     event_node_prop(heap, this, |s| s.target)
 }
 
@@ -13437,7 +13606,37 @@ fn n_event_current_target_get(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, NativeError> {
+    if let Some(v) = attr_event_node_prop(heap, this, |s| s.attr_current_target)? {
+        return Ok(v);
+    }
     event_node_prop(heap, this, |s| s.current_target)
+}
+
+/// Attr-target variant of [`event_node_prop`]: the cached Attr wrapper
+/// behind the dispatch state's attr handle, `null` when the state
+/// carries no attr target, and `None` when this event is not an
+/// Attr-targeted dispatch at all (fall through to the node path).
+fn attr_event_node_prop(
+    heap: &mut Heap,
+    this: Value,
+    get: impl FnOnce(&EventDispatchState) -> Option<u32>,
+) -> Result<Option<Value>, NativeError> {
+    let Value::Object(o) = this else {
+        return Ok(None);
+    };
+    let Some(stamp) = heap
+        .get_property(o, Wtf8::from_str(ATTR_EVENT_TARGET_KEY))
+        .map(|p| p.value)
+    else {
+        return Ok(None);
+    };
+    if !matches!(stamp, Value::Object(_)) {
+        return Ok(None);
+    }
+    let rc = apis_rc(heap, this)?;
+    let handle = event_handle_of(heap, this)?;
+    let target = rc.borrow().event_states.get(&handle).and_then(get);
+    Ok(Some(if target.is_some() { stamp } else { Value::Null }))
 }
 
 fn n_event_phase_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
@@ -13510,6 +13709,52 @@ fn n_event_composed_path(
 ) -> Result<Value, NativeError> {
     let rc = apis_rc(heap, this)?;
     let handle = event_handle_of(heap, this)?;
+    // An Attr-targeted dispatch has no ancestor chain: the path is just
+    // the Attr while dispatching (phase != NONE), `[]` outside.
+    let attr = {
+        let g = rc.borrow();
+        g.event_states
+            .get(&handle)
+            .and_then(|s| s.attr_target.map(|h| (h, s.phase != PHASE_NONE)))
+    };
+    if let Some((_h, active)) = attr {
+        // The Attr wrapper is stamped on the event as a strong heap-to-heap
+        // reference: it survives GC even after a detached Attr's weak cache
+        // entry is evicted. Root it across the array allocation.
+        let w = if active && let Value::Object(o) = this {
+            heap.get_property(o, Wtf8::from_str(ATTR_EVENT_TARGET_KEY))
+                .and_then(|p| match p.value {
+                    Value::Object(w) => Some(w),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        let arr = match w {
+            Some(w) => with_temp_root(heap, Value::Object(w), |heap| {
+                heap.alloc_object(Object::new(ObjectKind::Array))
+                    .map_err(|_| NativeError::OutOfMemory)
+            })?,
+            None => heap
+                .alloc_object(Object::new(ObjectKind::Array))
+                .map_err(|_| NativeError::OutOfMemory)?,
+        };
+        with_temp_root(
+            heap,
+            Value::Object(arr),
+            |heap| -> Result<(), NativeError> {
+                if let Some(w) = w {
+                    with_temp_root(heap, Value::Object(w), |heap| {
+                        def(heap, arr, "0", Value::Object(w)).map_err(|_| NativeError::OutOfMemory)
+                    })?;
+                }
+                def(heap, arr, "length", Value::Int(if active { 1 } else { 0 }))
+                    .map_err(|_| NativeError::OutOfMemory)?;
+                Ok(())
+            },
+        )?;
+        return Ok(Value::Object(arr));
+    }
     let path = rc
         .borrow()
         .event_states
@@ -14320,6 +14565,1586 @@ fn n_get_elements_by_tag_name(
     Ok(Value::Object(arr))
 }
 
+// ---- Attr and attribute-node API -------------------------------------------
+//
+// The engine stores attributes as (name, value) pairs in the DOM arena;
+// this slice adds the spec's `Attr` wrapper plus `document.createAttribute`
+// and `Element.getAttributeNode`, `setAttributeNode`, `removeAttributeNode`.
+// (Chromium has no Document-level attribute-node methods — probed — so none
+// are installed.) It is deliberately v1: namespace-aware attribute nodes are
+// not modelled (the DOM arena only gains namespaces from the parser), and a
+// page can only create unnamespaced attributes.
+//
+// `Attr.prototype` chains Attr → (Node-shaped proto) → Object.prototype.
+// The engine models a single shared Node/Element prototype and exposes no
+// `Node`/`EventTarget` globals, so a dedicated Node-shaped proto carries the
+// Node members an Attr actually needs (nodeType/nodeName/nodeValue/
+// textContent/ownerDocument/baseURI, the null parent/child/sibling getters,
+// getRootNode/contains/isSameNode/isEqualNode/compareDocumentPosition/
+// hasChildNodes/normalize/cloneNode, and addEventListener/removeEventListener/
+// dispatchEvent). The Element surface is NOT inherited: `attr.getAttribute`
+// is undefined and `attr instanceof Element` is false (Chrome parity).
+// `instanceof Node`/`instanceof EventTarget` are not modelled (no such
+// globals); `nodeValue`/`textContent` setters on an Attr delegate to its
+// `value` setter, and events dispatched on an Attr do not propagate (an Attr
+// has no tree parent). Node-type constants are not installed (the engine
+// does not expose them on elements either).
+//
+// Identity is kept in a hidden dense pair array on the *element wrapper*:
+// [name, AttrValue]. An attached Attr reads its value from the live DOM (so
+// `el.setAttribute()` is reflected), while a detached Attr keeps its own
+// value slot. Only numeric ids and Strings are stored on the Rust side; no
+// Gc handle escapes into a thread-local table.
+
+const ATTR_BRAND_KEY: &str = "\u{0}bowser:attr-brand";
+const ATTR_CTX_KEY: &str = "\u{0}bowser:attr-ctx";
+const ATTR_NAME_KEY: &str = "\u{0}bowser:attr-name";
+const ATTR_VALUE_KEY: &str = "\u{0}bowser:attr-value";
+const ATTR_OWNER_KEY: &str = "\u{0}bowser:attr-owner";
+const ATTR_CACHE_KEY: &str = "\u{0}bowser:attr-cache";
+/// Mint handle of the Attr wrapper (see `attr_mint`); also the key for
+/// `GcRoots::attr_listeners`/`attr_wrappers`.
+const ATTR_HANDLE_KEY: &str = "\u{0}bowser:attr-handle";
+/// Mint sequence for `compareDocumentPosition` between detached Attrs.
+const ATTR_SEQ_KEY: &str = "\u{0}bowser:attr-seq";
+/// Stamped by `wrap_event` during an Attr dispatch: the Attr handle whose
+/// wrapper is the event's `target`/`currentTarget` (an Attr is not a
+/// DOM-arena node). Absent on ordinary node-targeted events.
+const ATTR_EVENT_TARGET_KEY: &str = "\u{0}bowser:attr-event-target";
+
+fn attr_hidden_str(heap: &Heap, obj: Gc<Object>, key: &str) -> Option<String> {
+    match heap.get_property(obj, Wtf8::from_str(key)) {
+        Some(p) => match p.value {
+            Value::Str(ref s) => Some(s.as_wtf8().to_string()),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+fn attr_hidden_int(heap: &Heap, obj: Gc<Object>, key: &str) -> Option<i32> {
+    match heap.get_property(obj, Wtf8::from_str(key)) {
+        Some(p) => match p.value {
+            Value::Int(n) => Some(n),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+fn attr_error(interface: &str, method: &str, message: &str) -> NativeError {
+    err_type(format!(
+        "Failed to execute '{method}' on '{interface}': {message}"
+    ))
+}
+
+fn attr_dom_error(interface: &str, name: &str, method: &str, message: &str) -> NativeError {
+    err_type(format!(
+        "{name}: Failed to execute '{method}' on '{interface}': {message}"
+    ))
+}
+
+// v1 targets HTML documents: attribute names are ASCII-lowercased on
+// minting, matching Chrome's `document.createAttribute('TiTle').name ===
+// 'title'`. XML documents (where case is preserved) are not modelled here.
+fn attr_canonical_name(name: &str) -> String {
+    name.to_ascii_lowercase()
+}
+
+/// Match the DOM lookup: fold ASCII uppercase only for HTML elements.
+pub(crate) fn attr_cache_key<'a>(
+    doc: &Document,
+    node: NodeId,
+    name: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if matches!(doc.kind(node), NodeKind::Element(e) if e.namespace == Namespace::Html)
+        && name.bytes().any(|c| c.is_ascii_uppercase())
+    {
+        std::borrow::Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
+}
+
+// Same Chromium-probed Name reject set as `Element.toggleAttribute`
+// (empty, NUL, TAB, LF, FF, CR, space, `/`, `=`, `>`); `< " ' &` and
+// non-ASCII whitespace are accepted.
+fn valid_attr_name(name: &str) -> bool {
+    crate::bindings_dom_extras::is_valid_attribute_name(name)
+}
+
+fn attr_of(
+    heap: &Heap,
+    value: Value,
+    interface: &str,
+    method: &str,
+) -> Result<Gc<Object>, NativeError> {
+    let Value::Object(obj) = value else {
+        return Err(attr_error(
+            interface,
+            method,
+            "parameter 1 is not of type 'Attr'",
+        ));
+    };
+    if attr_hidden_int(heap, obj, ATTR_BRAND_KEY) != Some(1)
+        || attr_hidden_str(heap, obj, ATTR_NAME_KEY).is_none()
+        || attr_hidden_int(heap, obj, ATTR_CTX_KEY).is_none()
+    {
+        return Err(attr_error(
+            interface,
+            method,
+            "parameter 1 is not of type 'Attr'",
+        ));
+    }
+    Ok(obj)
+}
+
+fn attr_name_of(heap: &Heap, attr: Gc<Object>) -> String {
+    attr_hidden_str(heap, attr, ATTR_NAME_KEY).unwrap_or_default()
+}
+
+fn attr_ctx_of(heap: &Heap, attr: Gc<Object>) -> Option<ContextId> {
+    attr_hidden_int(heap, attr, ATTR_CTX_KEY).map(|n| ContextId(n as u32))
+}
+
+fn attr_owner_of(heap: &Heap, attr: Gc<Object>) -> Option<(ContextId, NodeId)> {
+    let Value::Object(wrapper) = heap
+        .get_property(attr, Wtf8::from_str(ATTR_OWNER_KEY))?
+        .value
+    else {
+        return None;
+    };
+    let ctx = attr_ctx_of(heap, attr)?;
+    let rc = crate::bindings::web_apis(ctx)?;
+    let node = target_node(heap, Value::Object(wrapper), &rc.borrow()).ok()?;
+    Some((ctx, node))
+}
+
+fn attr_value_of(heap: &Heap, attr: Gc<Object>) -> String {
+    if let Some((ctx, node)) = attr_owner_of(heap, attr)
+        && let Some(rc) = crate::bindings::web_apis(ctx)
+        && let Ok(d) = rc.borrow().live_document()
+    {
+        let name = attr_name_of(heap, attr);
+        if let Some(v) = d.borrow().get_attribute(node, &name) {
+            return v.to_string();
+        }
+    }
+    attr_hidden_str(heap, attr, ATTR_VALUE_KEY).unwrap_or_default()
+}
+
+fn attr_cache_get(heap: &mut Heap, wrapper: Gc<Object>, name: &str) -> Option<Value> {
+    let cache = match heap
+        .get_property(wrapper, Wtf8::from_str(ATTR_CACHE_KEY))?
+        .value
+    {
+        Value::Object(o) => o,
+        _ => return None,
+    };
+    let len = heap.dense_len(cache);
+    for i in 0..len {
+        if let Some(Value::Object(pair)) = heap.dense_get(cache, i) {
+            let name_match = heap
+                .get_property(pair, Wtf8::from_str("0"))
+                .and_then(|p| match p.value {
+                    Value::Str(ref s) => Some(s.as_wtf8() == name),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            if name_match {
+                return heap
+                    .get_property(pair, Wtf8::from_str("1"))
+                    .map(|p| p.value);
+            }
+        }
+    }
+    None
+}
+
+fn attr_cache_remember(
+    heap: &mut Heap,
+    wrapper: Gc<Object>,
+    name: &str,
+    value: Value,
+) -> Result<(), NativeError> {
+    let cache = match heap.get_property(wrapper, Wtf8::from_str(ATTR_CACHE_KEY)) {
+        Some(p) => match p.value {
+            Value::Object(o) => o,
+            _ => {
+                return Err(attr_error(
+                    "Element",
+                    "getAttributeNode",
+                    "corrupt attribute cache",
+                ));
+            }
+        },
+        None => {
+            let o = heap.new_dense_array()?;
+            def(heap, wrapper, ATTR_CACHE_KEY, Value::Object(o))?;
+            o
+        }
+    };
+    with_temp_root(heap, Value::Object(cache), |heap| {
+        let len = heap.dense_len(cache);
+        for i in 0..len {
+            if let Some(Value::Object(pair)) = heap.dense_get(cache, i) {
+                let matches = heap
+                    .get_property(pair, Wtf8::from_str("0"))
+                    .and_then(|p| match p.value {
+                        Value::Str(ref s) => Some(s.as_wtf8() == name),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                if matches {
+                    heap.define_property_str(pair, "1", Property::data(value))?;
+                    return Ok(());
+                }
+            }
+        }
+        let pair = heap.new_dense_array()?;
+        with_temp_root(heap, Value::Object(pair), |heap| {
+            let name_value = attr_string(heap, name)?;
+            heap.dense_push(pair, name_value)?;
+            heap.dense_push(pair, value)
+        })?;
+        heap.dense_push(cache, Value::Object(pair))
+    })
+}
+
+fn attr_cache_forget(heap: &mut Heap, wrapper: Gc<Object>, name: &str) {
+    let Some(p) = heap.get_property(wrapper, Wtf8::from_str(ATTR_CACHE_KEY)) else {
+        return;
+    };
+    let Value::Object(cache) = p.value else {
+        return;
+    };
+    let len = heap.dense_len(cache);
+    let mut kept = Vec::new();
+    for i in 0..len {
+        let Some(v) = heap.dense_get(cache, i) else {
+            continue;
+        };
+        let mut drop = false;
+        if let Value::Object(pair) = v {
+            drop = heap
+                .get_property(pair, Wtf8::from_str("0"))
+                .and_then(|p| match p.value {
+                    Value::Str(ref s) => Some(s.as_wtf8() == name),
+                    _ => None,
+                })
+                .unwrap_or(false);
+        }
+        if !drop {
+            kept.push(v);
+        }
+    }
+    if kept.len() as u64 == len {
+        return;
+    }
+    // OOM here is near-fatal; on allocation failure we leave the stale entry
+    // rather than panic. `n_get_attribute_node` re-checks live DOM presence,
+    // so a surviving stale entry cannot resurrect a removed attribute.
+    let Ok(fresh) = heap.new_dense_array() else {
+        return;
+    };
+    with_temp_root(heap, Value::Object(fresh), |heap| {
+        for v in kept {
+            heap.dense_push(fresh, v)?;
+        }
+        Ok::<(), NativeError>(())
+    })
+    .ok();
+    heap.define_property_str(
+        wrapper,
+        ATTR_CACHE_KEY,
+        Property::data(Value::Object(fresh)),
+    )
+    .ok();
+}
+
+fn attr_string(heap: &mut Heap, s: &str) -> Result<Value, NativeError> {
+    Ok(Value::Str(heap.alloc_str(s)?))
+}
+
+fn attr_mint(
+    heap: &mut Heap,
+    global: Gc<Object>,
+    ctx: ContextId,
+    name: &str,
+    value: &str,
+    owner: Option<Gc<Object>>,
+    wrapper: Option<Gc<Object>>,
+) -> Result<Value, NativeError> {
+    let ctor = match heap.get_property(global, Wtf8::from_str("Attr")) {
+        Some(p) => match p.value {
+            Value::Object(o) => o,
+            _ => {
+                return Err(attr_error(
+                    "Document",
+                    "createAttribute",
+                    "Attr is not available",
+                ));
+            }
+        },
+        None => {
+            return Err(attr_error(
+                "Document",
+                "createAttribute",
+                "Attr is not available",
+            ));
+        }
+    };
+    let proto = match heap.get_property(ctor, Wtf8::from_str("prototype")) {
+        Some(p) => match p.value {
+            Value::Object(o) => o,
+            _ => {
+                return Err(attr_error(
+                    "Document",
+                    "createAttribute",
+                    "Attr prototype is not available",
+                ));
+            }
+        },
+        None => {
+            return Err(attr_error(
+                "Document",
+                "createAttribute",
+                "Attr prototype is not available",
+            ));
+        }
+    };
+    let obj = with_temp_root(heap, Value::Object(proto), |heap| {
+        // Mint handle + sequence come from the realm's WebApis (pure
+        // Rust-side counters); the wrapper is registered in the weak
+        // `attr_wrappers` cache below, under a temporary root.
+        let (handle, seq) = match web_apis(ctx) {
+            Some(rc) => {
+                let mut g = rc.borrow_mut();
+                let handle = g.next_handle();
+                let seq = g.next_attr_seq;
+                g.next_attr_seq = seq.wrapping_add(1);
+                (handle, seq)
+            }
+            None => return Err(attr_error("Document", "createAttribute", "context is gone")),
+        };
+        let mut obj = Object::new(ObjectKind::Ordinary);
+        obj.prototype = Value::Object(proto);
+        let o = heap.alloc_object(obj)?;
+        // `attr_string` allocates: a >15-byte name/value triggers a
+        // collection, so the fresh object needs its own root until the
+        // slot-stamping is done.
+        with_temp_root(heap, Value::Object(o), |heap| {
+            heap.define_property_str(o, ATTR_BRAND_KEY, Property::data(Value::Int(1)))?;
+            heap.define_property_str(o, ATTR_CTX_KEY, Property::data(Value::Int(ctx.0 as i32)))?;
+            heap.define_property_str(
+                o,
+                ATTR_HANDLE_KEY,
+                Property::data(Value::Int(handle as i32)),
+            )?;
+            heap.define_property_str(o, ATTR_SEQ_KEY, Property::data(Value::Int(seq as i32)))?;
+            let name_value = attr_string(heap, name)?;
+            let value_value = attr_string(heap, value)?;
+            heap.define_property_str(o, ATTR_NAME_KEY, Property::data(name_value))?;
+            heap.define_property_str(o, ATTR_VALUE_KEY, Property::data(value_value))?;
+            heap.define_property_str(
+                o,
+                ATTR_OWNER_KEY,
+                Property::data(owner.map_or(Value::Null, Value::Object)),
+            )?;
+            // Register in the realm's weak handle->wrapper cache (event
+            // target resolution). Rust-heap-only write: no GC allocation
+            // inside the borrows (see `GcRoots`).
+            if let Some(rc) = web_apis(ctx) {
+                rc.borrow()
+                    .gc_roots
+                    .borrow_mut()
+                    .attr_wrappers
+                    .insert(handle, o);
+            }
+            Ok::<(), NativeError>(())
+        })?;
+        Ok::<Gc<Object>, NativeError>(o)
+    })?;
+    if let Some(w) = wrapper {
+        // The cache push can collect too; root the finished Attr until the
+        // wrapper links it in.
+        with_temp_root(heap, Value::Object(obj), |heap| {
+            attr_cache_remember(heap, w, name, Value::Object(obj))
+        })?;
+    }
+    Ok(Value::Object(obj))
+}
+
+fn attr_element_context(
+    heap: &Heap,
+    this: Value,
+    method: &str,
+) -> Result<(ContextId, NodeId, Gc<Object>), NativeError> {
+    let Value::Object(wrapper) = this else {
+        return Err(attr_error("Element", method, "Illegal invocation"));
+    };
+    let rc = apis_rc(heap, this)?;
+    let g = rc.borrow();
+    let node = target_node(heap, this, &g)?;
+    if !matches!(g.live_document()?.borrow().kind(node), NodeKind::Element(_)) {
+        return Err(attr_error("Element", method, "Illegal invocation"));
+    }
+    Ok((g.context_id(), node, wrapper))
+}
+
+fn attr_arg(heap: &Heap, args: &[Value], method: &str) -> Result<Gc<Object>, NativeError> {
+    let Some(v) = args.first() else {
+        return Err(attr_error(
+            "Element",
+            method,
+            "1 argument required, but only 0 present",
+        ));
+    };
+    attr_of(heap, *v, "Element", method)
+}
+
+// Whether `attr` is still the live attribute of its owner element in the
+// DOM arena. A cached Attr wrapper outlives its attribute when the page
+// calls removeAttribute/setAttribute/toggleAttribute: the wrapper stays
+// reachable, but the DOM pair is gone or replaced.
+fn attr_is_attached(heap: &Heap, attr: Gc<Object>) -> bool {
+    let Some((ctx, node)) = attr_owner_of(heap, attr) else {
+        return false;
+    };
+    let Some(rc) = crate::bindings::web_apis(ctx) else {
+        return false;
+    };
+    let name = attr_name_of(heap, attr);
+    rc.borrow()
+        .live_document()
+        .map(|doc| doc.borrow().get_attribute(node, &name).is_some())
+        .unwrap_or(false)
+}
+
+/// Reconcile the Attr cache when an attribute is removed from `element`
+/// through `removeAttribute`/`toggleAttribute` (i.e. not via
+/// `removeAttributeNode`). Chrome detaches the cached Attr: its
+/// `ownerElement` becomes null and its `value` freezes at the last live
+/// value. Must be called BEFORE the DOM pair is removed so the frozen
+/// value can still be read, with `name` normalized by `attr_cache_key`
+/// and no outstanding `Document` borrow.
+pub(crate) fn attr_on_attribute_removed(heap: &mut Heap, element: Value, name: &str) {
+    let Value::Object(wrapper) = element else {
+        return;
+    };
+    if let Some(Value::Object(attr)) = attr_cache_get(heap, wrapper, name) {
+        let value = attr_value_of(heap, attr);
+        let _ = heap.define_property_str(attr, ATTR_OWNER_KEY, Property::data(Value::Null));
+        if let Ok(value_value) = attr_string(heap, &value) {
+            let _ = heap.define_property_str(attr, ATTR_VALUE_KEY, Property::data(value_value));
+        }
+        attr_cache_forget(heap, wrapper, name);
+    }
+}
+
+fn n_attr_ctor(_heap: &mut Heap, _this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    Err(err_type("Failed to construct 'Attr': Illegal constructor"))
+}
+
+fn n_attr_name_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let attr = attr_of(heap, this, "Attr", "get name")?;
+    attr_string(heap, &attr_name_of(heap, attr))
+}
+
+fn n_attr_value_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let attr = attr_of(heap, this, "Attr", "get value")?;
+    attr_string(heap, &attr_value_of(heap, attr))
+}
+
+fn n_attr_value_set(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let attr = attr_of(heap, this, "Attr", "set value")?;
+    let Some(v) = args.first() else {
+        return Err(attr_error(
+            "Attr",
+            "set value",
+            "1 argument required, but only 0 present",
+        ));
+    };
+    let value = arg_to_string(heap, *v)?;
+    if let Some((ctx, node)) = attr_owner_of(heap, attr)
+        && let Some(rc) = crate::bindings::web_apis(ctx)
+    {
+        let name = attr_name_of(heap, attr);
+        rc.borrow()
+            .live_document()?
+            .borrow_mut()
+            .set_attribute(node, &name, &value);
+    }
+    let value_value = attr_string(heap, &value)?;
+    heap.define_property_str(attr, ATTR_VALUE_KEY, Property::data(value_value))?;
+    Ok(Value::Undefined)
+}
+
+fn n_attr_node_type_get(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    attr_of(heap, this, "Attr", "get nodeType")?;
+    Ok(Value::Int(2))
+}
+
+fn n_attr_node_name_get(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let attr = attr_of(heap, this, "Attr", "get nodeName")?;
+    attr_string(heap, &attr_name_of(heap, attr))
+}
+
+fn n_attr_local_name_get(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let attr = attr_of(heap, this, "Attr", "get localName")?;
+    attr_string(heap, &attr_name_of(heap, attr))
+}
+
+fn n_attr_namespace_uri_get(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    attr_of(heap, this, "Attr", "get namespaceURI")?;
+    Ok(Value::Null)
+}
+
+fn n_attr_prefix_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    attr_of(heap, this, "Attr", "get prefix")?;
+    Ok(Value::Null)
+}
+
+fn n_attr_specified_get(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    attr_of(heap, this, "Attr", "get specified")?;
+    Ok(Value::Bool(true))
+}
+
+fn n_attr_owner_element_get(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let attr = attr_of(heap, this, "Attr", "get ownerElement")?;
+    let Some((ctx, node)) = attr_owner_of(heap, attr) else {
+        return Ok(Value::Null);
+    };
+    let Some(rc) = crate::bindings::web_apis(ctx) else {
+        return Ok(Value::Null);
+    };
+    let mut g = rc.borrow_mut();
+    match wrap_node(heap, &mut g, node) {
+        Ok(v) => Ok(v),
+        Err(_) => Ok(Value::Null),
+    }
+}
+
+fn n_create_attribute(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let Some(v) = args.first() else {
+        return Err(attr_error(
+            "Document",
+            "createAttribute",
+            "1 argument required, but only 0 present",
+        ));
+    };
+    let name = arg_to_string(heap, *v)?;
+    if !valid_attr_name(&name) {
+        return Err(attr_dom_error(
+            "Document",
+            "InvalidCharacterError",
+            "createAttribute",
+            &format!("The localName provided ('{name}') contains an invalid character."),
+        ));
+    }
+    // createAttribute is the HTML Document API: Chrome lowercases the name
+    // (document.createAttribute('TiTle').name === 'title'). Attributes
+    // minted on foreign elements keep their observed case.
+    let name = attr_canonical_name(&name);
+    let rc = apis_rc(heap, this)?;
+    let ctx = rc.borrow().context_id();
+    let global = rc
+        .borrow()
+        .gc_roots
+        .borrow()
+        .global
+        .ok_or_else(|| attr_error("Document", "createAttribute", "context is gone"))?;
+    attr_mint(heap, global, ctx, &name, "", None, None)
+}
+
+fn n_get_attribute_node(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    const M: &str = "getAttributeNode";
+    let (ctx, node, wrapper) = attr_element_context(heap, this, M)?;
+    let Some(v) = args.first() else {
+        return Err(attr_error(
+            "Element",
+            M,
+            "1 argument required, but only 0 present",
+        ));
+    };
+    let name = arg_to_string(heap, *v)?;
+    let doc = crate::bindings::web_apis(ctx)
+        .ok_or_else(|| attr_error("Element", M, "context is gone"))?
+        .borrow()
+        .live_document()?;
+    let key = attr_cache_key(&doc.borrow(), node, &name);
+    if let Some(attr) = attr_cache_get(heap, wrapper, &key) {
+        if matches!(attr, Value::Object(a) if attr_is_attached(heap, a)) {
+            return Ok(attr);
+        }
+        attr_cache_forget(heap, wrapper, &key);
+    }
+    let Some(value) = doc.borrow().get_attribute(node, &name).map(str::to_owned) else {
+        return Ok(Value::Null);
+    };
+    let rc = apis_rc(heap, this)?;
+    let global = rc
+        .borrow()
+        .gc_roots
+        .borrow()
+        .global
+        .ok_or_else(|| attr_error("Element", M, "context is gone"))?;
+    attr_mint(
+        heap,
+        global,
+        ctx,
+        &key,
+        &value,
+        Some(wrapper),
+        Some(wrapper),
+    )
+}
+
+fn n_set_attribute_node(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    const M: &str = "setAttributeNode";
+    let (ctx, node, wrapper) = attr_element_context(heap, this, M)?;
+    let attr = attr_arg(heap, args, M)?;
+    if attr_ctx_of(heap, attr) != Some(ctx) {
+        return Err(attr_dom_error(
+            "Element",
+            "WrongDocumentError",
+            M,
+            "wrong document",
+        ));
+    }
+    if let Some((owner_ctx, owner_node)) = attr_owner_of(heap, attr)
+        && (owner_ctx != ctx || owner_node != node)
+    {
+        return Err(attr_dom_error(
+            "Element",
+            "InUseAttributeError",
+            M,
+            "The node provided is an attribute node that is already an attribute of another Element; attribute nodes must be explicitly cloned.",
+        ));
+    }
+    let name = attr_name_of(heap, attr);
+    let doc = crate::bindings::web_apis(ctx)
+        .ok_or_else(|| attr_error("Element", M, "context is gone"))?
+        .borrow()
+        .live_document()?;
+    let key = attr_cache_key(&doc.borrow(), node, &name);
+    let old_attr = attr_cache_get(heap, wrapper, &key);
+    if old_attr == Some(Value::Object(attr)) {
+        return Ok(Value::Object(attr));
+    }
+    let value = attr_value_of(heap, attr);
+    // The spec returns the *replaced* Attr (or null), not the one just set.
+    let replaced = old_attr.unwrap_or(Value::Null);
+    if let Value::Object(old) = replaced {
+        let old_value = attr_value_of(heap, old);
+        heap.define_property_str(old, ATTR_OWNER_KEY, Property::data(Value::Null))?;
+        let old_value_value = attr_string(heap, &old_value)?;
+        heap.define_property_str(old, ATTR_VALUE_KEY, Property::data(old_value_value))?;
+    }
+    doc.borrow_mut().set_attribute(node, &name, &value);
+    heap.define_property_str(attr, ATTR_OWNER_KEY, Property::data(Value::Object(wrapper)))?;
+    attr_cache_remember(heap, wrapper, &key, Value::Object(attr))?;
+    Ok(replaced)
+}
+
+fn n_remove_attribute_node(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    const M: &str = "removeAttributeNode";
+    let (ctx, node, wrapper) = attr_element_context(heap, this, M)?;
+    let attr = attr_arg(heap, args, M)?;
+    if attr_ctx_of(heap, attr) != Some(ctx) {
+        return Err(attr_dom_error(
+            "Element",
+            "WrongDocumentError",
+            M,
+            "The attribute node is not owned by this document.",
+        ));
+    }
+    let name = attr_name_of(heap, attr);
+    let doc = crate::bindings::web_apis(ctx)
+        .ok_or_else(|| attr_error("Element", M, "context is gone"))?
+        .borrow()
+        .live_document()?;
+    let key = attr_cache_key(&doc.borrow(), node, &name);
+    let cached = attr_cache_get(heap, wrapper, &key);
+    if cached != Some(Value::Object(attr)) {
+        return Err(attr_dom_error(
+            "Element",
+            "NotFoundError",
+            M,
+            "The node provided is owned by another element.",
+        ));
+    }
+    let value = attr_value_of(heap, attr);
+    doc.borrow_mut().remove_attribute(node, &name);
+    heap.define_property_str(attr, ATTR_OWNER_KEY, Property::data(Value::Null))?;
+    let value_value = attr_string(heap, &value)?;
+    heap.define_property_str(attr, ATTR_VALUE_KEY, Property::data(value_value))?;
+    attr_cache_forget(heap, wrapper, &key);
+    Ok(Value::Object(attr))
+}
+
+fn attr_def_method(
+    heap: &mut Heap,
+    obj: Gc<Object>,
+    name: &str,
+    f: NativeFn,
+    length: u32,
+) -> Result<(), NativeError> {
+    let fun = crate::builtin_string_number::new_native_function(heap, name, f, length)?;
+    heap.define_property_str(obj, name, Property::data(Value::Object(fun)))?;
+    Ok(())
+}
+
+// ---- Attr Node surface ------------------------------------------------------
+//
+// Attr is a Node but not a tree participant: every parent/child/sibling
+// getter answers null/empty, `getRootNode` is the Attr itself, and
+// `nodeValue`/`textContent` delegate to `value`. These live on the
+// dedicated Node-shaped prototype between `Attr.prototype` and
+// `Object.prototype` (see `install_attr`); the Element surface is not
+// inherited.
+
+/// (realm, wrapper, handle) triple resolved from an Attr receiver.
+type AttrReceiver = (Rc<RefCell<WebApis>>, Gc<Object>, u32);
+
+/// Resolve the realm of an Attr receiver and its handle. Attr wrappers
+/// carry no engine `CTX_KEY` (they are not `wrap_node` products), so
+/// `apis_rc` does not apply — the module's own `ATTR_CTX_KEY` is the
+/// realm stamp.
+fn attr_receiver(heap: &Heap, this: Value, method: &str) -> Result<AttrReceiver, NativeError> {
+    let attr = attr_of(heap, this, "Attr", method)?;
+    let ctx = attr_ctx_of(heap, attr)
+        .ok_or_else(|| attr_error("Attr", method, "receiver has no context"))?;
+    let rc = crate::bindings::web_apis(ctx)
+        .ok_or_else(|| attr_error("Attr", method, "context is gone"))?;
+    let handle = attr_hidden_int(heap, attr, ATTR_HANDLE_KEY)
+        .ok_or_else(|| attr_error("Attr", method, "receiver has no handle"))?
+        as u32;
+    Ok((rc, attr, handle))
+}
+
+/// The document wrapper of the Attr's realm (for `ownerDocument`).
+/// Null once the context is torn down: the cached wrapper handle would
+/// otherwise name a freed realm's document (Chrome gives `null`).
+fn attr_document_value(rc: &Rc<RefCell<WebApis>>) -> Value {
+    let g = rc.borrow();
+    if crate::bindings::web_apis(g.context_id()).is_none() {
+        return Value::Null;
+    }
+    g.gc_roots
+        .borrow()
+        .document_wrapper
+        .map_or(Value::Null, Value::Object)
+}
+
+fn n_attr_node_value_get(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let attr = attr_of(heap, this, "Attr", "get nodeValue")?;
+    attr_string(heap, &attr_value_of(heap, attr))
+}
+
+fn n_attr_node_value_set(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    // DOM: `nodeValue` on an Attr is an alias of `value` (both the getter
+    // and the setter delegate, Chrome-verified).
+    n_attr_value_set(heap, this, args)
+}
+
+fn n_attr_owner_document_get(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let (rc, _, _) = attr_receiver(heap, this, "get ownerDocument")?;
+    Ok(attr_document_value(&rc))
+}
+
+fn n_attr_base_uri_get(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let (rc, _, _) = attr_receiver(heap, this, "get baseURI")?;
+    // Same document-level <base href> resolution as nodes; the document
+    // wrapper is a valid receiver for the production getter.
+    let doc = attr_document_value(&rc);
+    n_base_uri_get(heap, doc, &[])
+}
+
+fn n_attr_null_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    // parentNode/parentElement/firstChild/lastChild/previousSibling/
+    // nextSibling: an Attr has no tree relatives (DOM).
+    attr_of(heap, this, "Attr", "get")?;
+    Ok(Value::Null)
+}
+
+fn n_attr_child_nodes_get(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    attr_of(heap, this, "Attr", "get childNodes")?;
+    let arr = heap.new_dense_array()?;
+    Ok(Value::Object(arr))
+}
+
+fn n_attr_has_child_nodes(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    attr_of(heap, this, "Attr", "hasChildNodes")?;
+    Ok(Value::Bool(false))
+}
+
+fn n_attr_has_attributes(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    attr_of(heap, this, "Attr", "hasAttributes")?;
+    Ok(Value::Bool(false))
+}
+
+fn n_attr_is_connected_get(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    // Chrome answers false even for an attached Attr (probed): an Attr
+    // is not "in a document" in the Node.isConnected sense.
+    attr_of(heap, this, "Attr", "get isConnected")?;
+    Ok(Value::Bool(false))
+}
+
+fn n_attr_get_root_node(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    // The Attr is its own root (Chrome-verified), but the options
+    // dictionary still converts exactly like the node path: null /
+    // undefined / objects are accepted, primitives are TypeErrors.
+    attr_of(heap, this, "Attr", "getRootNode")?;
+    match args.first().copied().unwrap_or(Value::Undefined) {
+        Value::Undefined | Value::Null => {}
+        Value::Object(obj) => {
+            let _ = dict_get(heap, obj, "composed")?;
+        }
+        _ => {
+            return Err(err_type(
+                "getRootNode: the provided value is not of type 'GetRootNodeOptions'",
+            ));
+        }
+    }
+    Ok(this)
+}
+
+fn n_attr_contains(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    attr_of(heap, this, "Attr", "contains")?;
+    let other = args.first().copied().unwrap_or(Value::Undefined);
+    Ok(Value::Bool(other == this))
+}
+
+fn n_attr_is_same_node(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    attr_of(heap, this, "Attr", "isSameNode")?;
+    let other = args.first().copied().unwrap_or(Value::Undefined);
+    Ok(Value::Bool(other == this))
+}
+
+fn n_attr_is_equal_node(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let attr = attr_of(heap, this, "Attr", "isEqualNode")?;
+    let other = args.first().copied().unwrap_or(Value::Undefined);
+    if other == this {
+        return Ok(Value::Bool(true));
+    }
+    // DOM: `null` (and absent) compares unequal without throwing; the
+    // nullable Node? argument never goes through the brand check.
+    if matches!(other, Value::Null | Value::Undefined) {
+        return Ok(Value::Bool(false));
+    }
+    let equal = match attr_of(heap, other, "Attr", "isEqualNode") {
+        Ok(o) => {
+            // DOM §4.9.2 compares namespaceURI + prefix + localName +
+            // value. This engine's Attrs are always null-namespace and
+            // null-prefix (the getters are constants), so only localName
+            // and value are live: `x:foo` vs `y:foo` share a localName and
+            // ARE equal here — a documented divergence from Chrome, which
+            // derives the prefix from the qualified name.
+            attr_local_name(&attr_name_of(heap, attr)) == attr_local_name(&attr_name_of(heap, o))
+                && attr_value_of(heap, attr) == attr_value_of(heap, o)
+        }
+        // Non-Attr arguments (and non-objects) are simply not equal.
+        Err(_) => false,
+    };
+    Ok(Value::Bool(equal))
+}
+
+/// Whether `node`'s tree root is the live document node (the
+/// `n_is_connected_get` predicate, reused for the Attr-vs-node
+/// `compareDocumentPosition` matrix).
+fn attr_node_connected(doc: &Document, node: NodeId) -> bool {
+    node_ancestor_chain(doc, node)
+        .last()
+        .copied()
+        .is_some_and(|root| root == doc.root())
+}
+
+/// `compareDocumentPosition` with an Attr receiver (Chrome-probed):
+/// self 0; attached Attr vs its owner 10 (CONTAINS|PRECEDING) and the
+/// owner→Attr direction 20 (FOLLOWING|CONTAINED_BY); anything else is
+/// the disconnected mask 37/35 with the direction implementation-specific
+/// (mint sequence between Attrs, arena order against nodes — the same
+/// stable-order choice `n_compare_document_position` makes).
+fn n_attr_compare_document_position(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let (rc, attr, _) = attr_receiver(heap, this, "compareDocumentPosition")?;
+    let other = args.first().copied().unwrap_or(Value::Undefined);
+    if other == this {
+        return Ok(Value::Int(0));
+    }
+    if let Value::Object(obj) = other
+        && attr_hidden_int(heap, obj, ATTR_BRAND_KEY) == Some(1)
+        && attr_hidden_str(heap, obj, ATTR_NAME_KEY).is_some()
+    {
+        // Attr vs Attr: the only in-tree relation is ownership of the
+        // same live attribute by the same element, which cannot hold
+        // for two distinct wrappers (identity is cached per element).
+        // Chrome-verified: the later-created Attr PRECEDES the earlier
+        // one (implementation-specific direction; pinned 37 / 35).
+        let dir = match (
+            attr_hidden_int(heap, attr, ATTR_SEQ_KEY),
+            attr_hidden_int(heap, obj, ATTR_SEQ_KEY),
+        ) {
+            (Some(a), Some(b)) if a > b => DOCUMENT_POSITION_PRECEDING,
+            _ => DOCUMENT_POSITION_FOLLOWING,
+        };
+        return Ok(Value::Int(
+            (DOCUMENT_POSITION_DISCONNECTED | DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC | dir)
+                as i32,
+        ));
+    }
+    // The argument resolves through the production node-argument path
+    // (document wrapper or NODE_KEY holder); anything else throws.
+    // A non-node argument must throw TypeError even when the receiver is
+    // attached (Chrome order: argument conversion before tree relations).
+    let node_arg = {
+        let g = rc.borrow();
+        compare_position_arg(heap, other, &g)?
+    };
+    let owner = attr_owner_of(heap, attr);
+    if let Some((_, owner_node)) = owner
+        && node_arg == owner_node
+        && attr_is_attached(heap, attr)
+    {
+        return Ok(Value::Int(
+            (DOCUMENT_POSITION_CONTAINS | DOCUMENT_POSITION_PRECEDING) as i32,
+        ));
+    }
+    let dir = match owner {
+        Some((_, owner_node)) => {
+            let doc_rc = rc.borrow().live_document()?;
+            let doc = doc_rc.borrow();
+            let owner_connected = attr_node_connected(&doc, owner_node);
+            let node_connected = attr_node_connected(&doc, node_arg);
+            if owner_connected && node_connected {
+                // Same live tree but no ownership relation: arena order
+                // decides, symmetric with the node implementation.
+                if owner_node.index() < node_arg.index() {
+                    DOCUMENT_POSITION_PRECEDING
+                } else {
+                    DOCUMENT_POSITION_FOLLOWING
+                }
+            } else if owner_connected {
+                DOCUMENT_POSITION_PRECEDING
+            } else {
+                DOCUMENT_POSITION_FOLLOWING
+            }
+        }
+        // Detached Attr: no tree position; the direction bit against a
+        // live node follows the node implementation's stable-order rule.
+        None => DOCUMENT_POSITION_FOLLOWING,
+    };
+    Ok(Value::Int(
+        (DOCUMENT_POSITION_DISCONNECTED | DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC | dir) as i32,
+    ))
+}
+
+fn n_attr_normalize(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    attr_of(heap, this, "Attr", "normalize")?;
+    Ok(Value::Undefined)
+}
+
+/// `Attr.cloneNode()`: a detached Attr with the same name and current
+/// value (DOM: cloning an attribute drops the owner). `deep` is ignored
+/// — an Attr has no children.
+fn n_attr_clone_node(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let (rc, attr, _) = attr_receiver(heap, this, "cloneNode")?;
+    // WebIDL converts `deep` even though an Attr clone ignores it: a
+    // throwing valueOf/valueOf trap must propagate (Chrome parity).
+    if let Some(&deep) = args.first() {
+        let _ = crate::builtin_object_array::to_number(deep)?;
+    }
+    let global = rc
+        .borrow()
+        .gc_roots
+        .borrow()
+        .global
+        .ok_or_else(|| attr_error("Attr", "cloneNode", "context is gone"))?;
+    let ctx = attr_ctx_of(heap, attr)
+        .ok_or_else(|| attr_error("Attr", "cloneNode", "receiver has no context"))?;
+    let name = attr_name_of(heap, attr);
+    let value = attr_value_of(heap, attr);
+    attr_mint(heap, global, ctx, &name, &value, None, None)
+}
+
+fn n_attr_lookup_prefix(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    attr_of(heap, this, "Attr", "lookupPrefix")?;
+    Ok(Value::Null)
+}
+
+fn n_attr_lookup_namespace_uri(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    attr_of(heap, this, "Attr", "lookupNamespaceURI")?;
+    Ok(Value::Null)
+}
+
+fn n_attr_is_default_namespace(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    attr_of(heap, this, "Attr", "isDefaultNamespace")?;
+    Ok(Value::Bool(false))
+}
+
+// ---- Attr EventTarget surface ------------------------------------------------
+
+fn n_attr_add_event_listener(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let (rc, _, handle) = attr_receiver(heap, this, "addEventListener")?;
+    let etype = arg_to_string(
+        &mut *heap,
+        args.first().copied().unwrap_or(Value::Undefined),
+    )?;
+    let listener = args.get(1).copied().unwrap_or(Value::Undefined);
+    // WHATWG DOM steps mirrored from `n_add_event_listener`: a null
+    // callback is a no-op, non-callables throw, an already-aborted
+    // signal skips registration.
+    if matches!(listener, Value::Null | Value::Undefined) {
+        return Ok(Value::Undefined);
+    }
+    require_callable(listener)?;
+    let opts = read_listener_options(heap, args.get(2).copied().unwrap_or(Value::Undefined))?;
+    if signal_aborted(heap, opts.signal)? {
+        return Ok(Value::Undefined);
+    }
+    {
+        let mut g = rc.borrow_mut();
+        let seq = g.next_seq;
+        g.next_seq = seq.wrapping_add(1);
+        // Rust-heap-only: no GC allocation inside these borrows (see
+        // [`GcRoots`]).
+        let mut roots = g.gc_roots.borrow_mut();
+        let entry = roots.attr_listener_bucket(handle, &etype);
+        if !entry
+            .iter()
+            .any(|l| l.capture == opts.capture && l.callback == listener)
+        {
+            entry.push(Listener {
+                capture: opts.capture,
+                callback: listener,
+                seq,
+                once: opts.once,
+                passive: opts.passive,
+                signal: opts.signal,
+            });
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+fn n_attr_remove_event_listener(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let (rc, _, handle) = attr_receiver(heap, this, "removeEventListener")?;
+    let etype = arg_to_string(
+        &mut *heap,
+        args.first().copied().unwrap_or(Value::Undefined),
+    )?;
+    let listener = args.get(1).copied().unwrap_or(Value::Undefined);
+    if matches!(listener, Value::Null | Value::Undefined) {
+        return Ok(Value::Undefined);
+    }
+    let capture =
+        read_listener_options(heap, args.get(2).copied().unwrap_or(Value::Undefined))?.capture;
+    let g = rc.borrow_mut();
+    let mut roots = g.gc_roots.borrow_mut();
+    roots.remove_attr_listener(handle, &etype, capture, listener);
+    Ok(Value::Undefined)
+}
+
+/// `Attr.prototype.dispatchEvent`: an Attr has no propagation path, so
+/// the dispatch is a single at-target step over the Attr's own bucket.
+/// The event wrapper is minted through the production machinery (so
+/// `preventDefault`/`stopImmediatePropagation`/passive semantics all
+/// work) with the Attr stamped as `target`/`currentTarget`.
+fn n_attr_dispatch_event(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let (rc, attr, handle) = attr_receiver(heap, this, "dispatchEvent")?;
+    let arg = args.first().copied().unwrap_or(Value::Undefined);
+    // Same unrooted-argument hazard as `dispatch_event_inner`: hold the
+    // caller value across `event_of`'s script-visible reads.
+    with_temp_root(heap, arg, |heap| {
+        let (event_val, event_handle, event) = {
+            let mut g = rc.borrow_mut();
+            let event = event_of(heap, &g, arg)?;
+            // Publish the Attr target for `wrap_event`'s stamp, then
+            // clear it immediately: only this wrapper carries it.
+            g.attr_dispatch_target = Some(Value::Object(attr));
+            let wrapped = wrap_event(heap, &mut g, event.clone(), false);
+            g.attr_dispatch_target = None;
+            let (event_val, event_handle) = wrapped.map_err(|_| NativeError::OutOfMemory)?;
+            // A re-dispatched wrapper keeps its `trusted` flag and
+            // `timeStamp` (DOM dispatch never resets them).
+            if let Value::Object(o) = arg
+                && let Some(p) = heap.get_property(o, Wtf8::from_str(EVENT_KEY))
+                && let Value::Int(h) = p.value
+                && let Some(old) = g
+                    .event_states
+                    .get(&(h as u32))
+                    .map(|s| (s.trusted, s.time_stamp))
+                && let Some(new) = g.event_states.get_mut(&event_handle)
+            {
+                new.trusted = old.0;
+                new.time_stamp = old.1;
+            }
+            (event_val, event_handle, event)
+        };
+        let prevented =
+            run_attr_event_dispatch(heap, &rc, attr, handle, event_val, event_handle, &event)?;
+        Ok(Value::Bool(!prevented))
+    })
+}
+
+/// At-target-only dispatch core for Attr receivers: the mirror of
+/// [`run_event_dispatch`]'s invoke loop with a one-step plan (an Attr
+/// has no ancestors, so no capture/bubble phases exist).
+fn run_attr_event_dispatch(
+    heap: &mut Heap,
+    rc: &Rc<RefCell<WebApis>>,
+    attr: Gc<Object>,
+    handle: u32,
+    event_val: Value,
+    event_handle: u32,
+    event: &dom::Event,
+) -> Result<bool, NativeError> {
+    let (plan, root_base) = {
+        let mut g = rc.borrow_mut();
+        // DOM dispatch flag: a reentrant dispatch of the same event
+        // object is a no-op returning the current prevented state.
+        if g.event_states
+            .get(&event_handle)
+            .map(|s| s.dispatching)
+            .unwrap_or(false)
+        {
+            return Ok(g
+                .events
+                .get(&event_handle)
+                .map(|e| e.default_prevented)
+                .unwrap_or(false));
+        }
+        if let Some(s) = g.event_states.get_mut(&event_handle) {
+            s.target = None;
+            s.current_target = None;
+            s.attr_target = Some(handle);
+            s.attr_current_target = None;
+            s.phase = PHASE_NONE;
+            // `composedPath()` is `[attr]` during dispatch; the node
+            // path backing is empty (no arena nodes participate).
+            s.path.clear();
+            s.stop_propagation = false;
+            s.stop_propagation_live = false;
+            s.stop_immediate = false;
+            s.stop_immediate_live = false;
+            s.dispatching = true;
+            s.in_passive_listener = false;
+        }
+        let root_base = heap.protect(event_val);
+        // Snapshot the Attr's at-target listeners in registration order
+        // (both capture values fire at target, DOM). Rust-heap-only
+        // under the borrow; the wrapper value is rooted above.
+        let mut plan: Vec<Listener> = Vec::new();
+        {
+            let roots = g.gc_roots.borrow();
+            if let Some(eid) = roots.event_type_id(&event.event_type)
+                && let Some(entries) = roots.attr_listeners.get(&(handle, eid))
+            {
+                plan.extend(entries.iter().cloned());
+                plan.sort_by_key(|l| l.seq);
+            }
+        }
+        (plan, root_base)
+    };
+    let invoker = rc.borrow().invoker.clone();
+    for entry in plan {
+        let stop_immediate = rc
+            .borrow()
+            .event_states
+            .get(&event_handle)
+            .map(|s| s.stop_immediate)
+            .unwrap_or(false);
+        if stop_immediate {
+            break;
+        }
+        if entry.once {
+            // Removed before it runs (DOM "inner invoke"), so a
+            // reentrant dispatch cannot re-enter it.
+            let g = rc.borrow_mut();
+            let mut roots = g.gc_roots.borrow_mut();
+            roots.remove_attr_listener(handle, &event.event_type, entry.capture, entry.callback);
+        }
+        let prev_passive = rc
+            .borrow_mut()
+            .event_states
+            .get_mut(&event_handle)
+            .map(|s| {
+                s.attr_current_target = Some(handle);
+                s.phase = PHASE_AT_TARGET;
+                std::mem::replace(&mut s.in_passive_listener, entry.passive)
+            })
+            .unwrap_or(false);
+        // Listener exceptions are swallowed: DOM report-and-continue.
+        let _ = invoker
+            .borrow()
+            .call(heap, entry.callback, Value::Object(attr), &[event_val]);
+        if let Some(s) = rc.borrow_mut().event_states.get_mut(&event_handle) {
+            s.in_passive_listener = prev_passive;
+        }
+    }
+    // Epilogue mirrors `run_event_dispatch`: `currentTarget` null,
+    // phase NONE, stop flags cleared; `target` (the Attr) persists.
+    if let Some(s) = rc.borrow_mut().event_states.get_mut(&event_handle) {
+        s.current_target = None;
+        s.attr_current_target = None;
+        s.phase = PHASE_NONE;
+        s.path.clear();
+        s.in_passive_listener = false;
+        s.stop_propagation = false;
+        s.stop_propagation_live = false;
+        s.stop_immediate = false;
+        s.stop_immediate_live = false;
+        s.dispatching = false;
+    }
+    let prevented = rc
+        .borrow()
+        .events
+        .get(&event_handle)
+        .map(|e| e.default_prevented)
+        .unwrap_or(false);
+    heap.release_temp(root_base);
+    Ok(prevented)
+}
+/// Install the `Attr` interface object and the Element attribute-node
+/// methods. Chromium has no Document-level attribute-node methods (probed),
+/// so none are installed.
+fn install_attr(
+    heap: &mut Heap,
+    global: Gc<Object>,
+    element_proto: Gc<Object>,
+    doc_obj: Gc<Object>,
+    gc_roots: &Rc<RefCell<GcRoots>>,
+) -> Result<(), NativeError> {
+    // Attr → Node-shaped proto → EventTarget-shaped proto →
+    // Object.prototype (Chrome's chain; the engine has no Node/EventTarget
+    // globals, so these are anonymous prototypes carrying only the members
+    // an Attr needs). The Element surface is deliberately NOT inherited.
+    let object_proto = heap.object_prototype;
+    let mut et_obj = Object::new(ObjectKind::Ordinary);
+    if let Some(op) = object_proto {
+        et_obj.prototype = Value::Object(op);
+    }
+    let et_proto = heap.alloc_object(et_obj)?;
+    let node_proto = with_temp_root(heap, Value::Object(et_proto), |heap| {
+        attr_def_method(
+            heap,
+            et_proto,
+            "addEventListener",
+            n_attr_add_event_listener,
+            2,
+        )?;
+        attr_def_method(
+            heap,
+            et_proto,
+            "removeEventListener",
+            n_attr_remove_event_listener,
+            2,
+        )?;
+        attr_def_method(heap, et_proto, "dispatchEvent", n_attr_dispatch_event, 1)?;
+        let mut node_obj = Object::new(ObjectKind::Ordinary);
+        node_obj.prototype = Value::Object(et_proto);
+        let node_proto = heap.alloc_object(node_obj)?;
+        with_temp_root(heap, Value::Object(node_proto), |heap| {
+            def_accessor(
+                heap,
+                node_proto,
+                "nodeType",
+                n_attr_node_type_get,
+                n_readonly_set,
+            )?;
+            def_accessor(
+                heap,
+                node_proto,
+                "nodeName",
+                n_attr_node_name_get,
+                n_readonly_set,
+            )?;
+            def_accessor(
+                heap,
+                node_proto,
+                "nodeValue",
+                n_attr_node_value_get,
+                n_attr_node_value_set,
+            )?;
+            def_accessor(
+                heap,
+                node_proto,
+                "textContent",
+                n_attr_node_value_get,
+                n_attr_node_value_set,
+            )?;
+            def_accessor(
+                heap,
+                node_proto,
+                "ownerDocument",
+                n_attr_owner_document_get,
+                n_readonly_set,
+            )?;
+            def_accessor(
+                heap,
+                node_proto,
+                "baseURI",
+                n_attr_base_uri_get,
+                n_readonly_set,
+            )?;
+            for name in [
+                "parentNode",
+                "parentElement",
+                "firstChild",
+                "lastChild",
+                "previousSibling",
+                "nextSibling",
+            ] {
+                def_accessor(heap, node_proto, name, n_attr_null_get, n_readonly_set)?;
+            }
+            def_accessor(
+                heap,
+                node_proto,
+                "childNodes",
+                n_attr_child_nodes_get,
+                n_readonly_set,
+            )?;
+            def_accessor(
+                heap,
+                node_proto,
+                "isConnected",
+                n_attr_is_connected_get,
+                n_readonly_set,
+            )?;
+            attr_def_method(heap, node_proto, "hasChildNodes", n_attr_has_child_nodes, 0)?;
+            attr_def_method(heap, node_proto, "hasAttributes", n_attr_has_attributes, 0)?;
+            attr_def_method(heap, node_proto, "getRootNode", n_attr_get_root_node, 0)?;
+            attr_def_method(heap, node_proto, "contains", n_attr_contains, 1)?;
+            attr_def_method(heap, node_proto, "isSameNode", n_attr_is_same_node, 1)?;
+            attr_def_method(heap, node_proto, "isEqualNode", n_attr_is_equal_node, 1)?;
+            attr_def_method(
+                heap,
+                node_proto,
+                "compareDocumentPosition",
+                n_attr_compare_document_position,
+                1,
+            )?;
+            attr_def_method(heap, node_proto, "normalize", n_attr_normalize, 0)?;
+            attr_def_method(heap, node_proto, "cloneNode", n_attr_clone_node, 0)?;
+            attr_def_method(heap, node_proto, "lookupPrefix", n_attr_lookup_prefix, 1)?;
+            attr_def_method(
+                heap,
+                node_proto,
+                "lookupNamespaceURI",
+                n_attr_lookup_namespace_uri,
+                1,
+            )?;
+            attr_def_method(
+                heap,
+                node_proto,
+                "isDefaultNamespace",
+                n_attr_is_default_namespace,
+                1,
+            )?;
+            Ok::<Gc<Object>, NativeError>(node_proto)
+        })
+    })?;
+    let mut proto_obj = Object::new(ObjectKind::Ordinary);
+    proto_obj.prototype = Value::Object(node_proto);
+    let proto = heap.alloc_object(proto_obj)?;
+    with_temp_root(heap, Value::Object(proto), |heap| {
+        def_accessor(heap, proto, "name", n_attr_name_get, n_readonly_set)?;
+        def_accessor(heap, proto, "value", n_attr_value_get, n_attr_value_set)?;
+        def_accessor(
+            heap,
+            proto,
+            "localName",
+            n_attr_local_name_get,
+            n_readonly_set,
+        )?;
+        def_accessor(
+            heap,
+            proto,
+            "namespaceURI",
+            n_attr_namespace_uri_get,
+            n_readonly_set,
+        )?;
+        def_accessor(heap, proto, "prefix", n_attr_prefix_get, n_readonly_set)?;
+        def_accessor(
+            heap,
+            proto,
+            "specified",
+            n_attr_specified_get,
+            n_readonly_set,
+        )?;
+        let tag = heap.well_known_symbol(WellKnown::ToStringTag)?;
+        let tag_str = heap.alloc_str("Attr")?;
+        heap.define_property_key(
+            proto,
+            PropKey::Symbol(tag),
+            Property {
+                value: Value::Str(tag_str),
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        )?;
+        def_accessor(
+            heap,
+            proto,
+            "ownerElement",
+            n_attr_owner_element_get,
+            n_readonly_set,
+        )?;
+        let ctor = crate::builtin_string_number::new_native_function(heap, "Attr", n_attr_ctor, 0)?;
+        // `Attr` is WebIDL-non-constructible, but mark it so `new Attr()`
+        // reaches the body's "Illegal constructor" TypeError (Chrome's
+        // message) rather than the VM's generic "not a constructor".
+        heap.mark_native_constructor(n_attr_ctor);
+        with_temp_root(heap, Value::Object(ctor), |heap| {
+            heap.define_property_str(ctor, "prototype", Property::data(Value::Object(proto)))?;
+            heap.define_property_str(
+                proto,
+                "constructor",
+                Property {
+                    value: Value::Object(ctor),
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            )?;
+            heap.define_property_str(
+                global,
+                "Attr",
+                Property {
+                    value: Value::Object(ctor),
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            )?;
+            // Keep the anonymous Node/EventTarget prototypes alive for
+            // the realm's lifetime (they are only reachable through the
+            // Attr prototype chain today, but the trace keeps them
+            // rooted even if a page rewrites `Attr.prototype`'s chain).
+            {
+                let mut roots = gc_roots.borrow_mut();
+                roots.attr_proto = Some(proto);
+                roots.attr_node_proto = Some(node_proto);
+                roots.attr_et_proto = Some(et_proto);
+            }
+            attr_def_method(heap, doc_obj, "createAttribute", n_create_attribute, 1)?;
+            for (name, f, len) in [
+                ("getAttributeNode", n_get_attribute_node as NativeFn, 1),
+                ("setAttributeNode", n_set_attribute_node, 1),
+                ("removeAttributeNode", n_remove_attribute_node, 1),
+            ] {
+                attr_def_method(heap, element_proto, name, f, len)?;
+            }
+            Ok::<(), NativeError>(())
+        })
+    })
+}
+
 fn n_create_element(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
     let rc = apis_rc(heap, this)?;
     let tag = arg_to_string(
@@ -14779,9 +16604,9 @@ fn n_set_attribute(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value
         args.first().copied().unwrap_or(Value::Undefined),
     )?;
     let value = arg_to_string(&mut *heap, args.get(1).copied().unwrap_or(Value::Undefined))?;
-    // `Document::set_attribute` is a silent no-op on non-elements, matching
-    // the DOM API's contract as bound here.
-    rc.borrow_mut()
+    // Attached Attr wrappers read from the live DOM. Detach snapshots the
+    // value before removal, so no cache update is needed here.
+    rc.borrow()
         .live_document()?
         .borrow_mut()
         .set_attribute(node, &name, &value);
@@ -14798,10 +16623,11 @@ fn n_remove_attribute(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Va
         &mut *heap,
         args.first().copied().unwrap_or(Value::Undefined),
     )?;
-    rc.borrow_mut()
-        .live_document()?
-        .borrow_mut()
-        .remove_attribute(node, &name);
+    let doc = rc.borrow().live_document()?;
+    // Freeze a cached Attr's live value before the DOM removes the pair.
+    let key = attr_cache_key(&doc.borrow(), node, &name);
+    attr_on_attribute_removed(heap, this, &key);
+    doc.borrow_mut().remove_attribute(node, &name);
     Ok(Value::Undefined)
 }
 
@@ -17937,6 +19763,10 @@ fn run_event_dispatch(
         if let Some(s) = g.event_states.get_mut(&event_handle) {
             s.target = Some(target);
             s.current_target = None;
+            // A wrapper re-dispatched on a node after an Attr dispatch
+            // must not keep the stale Attr target (and vice versa).
+            s.attr_target = None;
+            s.attr_current_target = None;
             s.phase = PHASE_NONE;
             s.stop_propagation = initial_stop_propagation;
             // The seed is not a live listener call: an inline
@@ -18087,6 +19917,7 @@ fn run_event_dispatch(
     // dispatch ends.
     if let Some(s) = rc.borrow_mut().event_states.get_mut(&event_handle) {
         s.current_target = None;
+        s.attr_current_target = None;
         s.phase = PHASE_NONE;
         s.path.clear();
         s.in_passive_listener = false;
@@ -65303,5 +67134,457 @@ mod float_cluster_regression_tests {
               document.getElementById('plain').getRootNode.name].join('|');",
         );
         assert_eq!(out, "function|1|getRootNode");
+    }
+
+    fn snap_page_vm(html: &str) -> (Vm, u32, Rc<RefCell<Document>>) {
+        let mut vm = Vm::new();
+        let (doc, _) = Document::parse_html(html.as_bytes());
+        let doc = Rc::new(RefCell::new(doc));
+        let base = bowser_url::parse("http://example.com/", None).unwrap();
+        let ctx = vm
+            .install_page_web_apis(doc.clone(), base, "BowserTest/1.0")
+            .expect("production install");
+        (vm, ctx, doc)
+    }
+
+    fn eval_str(vm: &mut Vm, expr: &str) -> String {
+        let script = format!("String({expr})");
+        match vm.eval(&script) {
+            Ok(Value::Str(s)) => s.as_wtf8().to_string(),
+            Ok(v) => panic!("expected string, got {v:?}"),
+            Err(e) => panic!("eval failed: {e:?}"),
+        }
+    }
+
+    fn snap_eval_err(vm: &mut Vm, expr: &str) -> bool {
+        vm.eval(expr).is_err()
+    }
+
+    #[test]
+    fn attr_interface_and_method_shapes() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body><div id='d'></div></body></html>");
+        assert_eq!(eval_str(&mut vm, "typeof Attr"), "function");
+        assert_eq!(eval_str(&mut vm, "Attr.length"), "0");
+        assert_eq!(eval_str(&mut vm, "document.createAttribute.length"), "1");
+        assert_eq!(
+            eval_str(
+                &mut vm,
+                "Object.getOwnPropertyDescriptor(Attr.prototype,'name').get !== undefined"
+            ),
+            "true"
+        );
+        let out = eval_str(
+            &mut vm,
+            "(function(){var a=document.createAttribute('title');a.value='v';return [a.localName,a.namespaceURI===null,a.prefix===null,Object.prototype.toString.call(a),Object.getOwnPropertyNames(a).filter(function(k){return k.charCodeAt(0)!==0;}).length].join('|');})()",
+        );
+        assert_eq!(out, "title|true|true|[object Attr]|0");
+        assert_eq!(
+            eval_str(
+                &mut vm,
+                "Object.getOwnPropertyDescriptor(Element.prototype,'setAttributeNode').value.name"
+            ),
+            "setAttributeNode"
+        );
+        assert!(snap_eval_err(&mut vm, "new Attr()"));
+    }
+
+    #[test]
+    fn attribute_names_are_ascii_lowercased_in_html_documents() {
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><div id='d' TITLE='x'></div></body></html>");
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('d');var a=document.createAttribute('TiTle');a.value='y';el.setAttributeNode(a);return [a.name,el.getAttributeNode('TITLE')===a,el.getAttribute('title'),document.createAttribute('x:y').name].join('|');})()",
+        );
+        assert_eq!(out, "title|true|y|x:y");
+    }
+
+    #[test]
+    fn create_attribute_and_set_get_node() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body><div id='d'></div></body></html>");
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('d');var a=document.createAttribute('title');a.value='hi';var r=el.setAttributeNode(a);return [a.name,a.value,a.nodeType,a.specified,a.ownerElement===el,el.getAttribute('title'),r===null,el.getAttributeNode('title')===a].join('|');})()",
+        );
+        assert_eq!(out, "title|hi|2|true|true|hi|true|true");
+    }
+
+    #[test]
+    fn attached_attr_reflects_live_dom_mutations() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body><div id='d'></div></body></html>");
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('d');var a=document.createAttribute('title');a.value='one';el.setAttributeNode(a);el.setAttribute('title','two');return [a.value,el.getAttributeNode('title').value,a.ownerElement===el].join('|');})()",
+        );
+        assert_eq!(out, "two|two|true");
+    }
+
+    #[test]
+    fn set_attribute_node_returns_and_detaches_old_attr() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body><div id='d'></div></body></html>");
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('d');var a=document.createAttribute('title');a.value='one';var first=el.setAttributeNode(a);var b=document.createAttribute('title');b.value='two';var old=el.setAttributeNode(b);return [old===a,old.value,old.ownerElement===null,first===null,el.getAttribute('title'),b.ownerElement===el].join('|');})()",
+        );
+        assert_eq!(out, "true|one|true|true|two|true");
+    }
+
+    #[test]
+    fn remove_attribute_node_detaches_and_returns_attr() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body><div id='d'></div></body></html>");
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('d');var a=document.createAttribute('title');a.value='x';el.setAttributeNode(a);var r=el.removeAttributeNode(a);return [r===a,el.hasAttribute('title'),a.ownerElement===null,a.value,el.getAttributeNode('title')===null].join('|');})()",
+        );
+        assert_eq!(out, "true|false|true|x|true");
+    }
+
+    #[test]
+    fn attribute_node_validation() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body><div id='d'></div></body></html>");
+        assert!(snap_eval_err(
+            &mut vm,
+            "document.createAttribute('bad name')"
+        ));
+        assert!(snap_eval_err(&mut vm, "document.createAttribute('')"));
+        assert!(snap_eval_err(&mut vm, "document.createAttribute()"));
+        assert!(snap_eval_err(
+            &mut vm,
+            "document.getElementById('d').setAttributeNode({})"
+        ));
+        assert!(snap_eval_err(
+            &mut vm,
+            "document.getElementById('d').removeAttributeNode(document.createAttribute('nope'))"
+        ));
+        assert!(snap_eval_err(
+            &mut vm,
+            "(function(){var d=document.createElement('div'),s=document.createElement('span'),a=document.createAttribute('x');d.setAttributeNode(a);s.setAttributeNode(a);})()"
+        ));
+    }
+
+    #[test]
+    fn document_has_no_attribute_node_methods() {
+        // Chrome: get/setAttributeNode/removeAttributeNode live on Element
+        // only — the Document interface does not implement them. The doc
+        // wrapper must not inherit the Element-prototype copies either.
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body><div id='d'></div></body></html>");
+        let out = eval_str(
+            &mut vm,
+            "[typeof document.getAttributeNode,typeof document.setAttributeNode,typeof document.removeAttributeNode].join('|')",
+        );
+        assert_eq!(out, "undefined|undefined|undefined");
+    }
+
+    #[test]
+    fn attr_prototype_chain_and_node_surface() {
+        // Attr.prototype own names are exactly the Attr interface; Node
+        // members live one level up on the anonymous Node prototype, and
+        // Attr never inherits the Element surface.
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><div id='d' lang='en'></div></body></html>");
+        let out = eval_str(
+            &mut vm,
+            "(function(){var own=Object.getOwnPropertyNames(Attr.prototype).filter(function(k){return typeof Object.getOwnPropertyDescriptor(Attr.prototype,k).get==='function'||typeof Object.getOwnPropertyDescriptor(Attr.prototype,k).value!=='undefined';});var p=Object.getPrototypeOf(Attr.prototype);var ep=Object.getPrototypeOf(p);return [own.sort().join(','),typeof Object.getOwnPropertyDescriptor(p,'nodeType').get==='function',typeof ep.addEventListener,Object.getPrototypeOf(ep)===Object.prototype].join('|');})()",
+        );
+        // own getters+constructor on Attr.prototype; Node proto has
+        // nodeType accessor; EventTarget proto has addEventListener;
+        // chain terminates at Object.prototype.
+        assert_eq!(
+            out,
+            "constructor,localName,name,namespaceURI,ownerElement,prefix,specified,value|true|function|true"
+        );
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('d');var a=el.getAttributeNode('lang');return [a.nodeType,a.nodeName,a.isConnected,a.hasChildNodes(),a.hasAttributes(),a.childNodes.length,a.parentNode===null,a.parentElement===null,a.firstChild===null,a.lastChild===null,a.previousSibling===null,a.nextSibling===null,a.ownerDocument===document,a.getRootNode()===a,typeof a.getAttribute,typeof a.querySelector,a instanceof Attr,a instanceof Element].join('|');})()",
+        );
+        assert_eq!(
+            out,
+            "2|lang|false|false|false|0|true|true|true|true|true|true|true|true|undefined|undefined|true|false"
+        );
+        // nodeName/name are aliases; nodeValue/textContent mirror value
+        // and write through to the element's attribute.
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('d');var a=el.getAttributeNode('lang');a.nodeValue='fr';var v1=el.getAttribute('lang');a.textContent='de';var v2=el.getAttribute('lang');return [a.nodeValue,a.textContent,a.value,v1,v2].join('|');})()",
+        );
+        assert_eq!(out, "de|de|de|fr|de");
+        // Detached Attr still reports its ownerDocument.
+        let out = eval_str(
+            &mut vm,
+            "(function(){var a=document.createAttribute('x');return [a.ownerDocument===document,a.baseURI===document.baseURI].join('|');})()",
+        );
+        assert_eq!(out, "true|true");
+        // Attr has no append surface (Node-only interface).
+        assert!(snap_eval_err(
+            &mut vm,
+            "document.createAttribute('x').appendChild(document.createTextNode('y'))"
+        ));
+    }
+
+    #[test]
+    fn attr_compare_document_position_matrix() {
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><div id='d' lang='en'></div></body></html>");
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('d');var a=el.getAttributeNode('lang');var b=document.createAttribute('zzz');var c=document.createAttribute('aaa');return [a.compareDocumentPosition(a),a.compareDocumentPosition(el),el.compareDocumentPosition(a),a.compareDocumentPosition(b),b.compareDocumentPosition(a)].join('|');})()",
+        );
+        // self 0; attr→owner CONTAINS|PRECEDING=10; owner→attr
+        // CONTAINED_BY|FOLLOWING=20; detached pairs are
+        // DISCONNECTED|IMPLEMENTATION_SPECIFIC plus an order bit (the
+        // later-created attr PRECEDES: 37 / 35, Chrome-verified).
+        assert_eq!(out, "0|10|20|37|35");
+        assert_eq!(
+            eval_str(
+                &mut vm,
+                "(function(){var a=document.createAttribute('x');return a.contains(a)+'|'+a.contains(document.body)+'|'+a.isSameNode(a)+'|'+a.isEqualNode(a);})()"
+            ),
+            "true|false|true|true"
+        );
+        // isEqualNode compares name+value; normalize is a no-op.
+        assert_eq!(
+            eval_str(
+                &mut vm,
+                "(function(){var a=document.createAttribute('x');a.value='1';var b=document.createAttribute('x');b.value='1';var c=document.createAttribute('x');c.value='2';a.normalize();return [a.isEqualNode(b),a.isEqualNode(c),a.isEqualNode(document.body)].join('|');})()"
+            ),
+            "true|false|false"
+        );
+    }
+
+    #[test]
+    fn attr_clone_node_is_detached_copy() {
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><div id='d' lang='en'></div></body></html>");
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('d');var a=el.getAttributeNode('lang');var c=a.cloneNode(true);return [c===a,c.name,c.value,c.ownerElement===null,el.getAttributeNode('lang')===a].join('|');})()",
+        );
+        assert_eq!(out, "false|lang|en|true|true");
+    }
+
+    #[test]
+    fn attr_get_root_node_options_convert() {
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><div id='d' lang='en'></div></body></html>");
+        let out = eval_str(
+            &mut vm,
+            "(function(){var a=document.getElementById('d').getAttributeNode('lang');return [a.getRootNode()===a,a.getRootNode({composed:true})===a,a.getRootNode(null)===a,a.getRootNode(undefined)===a].join('|');})()",
+        );
+        assert_eq!(out, "true|true|true|true");
+        assert!(snap_eval_err(
+            &mut vm,
+            "document.createAttribute('x').getRootNode(1)"
+        ));
+    }
+
+    #[test]
+    fn attr_dispatch_event_non_bubbling_no_repropagation() {
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><div id='d' lang='en'></div></body></html>");
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('d');var a=el.getAttributeNode('lang');var log=[];el.addEventListener('ping',function(){log.push('el');});a.addEventListener('ping',function(e){log.push('a:'+e.target.nodeType+':'+(e.currentTarget===a));});var r=a.dispatchEvent(new Event('ping',{bubbles:true}));log.push('ret:'+r);return log.join(',');})()",
+        );
+        // Attr is not in any tree: no capture/bubble to the owner element
+        // even for bubbles:true (DOM: the dispatch path is [attr] only).
+        assert_eq!(out, "a:2:true,ret:true");
+        assert!(snap_eval_err(
+            &mut vm,
+            "document.getElementById('d').getAttributeNode('lang').dispatchEvent({})"
+        ));
+        // Re-dispatch from a listener mints a fresh handle, matching the
+        // production element path (pinned by
+        // `redispatch_fresh_handle_keeps_outer_stop_flags`); the inner
+        // dispatch runs. Guarded against unbounded recursion here.
+        let out = eval_str(
+            &mut vm,
+            "(function(){var a=document.getElementById('d').getAttributeNode('lang');var ev=new Event('x');var n=0;var err='none';a.addEventListener('x',function(){n++;if(n<2){try{a.dispatchEvent(ev);}catch(e){err=e.name;}}});a.dispatchEvent(ev);return n+'|'+err;})()",
+        );
+        assert_eq!(out, "2|none");
+    }
+
+    #[test]
+    fn attr_dispatch_event_targets_the_attr_only() {
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><div id='d' lang='en'></div></body></html>");
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('d');var a=el.getAttributeNode('lang');var log=[];var elHits=0;el.addEventListener('ping',function(){elHits++;});a.addEventListener('ping',function(e){log.push(e.target===a,e.currentTarget===a,e.eventPhase,e.type,e.bubbles);});var ev=new Event('ping');var ret=a.dispatchEvent(ev);return [ret,elHits,log.join(',')].join('|');})()",
+        );
+        // Attr listeners fire at-target only; nothing reaches the owner
+        // element even for a bubbling event type name.
+        assert_eq!(out, "true|0|true,true,2,ping,false");
+        // stopImmediatePropagation / once / removeEventListener behave
+        // like the element path.
+        let out = eval_str(
+            &mut vm,
+            "(function(){var a=document.createAttribute('x');var hits=0;var f=function(){hits++;};a.addEventListener('go',f,{once:true});a.dispatchEvent(new Event('go'));a.dispatchEvent(new Event('go'));a.addEventListener('go',f);a.removeEventListener('go',f);a.dispatchEvent(new Event('go'));return String(hits);})()",
+        );
+        assert_eq!(out, "1");
+        // preventDefault flips dispatchEvent's return for cancelable events.
+        let out = eval_str(
+            &mut vm,
+            "(function(){var a=document.createAttribute('x');a.addEventListener('c',function(e){e.preventDefault();});return [a.dispatchEvent(new Event('c',{cancelable:true})),a.dispatchEvent(new Event('c'))].join('|');})()",
+        );
+        assert_eq!(out, "false|true");
+        // composedPath during dispatch is [attr]; empty afterwards.
+        let out = eval_str(
+            &mut vm,
+            "(function(){var a=document.createAttribute('x');var seen=null;var ev=new Event('p');a.addEventListener('p',function(e){seen=e.composedPath();});a.dispatchEvent(ev);return [seen.length===1,seen[0]===a,ev.composedPath().length].join('|');})()",
+        );
+        assert_eq!(out, "true|true|0");
+        // A detached Attr dispatches too (listeners are its own).
+        assert!(snap_eval_err(
+            &mut vm,
+            "document.createAttribute('x').dispatchEvent({})"
+        ));
+    }
+
+    #[test]
+    fn attr_remove_and_toggle_detach_cached_node() {
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><div id='d' lang='en'></div></body></html>");
+        // removeAttribute detaches the cached Attr: ownerElement null,
+        // value frozen, and a fresh getAttributeNode mints a new node.
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('d');var a=el.getAttributeNode('lang');el.removeAttribute('lang');el.setAttribute('lang','fr');var b=el.getAttributeNode('lang');return [a.ownerElement===null,a.value,b!==a,b.value,b.ownerElement===el].join('|');})()",
+        );
+        assert_eq!(out, "true|en|true|fr|true");
+        // toggleAttribute's off-branch detaches identically.
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('d');var a=el.getAttributeNode('lang');el.toggleAttribute('lang');var b=el.getAttributeNode('lang');return [a.ownerElement===null,el.hasAttribute('lang'),b!==null,b===a].join('|');})()",
+        );
+        assert_eq!(out, "true|false|false|false");
+        // setAttribute keeps identity and the live value (no detach).
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('d');el.setAttribute('lang','x');var a=el.getAttributeNode('lang');el.setAttribute('lang','es');return [el.getAttributeNode('lang')===a,a.value].join('|');})()",
+        );
+        assert_eq!(out, "true|es");
+    }
+
+    #[test]
+    fn attr_mint_survives_collection_between_slot_allocs() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body><div id='d'></div></body></html>");
+        // Every allocation collects: the fresh Attr object must stay
+        // rooted across the >15-byte name/value slot allocations.
+        vm.heap_mut().set_gc_threshold(1);
+        let out = eval_str(
+            &mut vm,
+            "(function(){var a=document.createAttribute('data-some-long-attribute-name');a.value='a value that is definitely longer than fifteen bytes';var el=document.getElementById('d');el.setAttributeNode(a);return [a.name,a.value,el.getAttribute(a.name)===a.value,a.ownerElement===el].join('|');})()",
+        );
+        assert_eq!(
+            out,
+            "data-some-long-attribute-name|a value that is definitely longer than fifteen bytes|true|true"
+        );
+        // getAttributeNode's mint path is stressed too.
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('d');el.setAttribute('data-another-long-attribute-name','v');var a=el.getAttributeNode('data-another-long-attribute-name');return [a.name,a.value,el.getAttributeNode('data-another-long-attribute-name')===a].join('|');})()",
+        );
+        assert_eq!(out, "data-another-long-attribute-name|v|true");
+    }
+
+    #[test]
+    fn attr_listener_storage_survives_gc_and_teardown() {
+        let (mut vm, ctx, _doc) =
+            snap_page_vm("<html><body><div id='d' lang='en'></div></body></html>");
+        // Park a listener on an attached Attr, force a collection with
+        // the wrapper reachable only through the element's hidden cache,
+        // then dispatch through a page script.
+        eval_str(
+            &mut vm,
+            "(function(){globalThis.hits=0;globalThis.el=document.getElementById('d');globalThis.el.getAttributeNode('lang').addEventListener('gc',function(){globalThis.hits++;});})()",
+        );
+        vm.heap_mut().collect();
+        assert_eq!(
+            eval_str(
+                &mut vm,
+                "(function(){globalThis.el.getAttributeNode('LANG').dispatchEvent(new Event('gc'));return globalThis.hits;})()"
+            ),
+            "1"
+        );
+        // Teardown drops the listener buckets and wrapper cache.
+        crate::bindings::remove_context(crate::bindings::ContextId(ctx));
+        let rc = crate::bindings::web_apis(crate::bindings::ContextId(ctx));
+        assert!(rc.is_none());
+    }
+
+    #[test]
+    fn attr_foreign_case_is_preserved_through_live_mutation() {
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><svg id='s' viewBox='0 0 10 10'></svg></body></html>");
+        // Foreign-namespace attributes are case-sensitive: the name as
+        // written must reach Document::set_attribute (QA P1-1: canonicalizing
+        // before the DOM call made getAttributeNode('viewBox') look stale).
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('s');var a=el.getAttributeNode('viewBox');if(!a)return 'missing';el.setAttribute('viewBox','1 2 3 4');var b=el.getAttributeNode('viewBox');return [a.name,a.value,el.getAttribute('viewBox'),b===a].join('|');})()",
+        );
+        assert_eq!(out, "viewBox|1 2 3 4|1 2 3 4|true");
+        let out = eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('s');var a=el.getAttributeNode('viewBox');el.removeAttribute('viewBox');el.setAttribute('viewBox','5 6 7 8');var b=el.getAttributeNode('viewBox');return [a.ownerElement===null,a.value,b!==a,b.value].join('|');})()",
+        );
+        assert_eq!(out, "true|1 2 3 4|true|5 6 7 8");
+    }
+
+    #[test]
+    fn attr_foreign_case_distinguishes_wrappers_when_mutating_and_removing() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body><svg id='s'></svg></body></html>");
+        let out = eval_str(
+            &mut vm,
+            r#"(function(){
+                var el = document.getElementById('s');
+                el.setAttribute('viewbox', 'lower');
+                var lower = el.getAttributeNode('viewbox');
+                var missing = el.getAttributeNode('viewBox') === null;
+                el.removeAttribute('viewBox');
+                var untouched = el.getAttributeNode('viewbox') === lower;
+                el.setAttribute('viewBox', 'upper');
+                var upper = el.getAttributeNode('viewBox');
+                el.setAttribute('viewBox', 'updated');
+                var live = upper.value === 'updated' && lower.value === 'lower';
+                var distinct = upper !== lower && el.getAttributeNode('viewBox') === upper;
+                el.toggleAttribute('viewBox', false);
+                return [missing, untouched, live, distinct,
+                    upper.ownerElement === null, upper.value,
+                    el.getAttributeNode('viewBox') === null,
+                    lower.ownerElement === el, el.getAttributeNode('viewbox') === lower
+                ].join('|');
+            })()"#,
+        );
+        assert_eq!(out, "true|true|true|true|true|updated|true|true|true");
+    }
+    #[test]
+    fn attr_event_target_is_a_strong_wrapper_reference() {
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><div id='d' lang='en'></div></body></html>");
+        // Keep only the dispatched event reachable: the Attr wrapper is
+        // held by the event's hidden stamp, not by GcRoots::attr_wrappers
+        // (which is weak and evicted after the attribute is removed).
+        eval_str(
+            &mut vm,
+            "(function(){var el=document.getElementById('d');el.getAttributeNode('lang').addEventListener('p',function(e){globalThis.ev=e;});el.getAttributeNode('lang').dispatchEvent(new Event('p'));el.removeAttribute('lang');})()",
+        );
+        vm.heap_mut().collect();
+        let out = eval_str(
+            &mut vm,
+            "[globalThis.ev.target.name,globalThis.ev.target.value,globalThis.ev.target.ownerElement===null,globalThis.ev.composedPath().length].join('|')",
+        );
+        assert_eq!(out, "lang|en|true|0");
+    }
+
+    #[test]
+    fn attr_get_root_node_checks_receiver_before_options() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body></body></html>");
+        let err = format!(
+            "{:?}",
+            vm.eval("Object.getPrototypeOf(document.createAttribute('x')).getRootNode.call({},1)")
+                .unwrap_err()
+        );
+        assert!(err.contains("parameter 1 is not of type 'Attr'"), "{err}");
     }
 }
