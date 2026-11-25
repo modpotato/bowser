@@ -58,7 +58,8 @@ use std::collections::HashMap;
 use bowser_url::{Url, base64_decode, base64_encode, parse};
 
 use crate::bindings::with_temp_root;
-use crate::builtin_object_array::call_function;
+use crate::builtin_object_array::{call_function, to_string_js_str};
+use crate::builtin_string_number::new_native_function;
 use crate::gc::{AllocError, Gc, Heap};
 use crate::value::{NativeError, NativeFn, Object, ObjectKind, Property, Value};
 use crate::wtf8::Wtf8;
@@ -131,7 +132,22 @@ pub fn install_url(
             Ok::<(), crate::bindings::ApiError>(())
         })?;
         def(heap, url_ctor, "prototype", Value::Object(url_proto))?;
-        def_native(heap, url_ctor, "canParse", url_can_parse)?;
+        // Chrome exposes `canParse` as an enumerable, writable static with
+        // `name: "canParse"` and `length: 1`; `def_native`'s bare native
+        // function has neither. Build it explicitly and overwrite the
+        // descriptor to match.
+        let can_parse = new_native_function(heap, "canParse", url_can_parse, 1)
+            .map_err(|_| crate::bindings::ApiError::OutOfMemory)?;
+        heap.define_property_str(
+            url_ctor,
+            "canParse",
+            Property {
+                value: Value::Object(can_parse),
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            },
+        )?;
         def(heap, global, "URL", Value::Object(url_ctor))?;
         Ok::<(), crate::bindings::ApiError>(())
     })?;
@@ -381,20 +397,34 @@ fn url_to_string(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value,
     Ok(str_val(heap, &url.serialize())?)
 }
 
+/// WebIDL `USVString` conversion. Unlike the internal `to_js_string`
+/// helper used by the URL components, this applies `ToString` to objects;
+/// `URL.canParse` accepts e.g. `{ toString: () => "https://a.test" }`.
+fn to_usv_string(heap: &mut Heap, v: Value) -> Result<String, NativeError> {
+    let s = to_string_js_str(heap, v)?;
+    Ok(s.as_wtf8().to_utf8_lossy().into_owned())
+}
+
 fn url_can_parse(heap: &mut Heap, _this: Value, args: &[Value]) -> Result<Value, NativeError> {
     let input = match args.first() {
-        Some(v) => to_js_string(heap, *v)?,
-        None => return Err(type_err("URL.canParse: at least 1 argument required")),
+        Some(v) => to_usv_string(heap, *v)?,
+        None => {
+            return Err(type_err(
+                "URL.canParse: 1 argument required, but only 0 present",
+            ));
+        }
     };
+    // Unlike `new URL(input)`, `URL.canParse` has no implicit API base URL.
+    // An explicit (non-null) base is converted the same way as the input.
     let base: Option<Url> = match args.get(1) {
         Some(v) if !v.is_undefined() && !v.is_null() => {
-            let s = to_js_string(heap, *v)?;
+            let s = to_usv_string(heap, *v)?;
             match parse(&s, None) {
                 Ok(b) => Some(b),
                 Err(_) => return Ok(Value::Bool(false)),
             }
         }
-        _ => install_base(heap),
+        _ => None,
     };
     Ok(Value::Bool(parse(&input, base.as_ref()).is_ok()))
 }
@@ -1361,6 +1391,65 @@ mod tests {
             cp(&mut heap, Value::Undefined, &[rel_arg, base_arg]).unwrap(),
             Value::Bool(true)
         );
+    }
+
+    #[test]
+    fn url_can_parse_shape_and_conversion() {
+        let (mut heap, global) = setup();
+        let ctor = match heap
+            .get_property(global, Wtf8::from_str("URL"))
+            .unwrap()
+            .value
+        {
+            Value::Object(o) => o,
+            v => panic!("URL missing: {v:?}"),
+        };
+        let can_parse = match prop(&heap, ctor, "canParse") {
+            Value::Object(o) => o,
+            v => panic!("canParse missing: {v:?}"),
+        };
+        assert_eq!(prop_str(&heap, can_parse, "name"), "canParse");
+        assert!(matches!(prop(&heap, can_parse, "length"), Value::Int(1)));
+        let cp = native_fn(&heap, ctor, "canParse");
+        // No implicit document base: `canParse` is stricter than `new URL`.
+        let x = arg(&mut heap, "/x");
+        assert_eq!(
+            cp(&mut heap, Value::Undefined, &[x]).unwrap(),
+            Value::Bool(false)
+        );
+        assert!(matches!(
+            cp(&mut heap, Value::Undefined, &[]),
+            Err(NativeError::TypeError(_))
+        ));
+        let base = arg(&mut heap, "https://example.com/dir/");
+        assert_eq!(
+            cp(&mut heap, Value::Undefined, &[x, base]).unwrap(),
+            Value::Bool(true)
+        );
+        // ToString is applied to the input, including page-owned hooks.
+        let to_string = new_native_function(
+            &mut heap,
+            "toString",
+            |heap: &mut Heap, _this: Value, _args: &[Value]| {
+                Ok(str_val(heap, "https://example.com/from-object")?)
+            },
+            0,
+        )
+        .unwrap();
+        let source = heap
+            .alloc_object(Object::new(ObjectKind::Ordinary))
+            .unwrap();
+        heap.define_property_str(source, "toString", Property::data(Value::Object(to_string)))
+            .unwrap();
+        assert_eq!(
+            cp(&mut heap, Value::Undefined, &[Value::Object(source)]).unwrap(),
+            Value::Bool(true)
+        );
+        let symbol = Value::Symbol(heap.alloc_symbol(None).unwrap());
+        assert!(matches!(
+            cp(&mut heap, Value::Undefined, &[symbol]),
+            Err(NativeError::TypeError(_))
+        ));
     }
 
     #[test]
