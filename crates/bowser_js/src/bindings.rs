@@ -5458,6 +5458,19 @@ fn install_web_apis_inner(
                 "insertAdjacentElement",
                 n_insert_adjacent_element,
             )?;
+            // `insertAdjacentText` is element-only in the DOM but this engine
+            // has one shared element prototype; the native rejects non-element
+            // receivers. Give it a proper `name`/`length` (Chrome: 2).
+            {
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "insertAdjacentText",
+                    n_insert_adjacent_text,
+                    2,
+                )
+                .map_err(|_| AllocError)?;
+                def(heap, element_proto, "insertAdjacentText", Value::Object(f))?;
+            }
             def_native(heap, element_proto, "matches", n_matches)?;
             // `toggleAttribute`/`insertAdjacentHTML` (see
             // `bindings_dom_extras`).
@@ -18043,6 +18056,23 @@ enum AdjacentPosition {
     AfterEnd,
 }
 
+/// Parse one of the four `insertAdjacent*` positions, matched ASCII
+/// case-insensitively. Shared by `insertAdjacentElement` and
+/// `insertAdjacentText` so their accepted spellings and error text cannot
+/// drift apart.
+fn parse_adjacent_position(raw: &str, op: &str) -> Result<AdjacentPosition, NativeError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "beforebegin" => Ok(AdjacentPosition::BeforeBegin),
+        "afterbegin" => Ok(AdjacentPosition::AfterBegin),
+        "beforeend" => Ok(AdjacentPosition::BeforeEnd),
+        "afterend" => Ok(AdjacentPosition::AfterEnd),
+        _ => Err(err_syntax(format!(
+            "{op}: the value provided ('{raw}') is not one of \
+             'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'"
+        ))),
+    }
+}
+
 /// `Element.insertAdjacentElement(position, element)`: insert an element at
 /// one of the four positions relative to the receiver and return the
 /// argument element (identity preserved: the page's own object).
@@ -18070,18 +18100,7 @@ fn n_insert_adjacent_element(
         )));
     }
     let raw = arg_to_string(heap, args[0])?;
-    let position = match raw.to_ascii_lowercase().as_str() {
-        "beforebegin" => AdjacentPosition::BeforeBegin,
-        "afterbegin" => AdjacentPosition::AfterBegin,
-        "beforeend" => AdjacentPosition::BeforeEnd,
-        "afterend" => AdjacentPosition::AfterEnd,
-        _ => {
-            return Err(err_syntax(format!(
-                "insertAdjacentElement: the value provided ('{raw}') is not one of \
-                 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'"
-            )));
-        }
-    };
+    let position = parse_adjacent_position(&raw, "insertAdjacentElement")?;
     let element_value = args[1];
     let (element, old_parent) = {
         let g = rc.borrow();
@@ -18166,6 +18185,83 @@ fn n_insert_adjacent_element(
     };
     resync_after_insert(heap, &rc, &touched)?;
     Ok(element_value)
+}
+
+/// `Element.insertAdjacentText(position, data)`: insert a literal text node
+/// at one of the four adjacent positions. Unlike `insertAdjacentHTML`, `data`
+/// is never parsed — it becomes one text node verbatim. Returns `undefined`.
+///
+/// Argument conversion happens before the parent check, matching Chrome: a
+/// bad position or a `Symbol` data value throws even on a parentless
+/// receiver. As with `insertAdjacentElement`, the two outer positions on a
+/// parentless receiver are a silent no-op.
+fn n_insert_adjacent_text(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    if args.len() < 2 {
+        return Err(err_type(format!(
+            "insertAdjacentText: 2 arguments required, but only {} present",
+            args.len()
+        )));
+    }
+    let raw = arg_to_string(heap, args[0])?;
+    let position = parse_adjacent_position(&raw, "insertAdjacentText")?;
+    // ToString runs before the parent lookup, so a throwing ToPrimitive or a
+    // Symbol is still observable on a detached element.
+    let data = arg_to_string(heap, args[1])?;
+    let parent = {
+        let g = rc.borrow();
+        let doc_rc = g.live_document()?;
+        let doc = doc_rc.borrow();
+        if !matches!(doc.kind(node), NodeKind::Element(_)) {
+            return Err(err_type("insertAdjacentText: receiver is not an element"));
+        }
+        doc.parent(node)
+    };
+    let touched = {
+        let g = rc.borrow();
+        let doc_rc = g.live_document()?;
+        let mut doc = doc_rc.borrow_mut();
+        let mut touched = Vec::with_capacity(2);
+        let text = doc.create_text_node(&data);
+        match position {
+            AdjacentPosition::BeforeBegin => {
+                let Some(parent) = parent else {
+                    return Ok(Value::Undefined);
+                };
+                doc.insert_before(parent, text, Some(node));
+                touched.push(parent);
+            }
+            AdjacentPosition::AfterBegin => {
+                let reference = doc.first_child(node);
+                doc.insert_before(node, text, reference);
+                touched.push(node);
+            }
+            AdjacentPosition::BeforeEnd => {
+                doc.append_child(node, text);
+                touched.push(node);
+            }
+            AdjacentPosition::AfterEnd => {
+                let Some(parent) = parent else {
+                    return Ok(Value::Undefined);
+                };
+                let reference = doc.next_sibling(node);
+                doc.insert_before(parent, text, reference);
+                touched.push(parent);
+            }
+        }
+        touched.push(text);
+        touched
+    };
+    resync_after_insert(heap, &rc, &touched)?;
+    Ok(Value::Undefined)
 }
 
 // ---------------------------------------------------------------------------
@@ -45245,6 +45341,156 @@ mod tests {
             child_node_ids(&fx, p),
             vec!["b".to_string(), "a".to_string()]
         );
+    }
+
+    #[test]
+    fn element_mutation_insert_adjacent_text_covers_the_four_positions() {
+        let mut fx = setup("<html><body><div id=\"p\"><i id=\"b\">B</i></div></body></html>");
+        let p = call_get_element_by_id(&mut fx, "p");
+        let b = call_get_element_by_id(&mut fx, "b");
+        let before = str_val(&mut fx, "beforebegin");
+        let data_x = str_val(&mut fx, "X");
+        assert_eq!(
+            call_method(&mut fx, b, n_insert_adjacent_text, &[before, data_x]),
+            Value::Undefined
+        );
+        let after = str_val(&mut fx, "afterbegin");
+        let data_y = str_val(&mut fx, "Y");
+        call_method(&mut fx, b, n_insert_adjacent_text, &[after, data_y]);
+        let end = str_val(&mut fx, "beforeend");
+        let data_z = str_val(&mut fx, "Z");
+        call_method(&mut fx, b, n_insert_adjacent_text, &[end, data_z]);
+        let outer = str_val(&mut fx, "afterend");
+        let data_w = str_val(&mut fx, "W");
+        call_method(&mut fx, b, n_insert_adjacent_text, &[outer, data_w]);
+        assert_eq!(
+            child_node_ids(&fx, p),
+            vec![
+                "#text:X".to_string(),
+                "b".to_string(),
+                "#text:W".to_string()
+            ]
+        );
+        assert_eq!(
+            child_node_ids(&fx, b),
+            vec![
+                "#text:Y".to_string(),
+                "#text:B".to_string(),
+                "#text:Z".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn element_mutation_insert_adjacent_text_is_literal_and_case_insensitive() {
+        let mut fx = setup("<html><body><div id=\"p\"><i id=\"b\">B</i></div></body></html>");
+        let b = call_get_element_by_id(&mut fx, "b");
+        // Mixed case is accepted like `insertAdjacentElement`.
+        let pos = str_val(&mut fx, "BeforeEnd");
+        let markup = str_val(&mut fx, "<b>x</b>");
+        call_method(&mut fx, b, n_insert_adjacent_text, &[pos, markup]);
+        // The data becomes ONE literal text node, never parsed as HTML.
+        assert_eq!(
+            child_node_ids(&fx, b),
+            vec!["#text:B".to_string(), "#text:<b>x</b>".to_string()]
+        );
+        // Primitives go through ToString.
+        let pos = str_val(&mut fx, "beforeend");
+        call_method(&mut fx, b, n_insert_adjacent_text, &[pos, Value::Int(12)]);
+        assert_eq!(
+            child_node_ids(&fx, b),
+            vec![
+                "#text:B".to_string(),
+                "#text:<b>x</b>".to_string(),
+                "#text:12".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn element_mutation_insert_adjacent_text_validates_arity_position_and_receiver() {
+        let mut fx = setup("<html><body><div id=\"p\"><i id=\"b\">B</i></div></body></html>");
+        let b = call_get_element_by_id(&mut fx, "b");
+        let pos = str_val(&mut fx, "beforeend");
+        // Missing data argument.
+        let err = call_method_err(&mut fx, b, n_insert_adjacent_text, &[pos]);
+        assert!(
+            matches!(err, NativeError::TypeError(_)),
+            "arity error must be TypeError: {err:?}"
+        );
+        // Bad position is a SyntaxError naming the four legal values.
+        let pos = str_val(&mut fx, "bogus");
+        let data = str_val(&mut fx, "x");
+        let err = call_method_err(&mut fx, b, n_insert_adjacent_text, &[pos, data]);
+        match err {
+            NativeError::SyntaxError(msg) => {
+                assert!(msg.contains("bogus"), "message must quote the value: {msg}");
+                assert!(
+                    msg.contains("beforeBegin"),
+                    "message must list the values: {msg}"
+                );
+            }
+            e => panic!("expected SyntaxError, got {e:?}"),
+        }
+        // Non-element receivers are rejected (the engine shares one prototype).
+        let pos = str_val(&mut fx, "beforeend");
+        let data = str_val(&mut fx, "x");
+        let global = Value::Object(fx.global);
+        let err = call_method_err(&mut fx, global, n_insert_adjacent_text, &[pos, data]);
+        assert!(
+            matches!(err, NativeError::TypeError(_)),
+            "global object must be rejected: {err:?}"
+        );
+    }
+
+    #[test]
+    fn element_mutation_insert_adjacent_text_outer_positions_on_parentless_receiver_are_noops() {
+        let mut fx = setup("<html><body><div id=\"p\"></div></body></html>");
+        let doc_val = global_prop(&fx, "document");
+        let tag = str_val(&mut fx, "i");
+        let detached = call_method(&mut fx, doc_val, n_create_element, &[tag]);
+        for position in ["beforebegin", "afterend"] {
+            let pos = str_val(&mut fx, position);
+            let data = str_val(&mut fx, "x");
+            assert_eq!(
+                call_method(&mut fx, detached, n_insert_adjacent_text, &[pos, data]),
+                Value::Undefined
+            );
+            assert!(child_node_ids(&fx, detached).is_empty());
+        }
+        // Inner positions still work without a parent.
+        let pos = str_val(&mut fx, "beforeend");
+        let data = str_val(&mut fx, "inside");
+        call_method(&mut fx, detached, n_insert_adjacent_text, &[pos, data]);
+        assert_eq!(
+            child_node_ids(&fx, detached),
+            vec!["#text:inside".to_string()]
+        );
+    }
+
+    #[test]
+    fn element_mutation_insert_adjacent_text_name_and_length_match_chrome() {
+        let mut fx = setup("<html><body><div id=\"b\">B</div></body></html>");
+        let b = call_get_element_by_id(&mut fx, "b");
+        let f = prop_on_chain(&fx.heap, b, "insertAdjacentText").unwrap();
+        let Value::Object(o) = f else {
+            panic!("insertAdjacentText must be a function");
+        };
+        let name = fx
+            .heap
+            .get_property(o, Wtf8::from_str("name"))
+            .unwrap()
+            .value;
+        let len = fx
+            .heap
+            .get_property(o, Wtf8::from_str("length"))
+            .unwrap()
+            .value;
+        assert_eq!(
+            name,
+            Value::Str(fx.heap.alloc_str("insertAdjacentText").unwrap())
+        );
+        assert_eq!(len, Value::Int(2));
     }
 
     #[test]
