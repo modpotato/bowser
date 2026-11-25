@@ -298,6 +298,20 @@ pub fn install_abort(
             Property::data(Value::Object(sig_proto)),
         )?;
         def_native(heap, sig_ctor, "timeout", n_timeout)?;
+        // `AbortSignal.abort.length === 0` and its function name is
+        // `abort`; `def_native` leaves both empty, so install a named
+        // native function instead (the same shape fix as getRootNode).
+        let abort_fn = crate::builtin_string_number::new_native_function(
+            heap,
+            "abort",
+            n_abort_signal_abort,
+            0,
+        )
+        .map_err(|_| crate::bindings::ApiError::OutOfMemory)?;
+        with_temp_root(heap, Value::Object(abort_fn), |heap| {
+            heap.define_property_str(sig_ctor, "abort", Property::data(Value::Object(abort_fn)))?;
+            Ok::<(), ApiError>(())
+        })?;
         def_native(heap, sig_ctor, "any", n_any)?;
         // `AbortSignal.any.length === 1` (Web IDL arity). The native
         // function object is reached through the property just installed.
@@ -1175,6 +1189,56 @@ fn to_timeout_delay_ms(v: Value) -> Result<u64, NativeError> {
 /// `AbortSignal.timeout(ms)` (static, `this` is the `AbortSignal`
 /// constructor object): schedule an abort `ms` from now.
 ///
+/// `AbortSignal.abort(reason?)` (static): mint a signal that is already
+/// aborted, with the supplied reason or an `AbortError`-shaped default.
+///
+/// The fresh signal has no page listeners, so the only observers are the
+/// engine's fetch watches (`do_abort` fires them before page listeners);
+/// there is no observable event dispatch from a static abort.
+fn n_abort_signal_abort(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let ctx = ctx_of(heap, this, "AbortSignal.abort")?;
+    let (event_loop, invoker, sig_proto) = host(ctx, |h| {
+        (h.event_loop.clone(), h.invoker.clone(), h.sig_proto)
+    })?;
+    let signal = make_signal(heap, Some(sig_proto))?;
+    with_temp_root(heap, Value::Object(signal), |heap| {
+        let reason = match args.first().copied() {
+            Some(v) if !v.is_undefined() => Some(v),
+            _ => {
+                // Chrome's default is a DOMException with name/message/code.
+                // This engine has no DOMException instance surface here; the
+                // module's established stand-in is an ordinary object with
+                // the same observable fields (see module docs).
+                let obj = heap
+                    .alloc_object(Object::new(ObjectKind::Ordinary))
+                    .map_err(|_| NativeError::OutOfMemory)?;
+                with_temp_root(heap, Value::Object(obj), |heap| {
+                    let name = heap.alloc_str("AbortError")?;
+                    def(heap, obj, "name", Value::Str(name))?;
+                    let message = heap.alloc_str("signal is aborted without reason")?;
+                    def(heap, obj, "message", Value::Str(message))?;
+                    def(heap, obj, "code", Value::Int(20))?;
+                    Ok::<(), NativeError>(())
+                })?;
+                Some(Value::Object(obj))
+            }
+        };
+        do_abort(
+            heap,
+            &event_loop,
+            &invoker,
+            signal,
+            reason,
+            AbortedBy::Controller,
+        )?;
+        Ok(Value::Object(signal))
+    })
+}
+
 /// The signal rides the page's timer heap under this module's own
 /// callback-id base, and is rooted by the global's holder array until
 /// the timeout has fired (see the module docs' storage section).
@@ -2619,5 +2683,124 @@ mod tests {
                 "ok"
             );
         }
+    }
+
+    // --- AbortSignal.abort() ------------------------------------------------
+
+    #[test]
+    fn abort_signal_abort_static_shape_and_default_reason() {
+        let mut fx = setup();
+        let ctor = sig_ctor(&fx);
+        let abort_fn = fx
+            .heap
+            .get_property(obj_of(ctor), Wtf8::from_str("abort"))
+            .unwrap()
+            .value;
+        let Value::Object(f) = abort_fn else {
+            panic!("abort is not a function")
+        };
+        assert_eq!(
+            fx.heap
+                .get_property(f, Wtf8::from_str("name"))
+                .map(|p| p.value),
+            Some(Value::Str(fx.heap.alloc_str("abort").unwrap()))
+        );
+        assert_eq!(
+            fx.heap
+                .get_property(f, Wtf8::from_str("length"))
+                .map(|p| p.value),
+            Some(Value::Int(0))
+        );
+
+        // Drive the native with the ctor as receiver (the page spelling).
+        let v = n_abort_signal_abort(&mut fx.heap, ctor, &[]).unwrap();
+        let s = obj_of(v);
+        assert_eq!(read_bool(&fx.heap, s, SIG_ABORTED_KEY), Some(true));
+        let reason = fx
+            .heap
+            .get_property(s, Wtf8::from_str(SIG_REASON_KEY))
+            .unwrap()
+            .value;
+        let Value::Object(r) = reason else {
+            panic!("default reason is not an object")
+        };
+        for (key, want) in [
+            ("name", Value::Str(fx.heap.alloc_str("AbortError").unwrap())),
+            (
+                "message",
+                Value::Str(
+                    fx.heap
+                        .alloc_str("signal is aborted without reason")
+                        .unwrap(),
+                ),
+            ),
+            ("code", Value::Int(20)),
+        ] {
+            assert_eq!(
+                fx.heap
+                    .get_property(r, Wtf8::from_str(key))
+                    .map(|p| p.value),
+                Some(want)
+            );
+        }
+        assert_ne!(s, obj_of(ctor), "static abort mints a fresh signal");
+    }
+
+    #[test]
+    fn abort_signal_abort_preserves_explicit_reason_kinds() {
+        let mut fx = setup();
+        let ctor = sig_ctor(&fx);
+        for reason in [
+            Value::Str(fx.heap.alloc_str("why").unwrap()),
+            Value::Int(7),
+            Value::Bool(false),
+            Value::Undefined,
+        ] {
+            let v = n_abort_signal_abort(&mut fx.heap, ctor, &[reason]).unwrap();
+            let s = obj_of(v);
+            assert_eq!(read_bool(&fx.heap, s, SIG_ABORTED_KEY), Some(true));
+            if reason.is_undefined() {
+                let r = fx
+                    .heap
+                    .get_property(s, Wtf8::from_str(SIG_REASON_KEY))
+                    .unwrap()
+                    .value;
+                assert!(matches!(r, Value::Object(_)), "default reason object");
+            } else {
+                assert_eq!(
+                    fx.heap
+                        .get_property(s, Wtf8::from_str(SIG_REASON_KEY))
+                        .map(|p| p.value),
+                    Some(reason)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn abort_signal_abort_fresh_signal_has_no_page_listeners() {
+        let mut fx = setup();
+        let ctor = sig_ctor(&fx);
+        let sig = n_abort_signal_abort(&mut fx.heap, ctor, &[]).unwrap();
+        assert_eq!(fired_funcs(&fx).len(), 0, "no listeners on a fresh signal");
+        // A second static abort is another independent signal, not a
+        // re-abort of the first (and does not re-fire anything).
+        let _second = n_abort_signal_abort(&mut fx.heap, ctor, &[]).unwrap();
+        assert_eq!(fired_funcs(&fx).len(), 0);
+        assert_eq!(
+            read_bool(&fx.heap, obj_of(sig), SIG_ABORTED_KEY),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn abort_signal_abort_rejects_foreign_receiver() {
+        let mut fx = setup();
+        let foreign = fx
+            .heap
+            .alloc_object(Object::new(ObjectKind::Ordinary))
+            .unwrap();
+        let err = n_abort_signal_abort(&mut fx.heap, Value::Object(foreign), &[]).unwrap_err();
+        assert!(format!("{err:?}").contains("invalid receiver"));
     }
 }
