@@ -5411,6 +5411,21 @@ fn install_web_apis_inner(
                 .map_err(|_| AllocError)?;
                 def(heap, element_proto, "hasAttributeNS", Value::Object(f))?;
             }
+            {
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "getElementsByTagNameNS",
+                    n_get_elements_by_tag_name_ns,
+                    2,
+                )
+                .map_err(|_| AllocError)?;
+                def(
+                    heap,
+                    element_proto,
+                    "getElementsByTagNameNS",
+                    Value::Object(f),
+                )?;
+            }
             def_native(heap, element_proto, "appendChild", n_append_child)?;
             {
                 let f = crate::builtin_string_number::new_native_function(
@@ -14882,6 +14897,75 @@ fn n_get_elements_by_tag_name(
                 // collector: root it across the allocating `def` (its
                 // key interning can trigger a threshold collection)
                 // until the array links it in, like `n_child_nodes_get`.
+                with_temp_root(heap, w, |heap| {
+                    def(heap, arr, &i.to_string(), w).map_err(|_| NativeError::OutOfMemory)
+                })?;
+            }
+            def(heap, arr, "length", Value::Int(nodes.len() as i32))
+                .map_err(|_| NativeError::OutOfMemory)?;
+            Ok(())
+        },
+    )?;
+    Ok(Value::Object(arr))
+}
+
+/// `document.getElementsByTagNameNS` / `Element.getElementsByTagNameNS`.
+///
+/// Returns the engine's usual NodeList-shaped snapshot (not a live
+/// `HTMLCollection`, an engine-wide divergence documented on the sibling
+/// tag-name getter). Both arguments are DOMStrings: `null`/`undefined`
+/// coerce to the empty namespace, `"*"` is the any-namespace wildcard,
+/// and local-name matching is exact and case-sensitive (browser-probed).
+/// Matching reads each element's namespace and local tag from the DOM
+/// arena; there is no namespace-aware `getElementsByTagNameNS` primitive
+/// in `bowser_dom`.
+fn n_get_elements_by_tag_name_ns(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    if args.len() < 2 {
+        return Err(err_type(format!(
+            "getElementsByTagNameNS: 2 arguments required, but only {} present",
+            args.len()
+        )));
+    }
+    let (rc, root) = node_core_receiver(heap, this)?;
+    let ns_value = args[0];
+    let namespace = if matches!(ns_value, Value::Null | Value::Undefined) {
+        String::new()
+    } else {
+        arg_to_string(heap, ns_value)?
+    };
+    let local = arg_to_string(heap, args[1])?;
+    let nodes: Vec<_> = {
+        let g = rc.borrow();
+        let doc = g.live_document()?;
+        let doc = doc.borrow();
+        doc.descendants(root)
+            .into_iter()
+            .filter(|n| {
+                let NodeKind::Element(data) = doc.kind(*n) else {
+                    return false;
+                };
+                let ns_ok = namespace == "*" || data.namespace.uri() == namespace;
+                let local_ok = local == "*" || attr_local_name(data.tag_name.as_str()) == local;
+                ns_ok && local_ok
+            })
+            .collect()
+    };
+    let arr = heap
+        .alloc_object(Object::new(ObjectKind::Array))
+        .map_err(|_| NativeError::OutOfMemory)?;
+    let proto = rc.borrow().gc_roots.borrow().node_list_proto;
+    with_temp_root(
+        heap,
+        Value::Object(arr),
+        |heap| -> Result<(), NativeError> {
+            link_node_list_proto(heap, arr, proto);
+            let mut g = rc.borrow_mut();
+            for (i, n) in nodes.iter().enumerate() {
+                let w = wrap_node(heap, &mut g, *n).map_err(|_| NativeError::OutOfMemory)?;
                 with_temp_root(heap, w, |heap| {
                     def(heap, arr, &i.to_string(), w).map_err(|_| NativeError::OutOfMemory)
                 })?;
@@ -45658,6 +45742,50 @@ mod tests {
             Value::Str(fx.heap.alloc_str("insertAdjacentText").unwrap())
         );
         assert_eq!(len, Value::Int(2));
+    }
+
+    #[test]
+    fn get_elements_by_tag_name_ns_filters_namespace_and_exact_local_name() {
+        let (mut vm, _ctx, _doc) = snap_page_vm(
+            "<html><body><svg id='s'><circle id='c'></circle><rect id='r'></rect></svg><div id='d'><span id='x'></span></div></body></html>",
+        );
+        let out = snap_str(
+            &mut vm,
+            "(function(){var H='http://www.w3.org/1999/xhtml',S='http://www.w3.org/2000/svg';var ids=function(pair){var a=document.getElementsByTagNameNS(pair[0],pair[1]),r=[];for(var i=0;i<a.length;i++)r.push(a[i].getAttribute('id')||a[i].tagName);return r.join(',')};return [ids([S,'circle']),ids([S,'*']),ids([H,'div']),ids(['*','div']),ids([null,'div']),ids([H,'CIRCLE'])].join('|');})()",
+        );
+        // `Document::descendants` is document order here: the `<svg>` parent
+        // precedes its children, matching Chrome. The other groups pin exact
+        // namespace and case-sensitive local-name filtering: no HTML `div`
+        // leaks into the SVG namespace query, and `CIRCLE` does not match.
+        assert_eq!(out, "c|s,c,r|d|d||");
+    }
+
+    #[test]
+    fn get_elements_by_tag_name_ns_scopes_to_element_and_pins_webidl() {
+        let (mut vm, _ctx, _doc) = snap_page_vm(
+            "<html><body><div id='d'><span id='x'></span><span id='y'></span></div></body></html>",
+        );
+        let out = snap_str(
+            &mut vm,
+            "(function(){var H='http://www.w3.org/1999/xhtml';var p=document.getElementById('d');var a=p.getElementsByTagNameNS(H,'span'),r=[];for(var i=0;i<a.length;i++)r.push(a[i].getAttribute('id'));return [r.join(','),a.length,document.getElementsByTagNameNS.name,document.getElementsByTagNameNS.length,p.getElementsByTagNameNS.name,p.getElementsByTagNameNS.length].join('|');})()",
+        );
+        assert_eq!(
+            out,
+            "x,y|2|getElementsByTagNameNS|2|getElementsByTagNameNS|2"
+        );
+        let err = snap_str(
+            &mut vm,
+            "(function(){try{document.getElementsByTagNameNS('x')}catch(e){return e.name}return 'no-throw'})()",
+        );
+        assert_eq!(err, "TypeError");
+        // The scope element is excluded, matching the browser API.
+        assert_eq!(
+            snap_str(
+                &mut vm,
+                "document.getElementById('d').getElementsByTagNameNS('http://www.w3.org/1999/xhtml','div').length"
+            ),
+            "0"
+        );
     }
 
     #[test]
