@@ -6109,6 +6109,16 @@ fn install_web_apis_inner(
             {
                 let f = crate::builtin_string_number::new_native_function(
                     heap,
+                    "createEvent",
+                    n_create_event,
+                    1,
+                )
+                .map_err(|_| AllocError)?;
+                heap.define_property_str(doc_obj, "createEvent", Property::data(Value::Object(f)))?;
+            }
+            {
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
                     "createProcessingInstruction",
                     n_create_processing_instruction,
                     2,
@@ -11489,6 +11499,93 @@ fn n_event_ctor(heap: &mut Heap, _this: Value, args: &[Value]) -> Result<Value, 
     Ok(v)
 }
 
+/// Legacy `Document.createEvent(interface)` mapping. The engine has one
+/// dispatchable wrapper shape, so every accepted interface returns that
+/// shape; only `CustomEvent` gains a `detail` member. The interface names
+/// are case-insensitive here (DOM §Event, historical aliases).
+fn legacy_event_interface(name: &str) -> Option<bool> {
+    match name.to_ascii_lowercase().as_str() {
+        "event" | "events" | "htmlevents" | "sysevents" | "uievents" | "mouseevent"
+        | "mouseevents" => Some(false),
+        "customevent" => Some(true),
+        _ => None,
+    }
+}
+
+/// `Document.createEvent(interface)` compatibility surface.
+fn n_create_event(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let interface = match args.first() {
+        Some(v) if !v.is_undefined() => arg_to_string(heap, *v)?,
+        _ => {
+            return Err(err_type(
+                "Document.createEvent: interface argument required",
+            ));
+        }
+    };
+    let custom = legacy_event_interface(&interface).ok_or_else(|| {
+        err_type(format!(
+            "Document.createEvent: unsupported event interface '{interface}'"
+        ))
+    })?;
+    let rc = apis_rc(heap, this)?;
+    let proto = {
+        let g = rc.borrow();
+        g.gc_roots.borrow().event_proto
+    };
+    let mut g = rc.borrow_mut();
+    let (v, _) = wrap_event_with_proto(
+        heap,
+        &mut g,
+        dom::Event::new(String::new(), false, false),
+        false,
+        proto,
+    )
+    .map_err(|_| NativeError::OutOfMemory)?;
+    with_temp_root(heap, v, |heap| {
+        if custom {
+            if let Value::Object(o) = v {
+                def(heap, o, "detail", Value::Null)?;
+            }
+        }
+        Ok::<(), AllocError>(())
+    })
+    .map_err(|_| NativeError::OutOfMemory)?;
+    Ok(v)
+}
+
+/// `Event.initEvent(type, bubbles, cancelable)`: re-initializes an event
+/// wrapper in place, including the dispatch-state event the engine reads.
+fn n_init_event(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let etype = match args.first() {
+        Some(v) if !v.is_undefined() => arg_to_string(heap, *v)?,
+        _ => return Err(err_type("Event.initEvent: type argument required")),
+    };
+    let bubbles = args.get(1).is_some_and(|v| v.is_truthy());
+    let cancelable = args.get(2).is_some_and(|v| v.is_truthy());
+    let h = event_handle_of(heap, this)?;
+    let rc = apis_rc(heap, this)?;
+    {
+        let mut g = rc.borrow_mut();
+        let Some(ev) = g.events.get_mut(&h) else {
+            return Err(err_type("Event.initEvent: event is gone"));
+        };
+        ev.event_type = etype.clone();
+        ev.bubbles = bubbles;
+        ev.cancelable = cancelable;
+    }
+    if let Value::Object(o) = this {
+        with_temp_root(heap, this, |heap| {
+            let type_val = Value::Str(heap.alloc_str(&etype)?);
+            heap.define_property_str(o, "type", Property::data(type_val))?;
+            heap.define_property_str(o, "bubbles", Property::data(Value::Bool(bubbles)))?;
+            heap.define_property_str(o, "cancelable", Property::data(Value::Bool(cancelable)))?;
+            Ok::<(), NativeError>(())
+        })
+        .map_err(|_| NativeError::OutOfMemory)?;
+    }
+    Ok(Value::Undefined)
+}
+
 /// Wheel deltas for [`wrap_wheel_event`]: `x`/`y`/`z` are unrestricted
 /// doubles, `mode` is 0 (pixel), 1 (line), or 2 (page).
 #[derive(Clone, Copy)]
@@ -12698,6 +12795,20 @@ fn install_event_classes(
     with_temp_root(heap, Value::Object(event_ctor), |heap| {
         with_temp_root(heap, Value::Object(event_proto), |heap| {
             def(heap, event_proto, "constructor", Value::Object(event_ctor))?;
+            {
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "initEvent",
+                    n_init_event,
+                    3,
+                )
+                .map_err(|_| AllocError)?;
+                heap.define_property_str(
+                    event_proto,
+                    "initEvent",
+                    Property::data(Value::Object(f)),
+                )?;
+            }
             Ok(())
         })?;
         def(heap, event_ctor, "prototype", Value::Object(event_proto))?;
@@ -68496,5 +68607,62 @@ mod float_cluster_regression_tests {
                 .unwrap_err()
         );
         assert!(err.contains("parameter 1 is not of type 'Attr'"), "{err}");
+    }
+
+    // ---- Document.createEvent / Event.initEvent tests ----------------------
+    #[test]
+    fn legacy_create_event_shape_and_interface_validation() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body></body></html>");
+        assert!(matches!(
+            vm.eval(
+                "[typeof document.createEvent, document.createEvent.name, \
+                 document.createEvent.length, typeof Event.prototype.initEvent, \
+                 Event.prototype.initEvent.name, Event.prototype.initEvent.length].join('|')"
+            ),
+            Ok(Value::Str(ref v)) if v.as_wtf8().as_ascii_str() ==
+                "function|createEvent|1|function|initEvent|3"
+        ));
+        assert!(matches!(
+            vm.eval(
+                "var e = document.createEvent('HTMLEvents'); \
+                 [e.type, e.bubbles, e.cancelable, e instanceof Event].join('|')"
+            ),
+            Ok(Value::Str(ref v)) if v.as_wtf8().as_ascii_str() == "|false|false|true"
+        ));
+        assert!(matches!(
+            vm.eval(
+                "var e = document.createEvent('CustomEvent'); \
+                 [typeof e.detail, String(e.detail), e instanceof Event].join('|')"
+            ),
+            Ok(Value::Str(ref v)) if v.as_wtf8().as_ascii_str() == "object|null|true"
+        ));
+        assert!(snap_eval_err(&mut vm, "document.createEvent('NotAnEvent')"));
+        assert!(snap_eval_err(&mut vm, "document.createEvent()"));
+        assert!(snap_eval_err(
+            &mut vm,
+            "Event.prototype.initEvent.call({}, 'x')"
+        ));
+    }
+
+    #[test]
+    fn legacy_init_event_drives_real_dispatch_and_can_reinitialize() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body></body></html>");
+        assert!(matches!(
+            vm.eval(
+                "var e = document.createEvent('Event'); \
+                 e.initEvent('go', true, true); \
+                 var log = []; \
+                 document.addEventListener('go', function(ev) { \
+                     log.push([ev.type, ev.bubbles, ev.cancelable, \
+                               ev.target === document].join(',')); \
+                 }); \
+                 var first = document.dispatchEvent(e); \
+                 e.initEvent('again', false, false); \
+                 document.dispatchEvent(e); \
+                 [first, log.join(';'), e.type, e.bubbles, e.cancelable].join('|')"
+            ),
+            Ok(Value::Str(ref v)) if v.as_wtf8().as_ascii_str() ==
+                "true|go,true,true,true|again|false|false"
+        ));
     }
 }
