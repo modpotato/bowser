@@ -148,6 +148,20 @@ pub fn install_url(
                 configurable: true,
             },
         )?;
+        // Chrome exposes `parse` as an enumerable, writable static with
+        // `name: "parse"` and `length: 1`; build it explicitly as for canParse.
+        let parse = new_native_function(heap, "parse", url_parse, 1)
+            .map_err(|_| crate::bindings::ApiError::OutOfMemory)?;
+        heap.define_property_str(
+            url_ctor,
+            "parse",
+            Property {
+                value: Value::Object(parse),
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            },
+        )?;
         def(heap, global, "URL", Value::Object(url_ctor))?;
         Ok::<(), crate::bindings::ApiError>(())
     })?;
@@ -298,12 +312,27 @@ fn install_base(heap: &Heap) -> Option<Url> {
 /// `searchParams` object, and synced component properties. Chains to
 /// `URL.prototype` when `new.target` is visible (the RegExp precedent).
 fn make_url(heap: &mut Heap, url: &Url) -> Result<Value, NativeError> {
+    let proto = match crate::vm::active_new_target() {
+        Some(Value::Object(ctor)) => heap
+            .get_property(ctor, Wtf8::from_str("prototype"))
+            .map(|p| p.value)
+            .filter(|v| matches!(v, Value::Object(_))),
+        _ => None,
+    };
+    make_url_with_proto(heap, url, proto)
+}
+
+/// Static `URL.parse` needs the same instance shape as `new URL` but calls
+/// the native with the constructor as `this`, so `active_new_target()` is
+/// unavailable here. Resolve the prototype from the receiver instead.
+fn make_url_with_proto(
+    heap: &mut Heap,
+    url: &Url,
+    proto: Option<Value>,
+) -> Result<Value, NativeError> {
     let obj = heap.alloc_object(Object::new(ObjectKind::Ordinary))?;
-    if let Some(Value::Object(ctor)) = crate::vm::active_new_target()
-        && let Some(p) = heap.get_property(ctor, Wtf8::from_str("prototype"))
-        && matches!(p.value, Value::Object(_))
-    {
-        heap.set_prototype(obj, p.value);
+    if let Some(p) = proto {
+        heap.set_prototype(obj, p);
     }
     let params = make_params(heap, url.query().unwrap_or_default(), Value::Object(obj))?;
     heap.define_property_str(
@@ -427,6 +456,41 @@ fn url_can_parse(heap: &mut Heap, _this: Value, args: &[Value]) -> Result<Value,
         _ => None,
     };
     Ok(Value::Bool(parse(&input, base.as_ref()).is_ok()))
+}
+
+/// `URL.parse(input, base?)` — the non-throwing sibling of `new URL(...)`.
+/// Like `canParse`, it has no implicit API base URL; unlike it, a successful
+/// parse returns a fully linked `URL` instance.
+fn url_parse(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let input = match args.first() {
+        Some(v) => to_usv_string(heap, *v)?,
+        None => {
+            return Err(type_err(
+                "URL.parse: 1 argument required, but only 0 present",
+            ));
+        }
+    };
+    let base: Option<Url> = match args.get(1) {
+        Some(v) if !v.is_undefined() && !v.is_null() => {
+            let s = to_usv_string(heap, *v)?;
+            match parse(&s, None) {
+                Ok(b) => Some(b),
+                Err(_) => return Ok(Value::Null),
+            }
+        }
+        _ => None,
+    };
+    let Ok(parsed) = parse(&input, base.as_ref()) else {
+        return Ok(Value::Null);
+    };
+    let proto = match this {
+        Value::Object(ctor) => heap
+            .get_property(ctor, Wtf8::from_str("prototype"))
+            .map(|p| p.value)
+            .filter(|v| matches!(v, Value::Object(_))),
+        _ => None,
+    };
+    make_url_with_proto(heap, &parsed, proto)
 }
 
 fn url_set_href(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
@@ -1448,6 +1512,62 @@ mod tests {
         let symbol = Value::Symbol(heap.alloc_symbol(None).unwrap());
         assert!(matches!(
             cp(&mut heap, Value::Undefined, &[symbol]),
+            Err(NativeError::TypeError(_))
+        ));
+    }
+
+    #[test]
+    fn url_parse_static_returns_instance_or_null() {
+        let (mut heap, global) = setup();
+        let ctor = match heap
+            .get_property(global, Wtf8::from_str("URL"))
+            .unwrap()
+            .value
+        {
+            Value::Object(o) => o,
+            v => panic!("URL missing: {v:?}"),
+        };
+        let parse = native_fn(&heap, ctor, "parse");
+        let parse_fn = match prop(&heap, ctor, "parse") {
+            Value::Object(o) => o,
+            v => panic!("parse missing: {v:?}"),
+        };
+        assert_eq!(prop_str(&heap, parse_fn, "name"), "parse");
+        assert!(matches!(prop(&heap, parse_fn, "length"), Value::Int(1)));
+        let abs = arg(&mut heap, "https://a.test/x?q=1#f");
+        let value = parse(&mut heap, Value::Object(ctor), &[abs]).unwrap();
+        let Value::Object(instance) = value else {
+            panic!("URL.parse did not return an object: {value:?}");
+        };
+        assert_eq!(prop_str(&heap, instance, "href"), "https://a.test/x?q=1#f");
+        let expected_proto = match heap
+            .get_property(ctor, Wtf8::from_str("prototype"))
+            .unwrap()
+            .value
+        {
+            Value::Object(o) => Value::Object(o),
+            v => panic!("URL.prototype missing: {v:?}"),
+        };
+        assert_eq!(heap.get(instance).prototype, expected_proto);
+        // No implicit API base: unlike `new URL(input)`, relative input fails.
+        let rel = arg(&mut heap, "/x");
+        assert_eq!(
+            parse(&mut heap, Value::Object(ctor), &[rel]).unwrap(),
+            Value::Null
+        );
+        let bad_base = arg(&mut heap, "nope");
+        assert_eq!(
+            parse(&mut heap, Value::Object(ctor), &[rel, bad_base]).unwrap(),
+            Value::Null
+        );
+        let base = arg(&mut heap, "https://example.com/dir/");
+        let value = parse(&mut heap, Value::Object(ctor), &[rel, base]).unwrap();
+        let Value::Object(instance) = value else {
+            panic!("URL.parse did not return an object: {value:?}");
+        };
+        assert_eq!(prop_str(&heap, instance, "href"), "https://example.com/x");
+        assert!(matches!(
+            parse(&mut heap, Value::Object(ctor), &[]),
             Err(NativeError::TypeError(_))
         ));
     }
