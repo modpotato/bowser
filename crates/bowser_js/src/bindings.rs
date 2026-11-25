@@ -5750,6 +5750,15 @@ fn install_web_apis_inner(
                 n_node_value_get,
                 n_node_value_set,
             )?;
+            // Text.wholeText is exposed on the engine's shared node
+            // prototype (there is no Text-only prototype in this engine).
+            def_accessor(
+                heap,
+                element_proto,
+                "wholeText",
+                n_whole_text_get,
+                n_readonly_set,
+            )?;
             def_accessor(
                 heap,
                 element_proto,
@@ -10816,6 +10825,55 @@ fn n_node_value_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Val
     }
 }
 
+/// `Text.wholeText`: the concatenation of this Text node's data with the
+/// data of every immediately adjacent Text sibling. Other node kinds break
+/// the run, matching the DOM definition (Chrome returns the node's own data
+/// for a detached Text node).
+fn n_whole_text_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let (rc, node) = node_core_receiver(heap, this)?;
+    let parts = {
+        let g = rc.borrow();
+        let doc = g.live_document()?;
+        let doc = doc.borrow();
+        if !matches!(doc.kind(node), NodeKind::Text(_)) {
+            // Chrome exposes the getter only on Text.prototype, so reading
+            // it on another node yields undefined rather than throwing.
+            // This engine shares one node prototype, hence the explicit
+            // undefined result here.
+            return Ok(Value::Undefined);
+        }
+        let mut ids = Vec::new();
+        let mut cursor = Some(node);
+        while let Some(id) = cursor {
+            if !matches!(doc.kind(id), NodeKind::Text(_)) {
+                break;
+            }
+            ids.push(id);
+            cursor = doc.previous_sibling(id);
+        }
+        ids.reverse();
+        cursor = doc.next_sibling(node);
+        while let Some(id) = cursor {
+            if !matches!(doc.kind(id), NodeKind::Text(_)) {
+                break;
+            }
+            ids.push(id);
+            cursor = doc.next_sibling(id);
+        }
+        let mut out = String::new();
+        for id in ids {
+            if let NodeKind::Text(data) = doc.kind(id) {
+                out.push_str(data.as_ref());
+            }
+        }
+        out
+    };
+    Ok(heap
+        .alloc_str(&parts)
+        .map_err(|_| NativeError::OutOfMemory)?
+        .into())
+}
+
 fn n_node_value_set(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
     let (rc, node) = node_core_receiver(heap, this)?;
     // WebIDL performs ToString before the DOM no-op rule is applied: even a
@@ -11542,10 +11600,8 @@ fn n_create_event(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value,
     )
     .map_err(|_| NativeError::OutOfMemory)?;
     with_temp_root(heap, v, |heap| {
-        if custom {
-            if let Value::Object(o) = v {
-                def(heap, o, "detail", Value::Null)?;
-            }
+        if custom && let Value::Object(o) = v {
+            def(heap, o, "detail", Value::Null)?;
         }
         Ok::<(), AllocError>(())
     })
@@ -49372,6 +49428,61 @@ mod tests {
         match out {
             Value::Str(s) => assert_eq!(s.as_wtf8().to_string(), "he,llo,2,llo,function,1"),
             other => panic!("unexpected eval result: {other:?}"),
+        }
+    }
+
+    // -- Text.wholeText -------------------------------------------------
+
+    fn whole_text_vm(doc: &Rc<RefCell<Document>>) -> Vm {
+        let mut vm = Vm::new();
+        let base = bowser_url::parse("http://example.com/", None).unwrap();
+        vm.install_page_web_apis(doc.clone(), base, "BowserTest/1.0")
+            .expect("production install");
+        vm
+    }
+
+    fn whole_text_doc() -> Rc<RefCell<Document>> {
+        let (doc, _) = Document::parse_html(b"<!doctype html><html><body></body></html>");
+        Rc::new(RefCell::new(doc))
+    }
+
+    #[test]
+    fn whole_text_joins_adjacent_text_siblings_only() {
+        let doc = whole_text_doc();
+        let mut vm = whole_text_vm(&doc);
+        let out = vm
+            .eval(
+                "var p=document.createElement('div');\
+                 var a=document.createTextNode('A');\
+                 var b=document.createTextNode('B');\
+                 var c=document.createTextNode('C');\
+                 p.appendChild(a);p.appendChild(b);\
+                 p.appendChild(c);p.insertBefore(document.createComment('x'),c);\
+                 a.wholeText+','+b.wholeText+','+c.wholeText",
+            )
+            .unwrap();
+        match out {
+            Value::Str(s) => assert_eq!(s.as_wtf8().to_string(), "AB,AB,C"),
+            other => panic!("unexpected wholeText result: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn whole_text_detached_is_read_only_and_rejects_non_text() {
+        let doc = whole_text_doc();
+        let mut vm = whole_text_vm(&doc);
+        let out = vm
+            .eval(
+                "var t=document.createTextNode('solo');\
+                 var before=t.wholeText; t.wholeText='changed';\
+                 var rejected='';\
+                 rejected=typeof document.body.wholeText;\
+                 before+','+t.wholeText+','+rejected",
+            )
+            .unwrap();
+        match out {
+            Value::Str(s) => assert_eq!(s.as_wtf8().to_string(), "solo,solo,undefined"),
+            other => panic!("unexpected wholeText result: {other:?}"),
         }
     }
 
