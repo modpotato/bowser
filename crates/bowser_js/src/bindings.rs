@@ -5426,6 +5426,11 @@ fn install_web_apis_inner(
                     Value::Object(f),
                 )?;
             }
+            // Namespace-aware name reflection (DOM §4.9). Chrome installs
+            // these as read-only accessors on Element.prototype.
+            def_name_getter(heap, element_proto, "localName", n_element_local_name)?;
+            def_name_getter(heap, element_proto, "namespaceURI", n_element_namespace_uri)?;
+            def_name_getter(heap, element_proto, "prefix", n_element_prefix)?;
             def_native(heap, element_proto, "appendChild", n_append_child)?;
             {
                 let f = crate::builtin_string_number::new_native_function(
@@ -10759,6 +10764,168 @@ fn n_is_equal_node(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value
     };
     let doc = rc.borrow().live_document()?;
     Ok(Value::Bool(node_equal(&doc.borrow(), node, other)))
+}
+
+/// Hidden parts stamped by `createElement`/`createElementNS`. The parser's
+/// wrappers deliberately have no stamp: the DOM stores one qualified tag
+/// name, so `<x:g>` keeps `x:g` as its local name (Chrome parity). A script
+/// factory knows its prefix at mint time and can preserve it exactly.
+const ELEMENT_LOCAL_NAME_KEY: &str = "\u{0}bowser:element-local-name";
+const ELEMENT_PREFIX_KEY: &str = "\u{0}bowser:element-prefix";
+
+/// One of the three name-part accessors installed on the shared element
+/// prototype. The engine has no per-interface prototypes, so these are
+/// tag-gated by the node kind rather than inherited from `SVGElement`.
+#[derive(Clone, Copy)]
+enum ElementNamePart {
+    LocalName,
+    NamespaceUri,
+    Prefix,
+}
+
+/// Stamp the known name parts on a freshly script-created element wrapper.
+/// `split` is true only for `createElementNS`, whose qualified name carries
+/// a real prefix; `createElement("p:local")` keeps the whole string as its
+/// local name (Chrome parity).
+fn stamp_element_name_parts(
+    heap: &mut Heap,
+    wrapper: Value,
+    tag: &str,
+    split: bool,
+) -> Result<Value, NativeError> {
+    let Value::Object(obj) = wrapper else {
+        return Ok(wrapper);
+    };
+    let (local, prefix) = if split {
+        match tag.split_once(':') {
+            Some((p, rest)) => {
+                let p = heap.alloc_str(p).map_err(|_| NativeError::OutOfMemory)?;
+                (rest.to_owned(), Value::Str(p))
+            }
+            None => (tag.to_owned(), Value::Null),
+        }
+    } else {
+        (tag.to_owned(), Value::Null)
+    };
+    let local = heap
+        .alloc_str(&local)
+        .map_err(|_| NativeError::OutOfMemory)?;
+    def(heap, obj, ELEMENT_LOCAL_NAME_KEY, Value::Str(local))
+        .map_err(|_| NativeError::OutOfMemory)?;
+    def(heap, obj, ELEMENT_PREFIX_KEY, prefix).map_err(|_| NativeError::OutOfMemory)?;
+    Ok(Value::Object(obj))
+}
+
+/// Read an element name part without allocating a JS string until the very
+/// end. Script-created wrappers carry their original parts; a later
+/// `xmlns:` attribute cannot move their prefix (Chrome parity). Parsed
+/// wrappers have no stamp; Chromium keeps the parser's qualified tag name as
+/// the local name with no prefix, even when an `xmlns:` declaration is present.
+fn n_element_name_get(
+    heap: &mut Heap,
+    this: Value,
+    part: ElementNamePart,
+) -> Result<Value, NativeError> {
+    // Chrome throws `Illegal invocation` for a receiver with no node handle;
+    // calling `node_core_receiver` first would report the generic web-API
+    // receiver error for a plain object (and for every primitive).
+    let has_node_slot = matches!(this, Value::Object(obj)
+        if heap.get_property(obj, Wtf8::from_str(NODE_KEY)).is_some());
+    if !has_node_slot {
+        return Err(err_type("Illegal invocation"));
+    }
+    let (rc, node) = node_core_receiver(heap, this)?;
+    let (ns_uri, local, prefix) = {
+        let doc = rc.borrow().live_document()?;
+        let doc = doc.borrow();
+        let NodeKind::Element(el) = doc.kind(node) else {
+            return Err(err_type("Illegal invocation"));
+        };
+        let ns_uri = el.namespace.uri().to_owned();
+        let stamped = if let Value::Object(obj) = this {
+            match (
+                heap.get_property(obj, Wtf8::from_str(ELEMENT_LOCAL_NAME_KEY))
+                    .map(|p| p.value),
+                heap.get_property(obj, Wtf8::from_str(ELEMENT_PREFIX_KEY))
+                    .map(|p| p.value),
+            ) {
+                (Some(Value::Str(local)), Some(prefix)) => {
+                    let local = local.as_wtf8().to_utf8_lossy().into_owned();
+                    let prefix = match prefix {
+                        Value::Str(p) => Some(p.as_wtf8().to_utf8_lossy().into_owned()),
+                        _ => None,
+                    };
+                    Some((local, prefix))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(parts) = stamped {
+            (ns_uri, parts.0, parts.1)
+        } else {
+            let tag = el.tag_name.as_str();
+            // Chromium's HTML parser keeps the qualified tag name as the local
+            // name of a parsed element and gives it no prefix, even when an
+            // `xmlns:` declaration is present (verified against Chromium 158).
+            // Only the script factories (`createElementNS`) split a prefix.
+            (ns_uri, tag.to_owned(), None)
+        }
+    };
+    let out = match part {
+        ElementNamePart::LocalName => local,
+        ElementNamePart::Prefix => match prefix {
+            Some(p) => p,
+            None => return Ok(Value::Null),
+        },
+        ElementNamePart::NamespaceUri => {
+            if ns_uri.is_empty() {
+                return Ok(Value::Null);
+            }
+            ns_uri
+        }
+    };
+    heap.alloc_str(&out)
+        .map(Value::Str)
+        .map_err(|_| NativeError::OutOfMemory)
+}
+
+fn n_element_local_name(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    n_element_name_get(heap, this, ElementNamePart::LocalName)
+}
+
+fn n_element_namespace_uri(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    n_element_name_get(heap, this, ElementNamePart::NamespaceUri)
+}
+
+fn n_element_prefix(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    n_element_name_get(heap, this, ElementNamePart::Prefix)
+}
+
+/// Read-only accessor with Chrome's getter name and no setter function.
+fn def_name_getter(
+    heap: &mut Heap,
+    obj: Gc<Object>,
+    name: &str,
+    getter: NativeFn,
+) -> Result<(), AllocError> {
+    let g =
+        crate::builtin_string_number::new_native_function(heap, &format!("get {name}"), getter, 0)
+            .map_err(|_| AllocError)?;
+    heap.define_accessor(
+        obj,
+        Wtf8::from_str(name),
+        AccessorProp::new(Value::Object(g), Value::Undefined),
+    )
 }
 
 /// `Element.prototype.getAttributeNames()`: the qualified names of every
@@ -16577,7 +16744,8 @@ fn n_create_element(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Valu
         .borrow_mut()
         .create_element(&tag);
     let mut g = rc.borrow_mut();
-    wrap_node(heap, &mut g, node).map_err(|_| NativeError::OutOfMemory)
+    let wrapper = wrap_node(heap, &mut g, node).map_err(|_| NativeError::OutOfMemory)?;
+    stamp_element_name_parts(heap, wrapper, &tag, false)
 }
 
 /// Well-known element namespace URIs for `document.createElementNS`.
@@ -16634,7 +16802,8 @@ fn n_create_element_ns(heap: &mut Heap, this: Value, args: &[Value]) -> Result<V
         .borrow_mut()
         .create_element_ns(ns, &tag);
     let mut g = rc.borrow_mut();
-    wrap_node(heap, &mut g, node).map_err(|_| NativeError::OutOfMemory)
+    let wrapper = wrap_node(heap, &mut g, node).map_err(|_| NativeError::OutOfMemory)?;
+    stamp_element_name_parts(heap, wrapper, &tag, true)
 }
 
 fn n_create_text_node(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
@@ -65451,6 +65620,104 @@ mod tests {
     /// Eval `expr`, rendering the primitive result as a string.
     fn snap_eval_err(vm: &mut Vm, expr: &str) -> bool {
         vm.eval(expr).is_err()
+    }
+
+    // ---- Element name-part reflection tests --------------------------------
+
+    #[test]
+    fn element_name_parts_shape_and_html_element() {
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><div id='d'></div><svg id='s'></svg></body></html>");
+        let probe = vm.eval(
+            "(function () { \
+               var d = document.getElementById('d'); \
+               var s = document.getElementById('s'); \
+               var o = Object.getOwnPropertyDescriptor(Element.prototype, 'localName'); \
+               return [ \
+                 (function () { \
+                   try { return typeof Element.prototype.localName; } \
+                   catch (e) { return e.name; } \
+                 })(), \
+                 o.get.name, o.get.length, typeof o.set, \
+                 o.enumerable, o.configurable, \
+                 [d.localName, d.prefix, d.namespaceURI].join(','), \
+                 [s.localName, s.prefix, s.namespaceURI].join(','), \
+                 [d.prefix === null, s.prefix === null].join(',') \
+               ].join('|'); \
+             })()",
+        );
+        match probe.unwrap() {
+            Value::Str(s) => assert_eq!(
+                s.as_wtf8().as_utf8().unwrap(),
+                "TypeError|get localName|0|undefined|true|true|div,,http://www.w3.org/1999/xhtml|svg,,http://www.w3.org/2000/svg|true,true"
+            ),
+            other => panic!("expected string result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn element_name_parts_for_foreign_and_namespaced_elements() {
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><svg id='s'><x:g/></svg><p id='p'></p></body></html>");
+        let probe = vm.eval(
+            "(function () { \
+               var x = document.createElementNS('http://example.com/ns', 'p:local'); \
+               var g = document.createElementNS('http://www.w3.org/2000/svg', 'x:g'); \
+               var bad = document.getElementById('p'); \
+               return [ \
+                 [x.localName, x.prefix, x.namespaceURI].join(','), \
+                 [g.localName, g.prefix, g.namespaceURI].join(','), \
+                 [bad.localName, bad.prefix, bad.namespaceURI].join(','), \
+                 [x.prefix === 'p', g.prefix === 'x', bad.prefix === null].join(',') \
+               ].join('|'); \
+             })()",
+        );
+        match probe.unwrap() {
+            Value::Str(s) => assert_eq!(
+                s.as_wtf8().as_utf8().unwrap(),
+                "local,p,http://example.com/ns|g,x,http://www.w3.org/2000/svg|p,,http://www.w3.org/1999/xhtml|true,true,true"
+            ),
+            other => panic!("expected string result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parsed_foreign_names_keep_the_qualified_local_name() {
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><svg xmlns:x='http://x'><x:g id='g'/></svg></body></html>");
+        let probe = vm.eval(
+            "(function () {                var g = document.getElementById('g');                return [g.localName, g.prefix, g.namespaceURI, g.prefix === null].join('|');              })()",
+        );
+        match probe.unwrap() {
+            Value::Str(s) => assert_eq!(
+                s.as_wtf8().as_utf8().unwrap(),
+                "x:g||http://www.w3.org/2000/svg|true"
+            ),
+            other => panic!("expected string result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn script_created_name_parts_keep_the_original_prefix() {
+        let (mut vm, _ctx, _doc) = snap_page_vm("<html><body></body></html>");
+        let probe = vm.eval(
+            "(function () { \
+               var plain = document.createElement('p:local'); \
+               var ns = document.createElementNS('http://example.com/ns', 'p:local'); \
+               ns.setAttribute('xmlns:p', 'urn:other'); \
+               return [ \
+                 [plain.localName, plain.prefix, plain.namespaceURI].join(','), \
+                 [ns.localName, ns.prefix, ns.namespaceURI].join(',') \
+               ].join('|'); \
+             })()",
+        );
+        match probe.unwrap() {
+            Value::Str(s) => assert_eq!(
+                s.as_wtf8().as_utf8().unwrap(),
+                "p:local,,http://www.w3.org/1999/xhtml|local,p,http://example.com/ns"
+            ),
+            other => panic!("expected string result, got {other:?}"),
+        }
     }
 
     // ---- Document.getElementsByName tests ----------------------------------
