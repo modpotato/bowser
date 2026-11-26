@@ -5971,6 +5971,8 @@ fn install_web_apis_inner(
             Value::Object(element_ctor),
         )?;
         def(heap, global, "Element", Value::Object(element_ctor))?;
+        crate::bindings_aria::install_aria_reflection(heap, element_proto)
+            .map_err(|_| AllocError)?;
         Ok::<(), AllocError>(())
     })?;
 

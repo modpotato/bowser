@@ -70,6 +70,9 @@ mod bindings;
 /// controller/signal objects whose `abort()` fans out to listeners
 /// (see `bindings_abort`).
 mod bindings_abort;
+/// ARIA reflection accessors on the shared element prototype (see
+/// `bindings_aria`).
+mod bindings_aria;
 /// `Blob` construction, `slice`/`text`/`arrayBuffer` reads, and
 /// object-URL-adjacent part collection (see `bindings_blob`).
 mod bindings_blob;
