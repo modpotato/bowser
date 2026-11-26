@@ -99,6 +99,8 @@ mod bindings_css_register;
 /// `customElements` registry and lifecycle callback delivery (see
 /// `bindings_custom_el`).
 mod bindings_custom_el;
+/// `Element.dataset` and its `DOMStringMap` view (see `bindings_dataset`).
+mod bindings_dataset;
 /// `HTMLDialogElement` interface object: brand-checked `instanceof` and
 /// dialog methods delegating to the engine state machine (see `bindings_dialog`).
 mod bindings_dialog;

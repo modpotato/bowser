@@ -5973,6 +5973,8 @@ fn install_web_apis_inner(
         def(heap, global, "Element", Value::Object(element_ctor))?;
         crate::bindings_aria::install_aria_reflection(heap, element_proto)
             .map_err(|_| AllocError)?;
+        crate::bindings_dataset::install_dataset(heap, global, element_proto)
+            .map_err(|_| AllocError)?;
         Ok::<(), AllocError>(())
     })?;
 
