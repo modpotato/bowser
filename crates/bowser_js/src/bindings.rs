@@ -13608,6 +13608,19 @@ fn build_node_list(heap: &mut Heap) -> Result<(Gc<Object>, Gc<Object>), AllocErr
             )?;
             def_native(heap, node_list_proto, "forEach", n_node_list_for_each)?;
             def_native(heap, node_list_proto, "item", n_node_list_item)?;
+            // Chrome: `HTMLCollection.prototype.namedItem` has length 1,
+            // name "namedItem", and a writable/enumerable/configurable
+            // descriptor. `def_native` leaves name/length empty.
+            {
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "namedItem",
+                    n_node_list_named_item,
+                    1,
+                )
+                .map_err(|_| AllocError)?;
+                def(heap, node_list_proto, "namedItem", Value::Object(f))?;
+            }
             def_native(heap, node_list_proto, "keys", n_node_list_keys)?;
             def_native(heap, node_list_proto, "entries", n_node_list_entries)?;
             // `values` and `Symbol.iterator` are the same function object,
@@ -13771,6 +13784,58 @@ fn n_node_list_item(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Valu
         _ => return Ok(Value::Null),
     };
     Ok(node_list_get(heap, list, i))
+}
+
+/// `HTMLCollection.prototype.namedItem(name)`: the first node in the
+/// collection whose `id` or `name` matches. Bowser builds HTMLCollections
+/// as NodeList-shaped arrays (see [`n_get_elements_by_tag_name`]), so the
+/// method lives on the shared NodeList prototype and is reachable from any
+/// collection; a NodeList receiver still passes the brand check, which is
+/// the engine-wide prototype-sharing divergence.
+fn n_node_list_named_item(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    let list = node_list_this(heap, this, "namedItem")?;
+    let Some(name_val) = args.first() else {
+        return Err(NativeError::TypeError(
+            "HTMLCollection.prototype.namedItem: 1 argument required, but only 0 present.".into(),
+        ));
+    };
+    let name = arg_to_string(heap, *name_val)?;
+    if name.is_empty() {
+        return Ok(Value::Null);
+    }
+    for i in 0..node_list_len(heap, list) {
+        let node_val = node_list_get(heap, list, i);
+        let Value::Object(_) = node_val else {
+            continue;
+        };
+        let Ok(rc) = apis_rc(heap, node_val) else {
+            continue;
+        };
+        let node = {
+            let apis = rc.borrow();
+            target_node(heap, node_val, &apis).ok()
+        };
+        let Some(node) = node else {
+            continue;
+        };
+        let found = {
+            let apis = rc.borrow();
+            let Ok(doc) = apis.live_document() else {
+                continue;
+            };
+            let doc = doc.borrow();
+            doc.get_attribute(node, "id") == Some(name.as_str())
+                || doc.get_attribute(node, "name") == Some(name.as_str())
+        };
+        if found {
+            return Ok(node_val);
+        }
+    }
+    Ok(Value::Null)
 }
 
 /// Iteration kinds for [`new_node_list_iterator`]: 0 = keys, 1 = values,
@@ -65597,6 +65662,70 @@ mod tests {
             .get_attribute(node_a, "class")
             .map(str::to_owned);
         assert_eq!(attr.as_deref(), Some("reftest-wait"));
+    }
+
+    // ---- HTMLCollection.namedItem ------------------------------------------
+
+    #[test]
+    fn html_collection_named_item_matches_id_and_name() {
+        let (mut vm, _ctx, _doc) = snap_page_vm(
+            "<html><body><img id='one' name='alias'>\
+             <img id='two' name='other'>\
+             <div id='notInCollection' name='alias'></div></body></html>",
+        );
+        assert_eq!(
+            snap_str(
+                &mut vm,
+                "(function () { \
+                     var c = document.images; \
+                     var n = c.namedItem; \
+                     return [typeof n, n.length, n.name, \
+                             n.call(c, 'one') === c[0], \
+                             n.call(c, 'alias') === c[0], \
+                             n.call(c, 'two') === c[1], \
+                             n.call(c, 'other') === c[1], \
+                             n.call(c, 'missing') === null, \
+                             n.call(c, '') === null, \
+                             c.item(0) === c[0]].join('|'); \
+                 })()"
+            ),
+            "function|1|namedItem|true|true|true|true|true|true|true"
+        );
+    }
+
+    #[test]
+    fn html_collection_named_item_coerces_and_validates_receiver() {
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><img id='one' name='alias'></body></html>");
+        assert_eq!(
+            snap_str(
+                &mut vm,
+                "(function () { \
+                     var c = document.images; \
+                     var n = c.namedItem; \
+                     var d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(c), 'namedItem'); \
+                     return [d.writable, d.enumerable, d.configurable, \
+                             n.call(c, ['al', 'ias'].join('')) === c[0], \
+                             n.call(c, 1) === null].join('|'); \
+                 })()"
+            ),
+            "true|true|true|true|true"
+        );
+        assert!(snap_eval_err(&mut vm, "document.images.namedItem()"));
+        assert!(snap_eval_err(
+            &mut vm,
+            "document.images.namedItem(Symbol())"
+        ));
+        assert!(snap_eval_err(
+            &mut vm,
+            "document.images.namedItem.call({}, 'one')"
+        ));
+        // Extracting the method loses its receiver: Chrome throws
+        // Illegal invocation for the resulting global-`this` call.
+        assert!(snap_eval_err(
+            &mut vm,
+            "(function () { var n = document.images.namedItem; return n('one'); })()"
+        ));
     }
 
     // -- wave 55: snap API surface ----------------------------------------
