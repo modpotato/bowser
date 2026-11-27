@@ -5759,6 +5759,24 @@ fn install_web_apis_inner(
                 .map_err(|_| AllocError)?;
                 def(heap, element_proto, "splitText", Value::Object(f))?;
             }
+            // CharacterData mutators. Chrome exposes these on Text/Comment/
+            // CharacterData prototypes; this engine has one shared wrapper
+            // prototype, so every receiver gets them and non-CharacterData
+            // nodes are rejected at call time (documented divergence).
+            {
+                for (name, func, length) in [
+                    ("appendData", n_append_data as NativeFn, 1),
+                    ("deleteData", n_delete_data as NativeFn, 2),
+                    ("insertData", n_insert_data as NativeFn, 2),
+                    ("replaceData", n_replace_data as NativeFn, 3),
+                    ("substringData", n_substring_data as NativeFn, 2),
+                ] {
+                    let f =
+                        crate::builtin_string_number::new_native_function(heap, name, func, length)
+                            .map_err(|_| AllocError)?;
+                    def(heap, element_proto, name, Value::Object(f))?;
+                }
+            }
             def_native(heap, element_proto, "hasChildNodes", n_has_child_nodes)?;
             def_native(heap, element_proto, "isSameNode", n_is_same_node)?;
             def_native(heap, element_proto, "isEqualNode", n_is_equal_node)?;
@@ -11172,6 +11190,169 @@ fn n_split_text(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, N
     after_dom_mutation_all(heap, &mut rc.borrow_mut(), &[node, new_node])?;
     let mut g = rc.borrow_mut();
     wrap_node(heap, &mut g, new_node).map_err(Into::into)
+}
+
+/// Resolve a CharacterData receiver (Text, Comment or ProcessingInstruction)
+/// together with its current data and realm. The engine has one shared node
+/// prototype, so the methods are installed for every wrapper and reject other
+/// node kinds at call time (documented divergence from Chrome's split
+/// prototypes).
+fn character_data_of(
+    heap: &mut Heap,
+    this: Value,
+    method: &str,
+) -> Result<(Rc<RefCell<WebApis>>, NodeId, String), NativeError> {
+    let (rc, node) = node_core_receiver(heap, this)?;
+    let data = {
+        let g = rc.borrow();
+        let doc = g.live_document()?;
+        let doc = doc.borrow();
+        match doc.kind(node) {
+            NodeKind::Text(s) => Some(s.as_ref().to_string()),
+            NodeKind::Comment(s) => Some(s.clone()),
+            NodeKind::ProcessingInstruction { data, .. } => Some(data.clone()),
+            _ => None,
+        }
+    };
+    let data =
+        data.ok_or_else(|| err_type(format!("{method}: receiver is not a CharacterData node")))?;
+    Ok((rc, node, data))
+}
+
+/// WebIDL `unsigned long` conversion: NaN/infinity/negative wrap via the
+/// modulo-2^32 rule used by `splitText`. `missing` is the value substituted by
+/// the caller for an omitted optional count (`+∞`, which saturates to the end
+/// of the data).
+fn character_data_u32(v: Option<Value>) -> Result<u32, NativeError> {
+    let Some(v) = v else { return Ok(u32::MAX) };
+    let n = crate::builtin_object_array::to_number(v)?;
+    if !n.is_finite() {
+        return Ok(0);
+    }
+    let m = n.trunc() % 4294967296.0;
+    Ok((if m < 0.0 { m + 4294967296.0 } else { m }) as u32)
+}
+
+#[derive(Clone, Copy)]
+enum CharacterDataOp {
+    Append,
+    Delete,
+    Insert,
+    Replace,
+    Substring,
+}
+
+/// Shared implementation of the CharacterData mutator family. Offsets are
+/// UTF-16 code units; writes go through `Document::set_text_content` and the
+/// wrapper cache resync so `textContent` never goes stale. A mid-surrogate
+/// offset rounds forward to the enclosing character (the arena stores Rust
+/// `String`, which cannot hold a lone surrogate).
+fn n_character_data_op(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+    op: CharacterDataOp,
+    method: &str,
+) -> Result<Value, NativeError> {
+    let required = match op {
+        CharacterDataOp::Append => 1,
+        CharacterDataOp::Insert | CharacterDataOp::Delete | CharacterDataOp::Substring => 2,
+        CharacterDataOp::Replace => 3,
+    };
+    if args.len() < required {
+        return Err(err_type(format!(
+            "{method}: {required} argument{} required, but only {} present",
+            if required == 1 { "" } else { "s" },
+            args.len()
+        )));
+    }
+    let (rc, node, data) = character_data_of(heap, this, method)?;
+    let units = data.encode_utf16().count() as u64;
+    let offset: u32;
+    let count: u32;
+    let mut text = String::new();
+    match op {
+        CharacterDataOp::Append => {
+            count = 0;
+            text = arg_to_string(heap, args[0])?;
+            offset = units.min(u32::MAX as u64) as u32;
+        }
+        CharacterDataOp::Insert => {
+            count = 0;
+            offset = character_data_u32(Some(args[0]))?;
+            text = arg_to_string(heap, args[1])?;
+        }
+        CharacterDataOp::Delete | CharacterDataOp::Substring => {
+            offset = character_data_u32(Some(args[0]))?;
+            count = character_data_u32(args.get(1).copied())?;
+        }
+        CharacterDataOp::Replace => {
+            offset = character_data_u32(Some(args[0]))?;
+            count = character_data_u32(Some(args[1]))?;
+            text = arg_to_string(heap, args[2])?;
+        }
+    }
+    if offset as u64 > units {
+        return Err(err_type(format!(
+            "{method}: offset {} is larger than the node's length {}",
+            offset, units
+        )));
+    }
+    let start = utf16_byte_index(&data, offset);
+    let end_byte = count
+        .checked_add(offset)
+        .map(|end_units| utf16_byte_index(&data, end_units.min(units.min(u32::MAX as u64) as u32)))
+        .unwrap_or(data.len());
+    match op {
+        CharacterDataOp::Substring => Ok(Value::Str(heap.alloc_str(&data[start..end_byte])?)),
+        CharacterDataOp::Append | CharacterDataOp::Insert | CharacterDataOp::Replace => {
+            let mut next = String::with_capacity(data.len() + text.len());
+            next.push_str(&data[..start]);
+            next.push_str(&text);
+            next.push_str(&data[end_byte..]);
+            {
+                let g = rc.borrow();
+                let doc = g.live_document()?;
+                doc.borrow_mut().set_text_content(node, &next);
+            }
+            after_dom_mutation_all(heap, &mut rc.borrow_mut(), &[node])?;
+            Ok(Value::Undefined)
+        }
+        CharacterDataOp::Delete => {
+            let mut next = String::with_capacity(data.len());
+            next.push_str(&data[..start]);
+            next.push_str(&data[end_byte..]);
+            {
+                let g = rc.borrow();
+                let doc = g.live_document()?;
+                doc.borrow_mut().set_text_content(node, &next);
+            }
+            after_dom_mutation_all(heap, &mut rc.borrow_mut(), &[node])?;
+            Ok(Value::Undefined)
+        }
+    }
+}
+
+fn n_append_data(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    n_character_data_op(heap, this, args, CharacterDataOp::Append, "appendData")
+}
+fn n_delete_data(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    n_character_data_op(heap, this, args, CharacterDataOp::Delete, "deleteData")
+}
+fn n_insert_data(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    n_character_data_op(heap, this, args, CharacterDataOp::Insert, "insertData")
+}
+fn n_replace_data(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    n_character_data_op(heap, this, args, CharacterDataOp::Replace, "replaceData")
+}
+fn n_substring_data(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    n_character_data_op(
+        heap,
+        this,
+        args,
+        CharacterDataOp::Substring,
+        "substringData",
+    )
 }
 
 fn n_base_uri_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
@@ -49798,6 +49979,114 @@ mod tests {
     }
 
     // -- Text.wholeText -------------------------------------------------
+
+    #[test]
+    fn character_data_mutators_basic_roundtrip() {
+        let mut fx = setup("<html><body></body></html>");
+        let document = global_prop(&fx, "document");
+        let abcd = str_val(&mut fx, "abcd");
+        let text = n_create_text_node(&mut fx.heap, document, &[abcd]).unwrap();
+        let d = str_val(&mut fx, "XYZ");
+        n_append_data(&mut fx.heap, text, &[d]).unwrap();
+        assert_eq!(split_data(&mut fx, text), "abcdXYZ");
+        let dash = str_val(&mut fx, "--");
+        n_insert_data(&mut fx.heap, text, &[Value::Int(1), dash]).unwrap();
+        assert_eq!(split_data(&mut fx, text), "a--bcdXYZ");
+        n_delete_data(&mut fx.heap, text, &[Value::Int(2), Value::Int(3)]).unwrap();
+        assert_eq!(split_data(&mut fx, text), "a-dXYZ");
+        let qq = str_val(&mut fx, "QQ");
+        n_replace_data(&mut fx.heap, text, &[Value::Int(2), Value::Int(1), qq]).unwrap();
+        assert_eq!(split_data(&mut fx, text), "a-QQXYZ");
+        let got = n_substring_data(&mut fx.heap, text, &[Value::Int(2), Value::Int(4)]).unwrap();
+        assert_eq!(got, str_val(&mut fx, "QQXY"));
+        let tail = n_substring_data(&mut fx.heap, text, &[Value::Int(5), Value::Int(99)]).unwrap();
+        assert_eq!(tail, str_val(&mut fx, "YZ"));
+    }
+
+    #[test]
+    fn character_data_mutators_validate_offsets_and_receiver() {
+        let mut fx = setup("<html><body><div id=root></div></body></html>");
+        let document = global_prop(&fx, "document");
+        let abc = str_val(&mut fx, "abc");
+        let text = n_create_text_node(&mut fx.heap, document, &[abc]).unwrap();
+        assert!(n_append_data(&mut fx.heap, text, &[]).is_err());
+        assert!(n_insert_data(&mut fx.heap, text, &[Value::Int(0)]).is_err());
+        assert!(n_replace_data(&mut fx.heap, text, &[Value::Int(0), Value::Int(1)]).is_err());
+        assert!(n_substring_data(&mut fx.heap, text, &[Value::Int(4), Value::Int(1)]).is_err());
+        assert!(n_delete_data(&mut fx.heap, text, &[Value::Int(-1), Value::Int(0)]).is_err());
+        // Counts beyond the end are clamped, per WebIDL unsigned long.
+        let got = n_substring_data(
+            &mut fx.heap,
+            text,
+            &[Value::Int(1), Value::Int(u32::MAX as i64 as i32)],
+        )
+        .unwrap();
+        assert_eq!(got, str_val(&mut fx, "bc"));
+        n_delete_data(&mut fx.heap, text, &[Value::Int(1), Value::Int(99)]).unwrap();
+        assert_eq!(split_data(&mut fx, text), "a");
+        let root = call_get_element_by_id(&mut fx, "root");
+        let x = str_val(&mut fx, "x");
+        assert!(n_append_data(&mut fx.heap, root, &[x]).is_err());
+    }
+
+    #[test]
+    fn character_data_mutators_use_utf16_units() {
+        let mut fx = setup("<html><body></body></html>");
+        let document = global_prop(&fx, "document");
+        let emoji = str_val(&mut fx, "A\u{1f600}B");
+        let text = n_create_text_node(&mut fx.heap, document, &[emoji]).unwrap();
+        // A(1) + emoji(2) + B(1); unit 3 is the start of B.
+        let got = n_substring_data(&mut fx.heap, text, &[Value::Int(3), Value::Int(1)]).unwrap();
+        assert_eq!(got, str_val(&mut fx, "B"));
+        n_delete_data(&mut fx.heap, text, &[Value::Int(1), Value::Int(2)]).unwrap();
+        assert_eq!(split_data(&mut fx, text), "AB");
+    }
+
+    #[test]
+    fn character_data_mutators_work_on_comment_nodes() {
+        let mut fx = setup("<html><body></body></html>");
+        let document = global_prop(&fx, "document");
+        let d = global_prop(&fx, "document");
+        let hello = str_val(&mut fx, "hello");
+        let comment = n_create_comment(&mut fx.heap, d, &[hello]).unwrap();
+        let _ = document;
+        let bang = str_val(&mut fx, "!");
+        n_append_data(&mut fx.heap, comment, &[bang]).unwrap();
+        assert_eq!(split_data(&mut fx, comment), "hello!");
+    }
+
+    #[test]
+    fn character_data_mutators_exposed_with_chrome_names_and_lengths() {
+        let mut fx = setup("<html><body></body></html>");
+        let document = global_prop(&fx, "document");
+        let x = str_val(&mut fx, "x");
+        let text = n_create_text_node(&mut fx.heap, document, &[x]).unwrap();
+        let Value::Object(text_obj) = text else {
+            panic!("text wrapper is not an object")
+        };
+        for (name, length) in [
+            ("appendData", 1),
+            ("deleteData", 2),
+            ("insertData", 2),
+            ("replaceData", 3),
+            ("substringData", 2),
+        ] {
+            let f = walk_proto_chain(&fx.heap, text_obj, |o| {
+                fx.heap
+                    .get_property(o, Wtf8::from_str(name))
+                    .map(|p| p.value)
+            })
+            .unwrap_or_else(|| panic!("{name} on the shared node prototype"));
+            let Value::Object(f) = f else {
+                panic!("{name} is not callable")
+            };
+            assert_eq!(
+                prop_val(&fx, f, "name"),
+                Value::Str(fx.heap.alloc_str(name).unwrap())
+            );
+            assert_eq!(prop_val(&fx, f, "length"), Value::Int(length));
+        }
+    }
 
     fn whole_text_vm(doc: &Rc<RefCell<Document>>) -> Vm {
         let mut vm = Vm::new();
