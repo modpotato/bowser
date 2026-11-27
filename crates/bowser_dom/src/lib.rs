@@ -2161,6 +2161,32 @@ impl Document {
         find_attr(&data.attributes, &data.namespace, name).map(|a| a.value.as_str())
     }
 
+    /// Match an attribute by namespace. A null namespace matches only
+    /// unnamespaced attributes, compared by their *qualified* name: HTML
+    /// attributes with a colon (`xlink:href`) have no prefix and no namespace,
+    /// so their entire qualified name is the local name (Chrome-parity).
+    fn attribute_matches_ns(a: &Attribute, namespace: Option<&str>, local_name: &str) -> bool {
+        match namespace {
+            Some(ns) => a.namespace == Some(ns) && a.local_name() == local_name,
+            None => a.namespace.is_none() && a.name.as_str() == local_name,
+        }
+    }
+
+    /// `(qualified name, localName, prefix, namespaceURI)` for an attribute.
+    fn attribute_spec_parts(a: &Attribute) -> (String, String, Option<String>, Option<String>) {
+        let (local, prefix) = if a.namespace.is_some() {
+            (a.local_name().to_owned(), a.prefix().map(str::to_owned))
+        } else {
+            (a.name.as_str().to_owned(), None)
+        };
+        (
+            a.name.as_str().to_owned(),
+            local,
+            prefix,
+            a.namespace.map(str::to_owned),
+        )
+    }
+
     /// Get an attribute value by namespace URI and local name (the DOM
     /// `getAttributeNS` lookup). `namespace` is `None` for unnamespaced
     /// attributes; only parser-created foreign attributes (WHATWG HTML
@@ -2175,8 +2201,38 @@ impl Document {
         let data = self.element_data(el)?;
         data.attributes
             .iter()
-            .find(|a| a.namespace == namespace && a.local_name() == local_name)
+            .find(|a| Self::attribute_matches_ns(a, namespace, local_name))
             .map(|a| a.value.as_str())
+    }
+
+    /// Return the qualified name, prefix and namespace of the attribute that
+    /// [`Document::get_attribute_ns`] would find. This lets JS Attr wrappers
+    /// reflect spec `name`/`localName`/`prefix`/`namespaceURI` without
+    /// re-deriving the DOM's namespace rules in the binding layer.
+    pub fn attribute_parts_ns(
+        &self,
+        el: NodeId,
+        namespace: Option<&str>,
+        local_name: &str,
+    ) -> Option<(String, String, Option<String>, Option<String>)> {
+        let data = self.element_data(el)?;
+        data.attributes
+            .iter()
+            .find(|a| Self::attribute_matches_ns(a, namespace, local_name))
+            .map(Self::attribute_spec_parts)
+    }
+
+    /// Return the qualified name, prefix and namespace of the attribute
+    /// found by the ordinary [`Document::get_attribute`] lookup, including
+    /// the HTML-element case fold. This is the `(name, localName, prefix,
+    /// namespaceURI)` source for JS `getAttributeNode`.
+    pub fn attribute_parts_by_name(
+        &self,
+        el: NodeId,
+        name: &str,
+    ) -> Option<(String, String, Option<String>, Option<String>)> {
+        let data = self.element_data(el)?;
+        find_attr(&data.attributes, &data.namespace, name).map(Self::attribute_spec_parts)
     }
 
     /// Set an attribute, replacing any existing one with the same name.

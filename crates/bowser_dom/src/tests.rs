@@ -3391,13 +3391,55 @@ fn foreign_attributes_gain_namespaces() {
         doc.get_attribute_ns(a, Some(XMLNS_NAMESPACE), "xlink"),
         Some("http://www.w3.org/1999/xlink")
     );
-    // Outside the table, `xmlns:foo` stays unnamespaced.
-    assert_eq!(doc.get_attribute_ns(a, None, "foo"), Some("bar"));
+    // Outside the table, `xmlns:foo` stays unnamespaced: the whole
+    // qualified name is its local name (Chrome-parity).
+    assert_eq!(doc.get_attribute_ns(a, None, "foo"), None);
+    assert_eq!(doc.get_attribute_ns(a, None, "xmlns:foo"), Some("bar"));
     assert_eq!(doc.get_attribute_ns(a, Some(XMLNS_NAMESPACE), "foo"), None);
     // Ordinary attributes are unnamespaced.
     assert_eq!(doc.get_attribute_ns(a, None, "data-z"), Some("1"));
     // The qualified name still resolves via getAttribute.
     assert_eq!(doc.get_attribute(a, "xlink:href"), Some("/u"));
+}
+
+#[test]
+fn attribute_parts_ns_matches_namespaced_lookup() {
+    let (doc, _) = Document::parse_html(
+        b"<svg><a id=\"l\" xlink:href=\"/u\" xml:lang=\"en\" xmlns=\"http://example.com\" data-z=\"1\">x</a></svg>",
+    );
+    let a = doc.get_element_by_id("l").expect("a");
+    assert_eq!(
+        doc.attribute_parts_ns(a, Some(XLINK_NAMESPACE), "href"),
+        Some((
+            "xlink:href".to_owned(),
+            "href".to_owned(),
+            Some("xlink".to_owned()),
+            Some(XLINK_NAMESPACE.to_owned())
+        ))
+    );
+    assert_eq!(
+        doc.attribute_parts_ns(a, Some(XML_NAMESPACE), "lang"),
+        Some((
+            "xml:lang".to_owned(),
+            "lang".to_owned(),
+            Some("xml".to_owned()),
+            Some(XML_NAMESPACE.to_owned())
+        ))
+    );
+    assert_eq!(
+        doc.attribute_parts_ns(a, Some(XMLNS_NAMESPACE), "xmlns"),
+        Some((
+            "xmlns".to_owned(),
+            "xmlns".to_owned(),
+            None,
+            Some(XMLNS_NAMESPACE.to_owned())
+        ))
+    );
+    assert_eq!(
+        doc.attribute_parts_ns(a, None, "data-z"),
+        Some(("data-z".to_owned(), "data-z".to_owned(), None, None))
+    );
+    assert_eq!(doc.attribute_parts_ns(a, Some(XLINK_NAMESPACE), "z"), None);
 }
 
 #[test]
@@ -3409,7 +3451,12 @@ fn foreign_attribute_adjustment_is_foreign_only() {
         doc.get_attribute_ns(div, Some(XLINK_NAMESPACE), "href"),
         None
     );
-    assert_eq!(doc.get_attribute_ns(div, None, "href"), Some("/u"));
+    assert_eq!(doc.get_attribute_ns(div, None, "href"), None);
+    assert_eq!(doc.get_attribute_ns(div, None, "xlink:href"), Some("/u"));
+    assert_eq!(
+        doc.attribute_parts_by_name(div, "xlink:href"),
+        Some(("xlink:href".to_owned(), "xlink:href".to_owned(), None, None))
+    );
 }
 
 #[test]
@@ -3431,7 +3478,8 @@ fn parsed_attr_namespace_vs_set_attribute() {
     let a = doc.get_element_by_id("l").expect("a");
     doc.set_attribute(a, "xlink:href", "/v");
     assert_eq!(doc.get_attribute_ns(a, Some(XLINK_NAMESPACE), "href"), None);
-    assert_eq!(doc.get_attribute_ns(a, None, "href"), Some("/v"));
+    assert_eq!(doc.get_attribute_ns(a, None, "href"), None);
+    assert_eq!(doc.get_attribute_ns(a, None, "xlink:href"), Some("/v"));
 }
 
 #[test]

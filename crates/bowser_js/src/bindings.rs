@@ -5410,6 +5410,14 @@ fn install_web_apis_inner(
                 )
                 .map_err(|_| AllocError)?;
                 def(heap, element_proto, "hasAttributeNS", Value::Object(f))?;
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "getAttributeNodeNS",
+                    n_get_attribute_node_ns,
+                    2,
+                )
+                .map_err(|_| AllocError)?;
+                def(heap, element_proto, "getAttributeNodeNS", Value::Object(f))?;
             }
             {
                 let f = crate::builtin_string_number::new_native_function(
@@ -15430,6 +15438,9 @@ const ATTR_BRAND_KEY: &str = "\u{0}bowser:attr-brand";
 const ATTR_CTX_KEY: &str = "\u{0}bowser:attr-ctx";
 const ATTR_NAME_KEY: &str = "\u{0}bowser:attr-name";
 const ATTR_VALUE_KEY: &str = "\u{0}bowser:attr-value";
+const ATTR_LOCAL_NAME_KEY: &str = "\u{0}bowser:attr-local-name";
+const ATTR_PREFIX_KEY: &str = "\u{0}bowser:attr-prefix";
+const ATTR_NAMESPACE_KEY: &str = "\u{0}bowser:attr-namespace";
 const ATTR_OWNER_KEY: &str = "\u{0}bowser:attr-owner";
 const ATTR_CACHE_KEY: &str = "\u{0}bowser:attr-cache";
 /// Mint handle of the Attr wrapper (see `attr_mint`); also the key for
@@ -15450,6 +15461,28 @@ fn attr_hidden_str(heap: &Heap, obj: Gc<Object>, key: &str) -> Option<String> {
         },
         None => None,
     }
+}
+
+/// Read a hidden string-or-null slot. `None` means the slot is absent,
+/// which lets older wrappers fall back to the qualified name.
+fn attr_hidden_opt_str(heap: &Heap, obj: Gc<Object>, key: &str) -> Option<Option<String>> {
+    match heap.get_property(obj, Wtf8::from_str(key)) {
+        Some(p) => match p.value {
+            Value::Str(ref s) => Some(Some(s.as_wtf8().to_string())),
+            Value::Null => Some(None),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+/// The name parts a freshly minted Attr reflects. `name` is the qualified
+/// name (`Attr.name`/`nodeName`); the other three are spec-partitioned.
+struct AttrParts<'a> {
+    name: &'a str,
+    local_name: &'a str,
+    prefix: Option<&'a str>,
+    namespace: Option<&'a str>,
 }
 
 fn attr_hidden_int(heap: &Heap, obj: Gc<Object>, key: &str) -> Option<i32> {
@@ -15700,7 +15733,7 @@ fn attr_mint(
     heap: &mut Heap,
     global: Gc<Object>,
     ctx: ContextId,
-    name: &str,
+    parts: AttrParts<'_>,
     value: &str,
     owner: Option<Gc<Object>>,
     wrapper: Option<Gc<Object>>,
@@ -15772,9 +15805,21 @@ fn attr_mint(
                 Property::data(Value::Int(handle as i32)),
             )?;
             heap.define_property_str(o, ATTR_SEQ_KEY, Property::data(Value::Int(seq as i32)))?;
-            let name_value = attr_string(heap, name)?;
+            let name_value = attr_string(heap, parts.name)?;
+            let local_value = attr_string(heap, parts.local_name)?;
+            let prefix_value = match parts.prefix {
+                Some(p) => attr_string(heap, p)?,
+                None => Value::Null,
+            };
+            let namespace_value = match parts.namespace {
+                Some(ns) => attr_string(heap, ns)?,
+                None => Value::Null,
+            };
             let value_value = attr_string(heap, value)?;
             heap.define_property_str(o, ATTR_NAME_KEY, Property::data(name_value))?;
+            heap.define_property_str(o, ATTR_LOCAL_NAME_KEY, Property::data(local_value))?;
+            heap.define_property_str(o, ATTR_PREFIX_KEY, Property::data(prefix_value))?;
+            heap.define_property_str(o, ATTR_NAMESPACE_KEY, Property::data(namespace_value))?;
             heap.define_property_str(o, ATTR_VALUE_KEY, Property::data(value_value))?;
             heap.define_property_str(
                 o,
@@ -15799,7 +15844,7 @@ fn attr_mint(
         // The cache push can collect too; root the finished Attr until the
         // wrapper links it in.
         with_temp_root(heap, Value::Object(obj), |heap| {
-            attr_cache_remember(heap, w, name, Value::Object(obj))
+            attr_cache_remember(heap, w, parts.name, Value::Object(obj))
         })?;
     }
     Ok(Value::Object(obj))
@@ -15934,7 +15979,9 @@ fn n_attr_local_name_get(
     _args: &[Value],
 ) -> Result<Value, NativeError> {
     let attr = attr_of(heap, this, "Attr", "get localName")?;
-    attr_string(heap, &attr_name_of(heap, attr))
+    let local = attr_hidden_str(heap, attr, ATTR_LOCAL_NAME_KEY)
+        .unwrap_or_else(|| attr_name_of(heap, attr));
+    attr_string(heap, &local)
 }
 
 fn n_attr_namespace_uri_get(
@@ -15942,13 +15989,19 @@ fn n_attr_namespace_uri_get(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, NativeError> {
-    attr_of(heap, this, "Attr", "get namespaceURI")?;
-    Ok(Value::Null)
+    let attr = attr_of(heap, this, "Attr", "get namespaceURI")?;
+    match attr_hidden_opt_str(heap, attr, ATTR_NAMESPACE_KEY).flatten() {
+        Some(ns) => attr_string(heap, &ns),
+        None => Ok(Value::Null),
+    }
 }
 
 fn n_attr_prefix_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
-    attr_of(heap, this, "Attr", "get prefix")?;
-    Ok(Value::Null)
+    let attr = attr_of(heap, this, "Attr", "get prefix")?;
+    match attr_hidden_opt_str(heap, attr, ATTR_PREFIX_KEY).flatten() {
+        Some(prefix) => attr_string(heap, &prefix),
+        None => Ok(Value::Null),
+    }
 }
 
 fn n_attr_specified_get(
@@ -16008,7 +16061,20 @@ fn n_create_attribute(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Va
         .borrow()
         .global
         .ok_or_else(|| attr_error("Document", "createAttribute", "context is gone"))?;
-    attr_mint(heap, global, ctx, &name, "", None, None)
+    attr_mint(
+        heap,
+        global,
+        ctx,
+        AttrParts {
+            name: &name,
+            local_name: &name,
+            prefix: None,
+            namespace: None,
+        },
+        "",
+        None,
+        None,
+    )
 }
 
 fn n_get_attribute_node(
@@ -16030,16 +16096,25 @@ fn n_get_attribute_node(
         .ok_or_else(|| attr_error("Element", M, "context is gone"))?
         .borrow()
         .live_document()?;
-    let key = attr_cache_key(&doc.borrow(), node, &name);
+    let (qualified, local, prefix, namespace) = doc
+        .borrow()
+        .attribute_parts_by_name(node, &name)
+        .unwrap_or_else(|| (name.clone(), name.clone(), None, None));
+    let key = attr_cache_key(&doc.borrow(), node, &qualified);
     if let Some(attr) = attr_cache_get(heap, wrapper, &key) {
         if matches!(attr, Value::Object(a) if attr_is_attached(heap, a)) {
             return Ok(attr);
         }
         attr_cache_forget(heap, wrapper, &key);
     }
-    let Some(value) = doc.borrow().get_attribute(node, &name).map(str::to_owned) else {
+    let Some(value) = doc
+        .borrow()
+        .get_attribute(node, &qualified)
+        .map(str::to_owned)
+    else {
         return Ok(Value::Null);
     };
+    let local_name = local.as_str();
     let rc = apis_rc(heap, this)?;
     let global = rc
         .borrow()
@@ -16051,7 +16126,77 @@ fn n_get_attribute_node(
         heap,
         global,
         ctx,
-        &key,
+        AttrParts {
+            name: &qualified,
+            local_name,
+            prefix: prefix.as_deref(),
+            namespace: namespace.as_deref(),
+        },
+        &value,
+        Some(wrapper),
+        Some(wrapper),
+    )
+}
+
+/// `Element.getAttributeNodeNS(namespace, localName)`.
+///
+/// The DOM crate owns the namespace matcher; this binding only maps the
+/// matched attribute to the same cached `Attr` wrapper that
+/// `getAttributeNode` would return for its qualified name.
+fn n_get_attribute_node_ns(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    const M: &str = "getAttributeNodeNS";
+    let (ctx, node, wrapper) = attr_element_context(heap, this, M)?;
+    if args.len() < 2 {
+        let msg = format!("2 arguments required, but only {} present", args.len());
+        return Err(attr_error("Element", M, &msg));
+    }
+    let ns = attr_ns_arg(heap, args[0])?;
+    let local_name = arg_to_string(heap, args[1])?;
+    let doc = crate::bindings::web_apis(ctx)
+        .ok_or_else(|| attr_error("Element", M, "context is gone"))?
+        .borrow()
+        .live_document()?;
+    let (qualified, local_name, prefix, namespace) =
+        match doc
+            .borrow()
+            .attribute_parts_ns(node, ns.as_deref(), &local_name)
+        {
+            Some(parts) => parts,
+            None => return Ok(Value::Null),
+        };
+    let key = attr_cache_key(&doc.borrow(), node, &qualified);
+    if let Some(attr) = attr_cache_get(heap, wrapper, &key) {
+        if matches!(attr, Value::Object(a) if attr_is_attached(heap, a)) {
+            return Ok(attr);
+        }
+        attr_cache_forget(heap, wrapper, &key);
+    }
+    let value = doc
+        .borrow()
+        .get_attribute_ns(node, ns.as_deref(), &local_name)
+        .map(str::to_owned)
+        .ok_or_else(|| attr_error("Element", M, "attribute is gone"))?;
+    let rc = apis_rc(heap, this)?;
+    let global = rc
+        .borrow()
+        .gc_roots
+        .borrow()
+        .global
+        .ok_or_else(|| attr_error("Element", M, "context is gone"))?;
+    attr_mint(
+        heap,
+        global,
+        ctx,
+        AttrParts {
+            name: &qualified,
+            local_name: &local_name,
+            prefix: prefix.as_deref(),
+            namespace: namespace.as_deref(),
+        },
         &value,
         Some(wrapper),
         Some(wrapper),
@@ -16473,8 +16618,25 @@ fn n_attr_clone_node(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Val
     let ctx = attr_ctx_of(heap, attr)
         .ok_or_else(|| attr_error("Attr", "cloneNode", "receiver has no context"))?;
     let name = attr_name_of(heap, attr);
+    let local_name =
+        attr_hidden_str(heap, attr, ATTR_LOCAL_NAME_KEY).unwrap_or_else(|| name.clone());
+    let prefix = attr_hidden_opt_str(heap, attr, ATTR_PREFIX_KEY).flatten();
+    let namespace = attr_hidden_opt_str(heap, attr, ATTR_NAMESPACE_KEY).flatten();
     let value = attr_value_of(heap, attr);
-    attr_mint(heap, global, ctx, &name, &value, None, None)
+    attr_mint(
+        heap,
+        global,
+        ctx,
+        AttrParts {
+            name: &name,
+            local_name: &local_name,
+            prefix: prefix.as_deref(),
+            namespace: namespace.as_deref(),
+        },
+        &value,
+        None,
+        None,
+    )
 }
 
 fn n_attr_lookup_prefix(
@@ -69478,6 +69640,69 @@ mod float_cluster_regression_tests {
             "(function(){var el=document.getElementById('s');var a=el.getAttributeNode('viewBox');el.removeAttribute('viewBox');el.setAttribute('viewBox','5 6 7 8');var b=el.getAttributeNode('viewBox');return [a.ownerElement===null,a.value,b!==a,b.value].join('|');})()",
         );
         assert_eq!(out, "true|1 2 3 4|true|5 6 7 8");
+    }
+
+    #[test]
+    fn attr_get_attribute_node_ns_parts_and_identity() {
+        let (mut vm, _ctx, _doc) = snap_page_vm(
+            "<html><body><svg id='s' xmlns:xlink='http://www.w3.org/1999/xlink' \
+             xmlns:xml='http://www.w3.org/XML/1998/namespace'> \
+             <a id='a' xlink:href='/u' xml:lang='en' data-z='1'>x</a></svg></body></html>",
+        );
+        let out = eval_str(
+            &mut vm,
+            r#"(function(){
+                var d = Object.getOwnPropertyDescriptor(Element.prototype, 'getAttributeNodeNS');
+                var a = document.getElementById('a');
+                var xlink = a.getAttributeNodeNS('http://www.w3.org/1999/xlink', 'href');
+                var xml = a.getAttributeNodeNS('http://www.w3.org/XML/1998/namespace', 'lang');
+                var plain = a.getAttributeNodeNS(null, 'data-z');
+                var nn = function(x) { return x === null ? 'null' : String(x); };
+                var parts = function(n) {
+                    return n === null ? 'null' : [nn(n.name), nn(n.localName), nn(n.prefix), nn(n.namespaceURI), nn(n.value)].join(':');
+                };
+                return [
+                    d.value.name, d.value.length,
+                    parts(xlink), parts(xml), parts(plain), parts(xlink.cloneNode(true)),
+                    xlink === a.getAttributeNode('xlink:href'),
+                    xml === a.getAttributeNode('xml:lang'),
+                    a.getAttributeNodeNS('http://www.w3.org/1999/xlink', 'nope') === null,
+                    a.getAttributeNodeNS(null, 'xlink:href') === null
+                ].join('|');
+            })()"#,
+        );
+        assert_eq!(
+            out,
+            "getAttributeNodeNS|2|\
+             xlink:href:href:xlink:http://www.w3.org/1999/xlink:/u|\
+             xml:lang:lang:xml:http://www.w3.org/XML/1998/namespace:en|\
+             data-z:data-z:null:null:1|\
+             xlink:href:href:xlink:http://www.w3.org/1999/xlink:/u|true|true|true|true"
+        );
+        let err = format!(
+            "{:?}",
+            vm.eval("document.getElementById('a').getAttributeNodeNS(null)")
+                .unwrap_err()
+        );
+        assert!(
+            err.contains("2 arguments required, but only 1 present"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn attr_html_qualified_name_is_its_own_local_name() {
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><div id='h' xlink:href='/u'></div></body></html>");
+        let out = eval_str(
+            &mut vm,
+            r#"(function(){
+                var el = document.getElementById('h');
+                var a = el.getAttributeNodeNS(null, 'xlink:href');
+                return a === null ? 'null' : [a.name, a.localName, String(a.prefix), String(a.namespaceURI), a.value].join('|');
+            })()"#,
+        );
+        assert_eq!(out, "xlink:href|xlink:href|null|null|/u");
     }
 
     #[test]
