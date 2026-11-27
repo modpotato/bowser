@@ -145,6 +145,9 @@ mod bindings_idb;
 /// timers on the shared timer heap, with an `IdleDeadline` object per
 /// fire (see `bindings_idle`).
 mod bindings_idle;
+/// `createImageBitmap()` and the `ImageBitmap` interface, backed by the
+/// shared image decoder (see `bindings_image_bitmap`).
+mod bindings_image_bitmap;
 /// Text-input selection: `setSelectionRange`/`select` and the three
 /// selection accessors on the shared element prototype (see
 /// `bindings_input_selection`).
