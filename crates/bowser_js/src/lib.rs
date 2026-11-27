@@ -120,6 +120,7 @@ mod bindings_dom_rect;
 mod bindings_dtl;
 /// `TextEncoder`/`TextDecoder` per the WHATWG Encoding Standard, installed
 /// on the page global next to the URL bindings.
+mod bindings_element_reflection;
 mod bindings_encoding;
 /// `Event`/`CustomEvent` constructors producing the same wrapped-event
 /// object shape the DOM event machinery already uses

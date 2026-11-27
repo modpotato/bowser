@@ -6022,6 +6022,8 @@ fn install_web_apis_inner(
             .map_err(|_| AllocError)?;
         crate::bindings_dataset::install_dataset(heap, global, element_proto)
             .map_err(|_| AllocError)?;
+        crate::bindings_element_reflection::install_element_reflection(heap, element_proto)
+            .map_err(|_| AllocError)?;
         Ok::<(), AllocError>(())
     })?;
 
