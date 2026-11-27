@@ -3443,6 +3443,42 @@ fn attribute_parts_ns_matches_namespaced_lookup() {
 }
 
 #[test]
+fn set_and_remove_attribute_ns_update_foreign_pairs() {
+    let (mut doc, _) = Document::parse_html(b"<svg><a id=\"l\" xlink:href=\"/u\">x</a></svg>");
+    let a = doc.get_element_by_id("l").expect("a");
+
+    // An existing namespaced pair is updated in place; its name keeps the
+    // parser's qualified spelling.
+    assert!(doc.set_attribute_ns(a, Some(XLINK_NAMESPACE), "xlink:href", "/v"));
+    assert_eq!(
+        doc.get_attribute_ns(a, Some(XLINK_NAMESPACE), "href"),
+        Some("/v")
+    );
+    assert_eq!(doc.get_attribute(a, "xlink:href"), Some("/v"));
+
+    // A new pair in a supported namespace gets the same stamp the parser
+    // would have given it.
+    assert!(doc.set_attribute_ns(a, Some(XLINK_NAMESPACE), "xlink:title", "t"));
+    assert_eq!(
+        doc.get_attribute_ns(a, Some(XLINK_NAMESPACE), "title"),
+        Some("t")
+    );
+
+    // Null namespace is the ordinary unnamespaced write path.
+    assert!(doc.set_attribute_ns(a, None, "data-z", "1"));
+    assert_eq!(doc.get_attribute_ns(a, None, "data-z"), Some("1"));
+
+    // Unsupported namespaces fail closed; the element is unchanged.
+    assert!(!doc.set_attribute_ns(a, Some("urn:bogus"), "p:local", "x"));
+    assert_eq!(doc.get_attribute_ns(a, Some("urn:bogus"), "local"), None);
+
+    assert!(doc.remove_attribute_ns(a, Some(XLINK_NAMESPACE), "href"));
+    assert_eq!(doc.get_attribute_ns(a, Some(XLINK_NAMESPACE), "href"), None);
+    assert!(!doc.remove_attribute_ns(a, Some(XLINK_NAMESPACE), "href"));
+    assert_eq!(doc.get_attribute(a, "xlink:title"), Some("t"));
+}
+
+#[test]
 fn foreign_attribute_adjustment_is_foreign_only() {
     // `xlink:href` on an HTML element is NOT adjusted.
     let (doc, _) = Document::parse_html(b"<div id=\"h\" xlink:href=\"/u\"></div>");

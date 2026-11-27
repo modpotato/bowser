@@ -2235,6 +2235,72 @@ impl Document {
         find_attr(&data.attributes, &data.namespace, name).map(Self::attribute_spec_parts)
     }
 
+    /// Set an attribute by `(namespace, localName)`, the DOM
+    /// `setAttributeNS` write path. Bowser stores namespace URIs only for
+    /// parser-created foreign attributes (XLink/XML/XMLNS), so an existing
+    /// namespaced pair is updated in place and a new one is created only in
+    /// those supported namespaces. Returns `false` for an unsupported
+    /// namespace (the caller reports a spec-parity error).
+    ///
+    /// The value/index/notification bookkeeping stays in
+    /// [`Document::set_attribute`]; only the namespace stamp is new here.
+    pub fn set_attribute_ns(
+        &mut self,
+        el: NodeId,
+        namespace: Option<&str>,
+        qualified_name: &str,
+        value: &str,
+    ) -> bool {
+        let local = qualified_name
+            .split_once(':')
+            .map_or(qualified_name, |(_, local)| local);
+        if let Some((stored, _, _, _)) = self.attribute_parts_ns(el, namespace, local) {
+            self.set_attribute(el, &stored, value);
+            return true;
+        }
+        if namespace.is_none() {
+            self.set_attribute(el, qualified_name, value);
+            return true;
+        }
+        let stamped = match namespace {
+            Some(XLINK_NAMESPACE) => XLINK_NAMESPACE,
+            Some(XML_NAMESPACE) => XML_NAMESPACE,
+            Some(XMLNS_NAMESPACE) => XMLNS_NAMESPACE,
+            _ => return false,
+        };
+        self.set_attribute(el, qualified_name, value);
+        if let Some(data) = self.element_data_mut(el) {
+            // The just-pushed attribute is the last match: an unnamespaced
+            // attribute with the same qualified name may predate this call.
+            if let Some(a) = data
+                .attributes
+                .iter_mut()
+                .rev()
+                .find(|a| a.name.as_str() == qualified_name)
+            {
+                a.namespace = Some(stamped);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Remove the attribute found by `(namespace, localName)`, the DOM
+    /// `removeAttributeNS` write path. Returns `false` when no such
+    /// attribute is present (a spec no-op).
+    pub fn remove_attribute_ns(
+        &mut self,
+        el: NodeId,
+        namespace: Option<&str>,
+        local: &str,
+    ) -> bool {
+        let Some((qualified, _, _, _)) = self.attribute_parts_ns(el, namespace, local) else {
+            return false;
+        };
+        self.remove_attribute(el, &qualified);
+        true
+    }
+
     /// Set an attribute, replacing any existing one with the same name.
     /// For HTML-namespace elements the stored name is ASCII-lowercased
     /// (matching DOM `setAttribute` on HTML documents).

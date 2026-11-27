@@ -5418,6 +5418,22 @@ fn install_web_apis_inner(
                 )
                 .map_err(|_| AllocError)?;
                 def(heap, element_proto, "getAttributeNodeNS", Value::Object(f))?;
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "setAttributeNS",
+                    n_set_attribute_ns,
+                    3,
+                )
+                .map_err(|_| AllocError)?;
+                def(heap, element_proto, "setAttributeNS", Value::Object(f))?;
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "removeAttributeNS",
+                    n_remove_attribute_ns,
+                    2,
+                )
+                .map_err(|_| AllocError)?;
+                def(heap, element_proto, "removeAttributeNS", Value::Object(f))?;
             }
             {
                 let f = crate::builtin_string_number::new_native_function(
@@ -17655,6 +17671,190 @@ fn n_has_attribute_ns(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Va
         doc.get_attribute_ns(node, ns.as_deref(), &local_name)
             .is_some(),
     ))
+}
+
+fn ns_attr_error(method: &str, message: &str) -> NativeError {
+    err_type(format!("{method}: {message}"))
+}
+
+/// WebIDL `validate and extract` for `setAttributeNS`/`removeAttributeNS`.
+/// The engine has no `DOMException`; a `NamespaceError` surfaces as a
+/// TypeError whose message names the DOM exception (the same shape used by
+/// the other DOM-name-as-message binding errors).
+fn ns_attr_parts<'a>(
+    method: &str,
+    ns: Option<&'a str>,
+    qualified: &'a str,
+) -> Result<(Option<&'a str>, &'a str), NativeError> {
+    if !crate::bindings_dom_extras::is_valid_attribute_name(qualified) {
+        return Err(ns_attr_error(
+            method,
+            "InvalidCharacterError: invalid attribute name",
+        ));
+    }
+    let (prefix, local) = match qualified.split_once(':') {
+        Some((prefix, local)) => (Some(prefix), local),
+        None => (None, qualified),
+    };
+    match (prefix, ns) {
+        (Some("xml"), Some(bowser_dom::XML_NAMESPACE))
+        | (Some("xmlns"), Some(bowser_dom::XMLNS_NAMESPACE)) => {}
+        (Some("xml"), _) | (Some("xmlns"), _) => {
+            return Err(ns_attr_error(method, "NamespaceError: reserved prefix"));
+        }
+        (Some(_), None) => {
+            return Err(ns_attr_error(
+                method,
+                "NamespaceError: a prefix cannot be used with a null namespace",
+            ));
+        }
+        (None, Some(_)) if qualified.contains(':') => {
+            return Err(ns_attr_error(
+                method,
+                "NamespaceError: invalid qualified name",
+            ));
+        }
+        _ => {}
+    }
+    Ok((prefix, local))
+}
+
+/// `Element.setAttributeNS(namespace, qualifiedName, value)`.
+///
+/// Bowser stores namespace URIs only for the three parser-adjusted foreign
+/// namespaces (XLink/XML/XMLNS), so a new attribute in another namespace is
+/// rejected instead of being silently stored as unnamespaced. See the module
+/// docs on [`Document::set_attribute_ns`] for the DOM-side bookkeeping.
+fn n_set_attribute_ns(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    const METHOD: &str = "setAttributeNS";
+    if args.len() < 3 {
+        return Err(ns_attr_error(
+            METHOD,
+            &format!("3 arguments required, but only {} present", args.len()),
+        ));
+    }
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let ns = attr_ns_arg(heap, args[0])?;
+    let qualified = arg_to_string(heap, args[1])?;
+    let value = arg_to_string(heap, args[2])?;
+    let (_, local) = ns_attr_parts(METHOD, ns.as_deref(), &qualified)?;
+
+    // Resolve against the live DOM before mutating: an existing pair keeps
+    // its parser-spelled qualified name, and only that spelling invalidates
+    // the matching Attr wrapper cache entry.
+    let (existing, supported) = {
+        let g = rc.borrow();
+        let doc = g.live_document()?;
+        let doc = doc.borrow();
+        let existing = doc
+            .attribute_parts_ns(node, ns.as_deref(), local)
+            .map(|parts| parts.0);
+        let supported = matches!(
+            ns.as_deref(),
+            None | Some(bowser_dom::XLINK_NAMESPACE)
+                | Some(bowser_dom::XML_NAMESPACE)
+                | Some(bowser_dom::XMLNS_NAMESPACE)
+        );
+        (existing, supported)
+    };
+    if !supported {
+        return Err(ns_attr_error(
+            METHOD,
+            "NamespaceError: this namespace cannot be stored by Bowser's DOM",
+        ));
+    }
+
+    match existing {
+        Some(name) => {
+            // Root both strings: `n_set_attribute` allocates while writing.
+            let name = heap
+                .alloc_str(&name)
+                .map_err(|_| NativeError::OutOfMemory)?;
+            let value = heap
+                .alloc_str(&value)
+                .map_err(|_| NativeError::OutOfMemory)?;
+            with_temp_root(heap, Value::Str(name), |heap| {
+                with_temp_root(heap, Value::Str(value), |heap| {
+                    n_set_attribute(heap, this, &[Value::Str(name), Value::Str(value)])
+                })
+            })?;
+        }
+        None if ns.is_none() => {
+            // Convert once: passing `args[1]` through would re-run a
+            // user-defined `toString` and could write a different name.
+            let name = heap
+                .alloc_str(&qualified)
+                .map_err(|_| NativeError::OutOfMemory)?;
+            let value = heap
+                .alloc_str(&value)
+                .map_err(|_| NativeError::OutOfMemory)?;
+            with_temp_root(heap, Value::Str(name), |heap| {
+                with_temp_root(heap, Value::Str(value), |heap| {
+                    n_set_attribute(heap, this, &[Value::Str(name), Value::Str(value)])
+                })
+            })?;
+        }
+        None => {
+            let g = rc.borrow();
+            let doc = g.live_document()?;
+            if !doc
+                .borrow_mut()
+                .set_attribute_ns(node, ns.as_deref(), &qualified, &value)
+            {
+                return Err(ns_attr_error(
+                    METHOD,
+                    "NamespaceError: this namespace cannot be stored by Bowser's DOM",
+                ));
+            }
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+/// `Element.removeAttributeNS(namespace, localName)`.
+///
+/// A missing attribute is a silent no-op (Chrome parity); an existing pair
+/// goes through `removeAttribute` so the detached Attr wrapper is frozen and
+/// evicted from the cache exactly as on the non-NS path.
+fn n_remove_attribute_ns(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, NativeError> {
+    const METHOD: &str = "removeAttributeNS";
+    if args.len() < 2 {
+        return Err(ns_attr_error(
+            METHOD,
+            &format!("2 arguments required, but only {} present", args.len()),
+        ));
+    }
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let g = rc.borrow();
+        target_node(heap, this, &g)?
+    };
+    let ns = attr_ns_arg(heap, args[0])?;
+    let local = arg_to_string(heap, args[1])?;
+    let qualified = {
+        let g = rc.borrow();
+        let doc = g.live_document()?;
+        doc.borrow()
+            .attribute_parts_ns(node, ns.as_deref(), &local)
+            .map(|parts| parts.0)
+    };
+    if let Some(name) = qualified {
+        let name = heap
+            .alloc_str(&name)
+            .map_err(|_| NativeError::OutOfMemory)?;
+        with_temp_root(heap, Value::Str(name), |heap| {
+            n_remove_attribute(heap, this, &[Value::Str(name)])
+        })?;
+    }
+    Ok(Value::Undefined)
 }
 
 fn n_set_attribute(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
@@ -69688,6 +69888,95 @@ mod float_cluster_regression_tests {
             err.contains("2 arguments required, but only 1 present"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn attr_namespace_mutators_keep_wrapper_identity_and_cache_integrity() {
+        let (mut vm, _ctx, _doc) = snap_page_vm(
+            "<html><body><svg id='s' xmlns:xlink='http://www.w3.org/1999/xlink' \
+             xmlns:xml='http://www.w3.org/XML/1998/namespace'> \
+             <a id='a' xlink:href='/u' xml:lang='en' data-z='1'>x</a></svg></body></html>",
+        );
+        let out = eval_str(
+            &mut vm,
+            r#"(function(){
+                var setD = Object.getOwnPropertyDescriptor(Element.prototype, 'setAttributeNS');
+                var remD = Object.getOwnPropertyDescriptor(Element.prototype, 'removeAttributeNS');
+                var el = document.getElementById('a');
+                var xlink = el.getAttributeNodeNS('http://www.w3.org/1999/xlink', 'href');
+                var xml = el.getAttributeNodeNS('http://www.w3.org/XML/1998/namespace', 'lang');
+                el.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '/v');
+                var same = el.getAttributeNodeNS('http://www.w3.org/1999/xlink', 'href') === xlink
+                    && xlink.value === '/v';
+                el.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:title', 't');
+                var title = el.getAttributeNodeNS('http://www.w3.org/1999/xlink', 'title');
+                el.setAttributeNS(null, 'data-z', '2');
+                var plain = el.getAttributeNode('data-z');
+                // A null namespace does not match a namespaced attribute, even
+                // when the qualified name is supplied verbatim (Chrome parity).
+                el.removeAttributeNS(null, 'xlink:href');
+                var nullNsKept = el.getAttributeNodeNS('http://www.w3.org/1999/xlink', 'href') === xlink;
+                el.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+                var detached = xlink.ownerElement === null && xlink.value === '/v'
+                    && el.getAttributeNodeNS('http://www.w3.org/1999/xlink', 'href') === null;
+                return [
+                    setD.value.name, setD.value.length,
+                    remD.value.name, remD.value.length,
+                    same,
+                    title === null ? 'null' : [title.name, title.localName, String(title.prefix), String(title.namespaceURI), title.value].join(':'),
+                    nullNsKept, plain.value, detached,
+                    xml.value, el.getAttributeNodeNS(null, 'data-z').value
+                ].join('|');
+            })()"#,
+        );
+        assert_eq!(
+            out,
+            "setAttributeNS|3|removeAttributeNS|2|true|\
+             xlink:title:title:xlink:http://www.w3.org/1999/xlink:t|true|2|true|en|2"
+        );
+
+        // Unsupported namespaces and malformed qualified names fail closed
+        // before any DOM write; a missing argument still throws by arity.
+        let err = format!(
+            "{:?}",
+            vm.eval("document.getElementById('a').setAttributeNS('urn:bogus', 'p:local', 'x')")
+                .unwrap_err()
+        );
+        assert!(err.contains("NamespaceError"), "{err}");
+        let err = format!(
+            "{:?}",
+            vm.eval("document.getElementById('a').setAttributeNS(null, 'p:local', 'x')")
+                .unwrap_err()
+        );
+        assert!(err.contains("NamespaceError"), "{err}");
+        let err = format!(
+            "{:?}",
+            vm.eval("document.getElementById('a').removeAttributeNS(null)")
+                .unwrap_err()
+        );
+        assert!(
+            err.contains("2 arguments required, but only 1 present"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn attr_html_namespace_mutators_use_local_names() {
+        let (mut vm, _ctx, _doc) =
+            snap_page_vm("<html><body><div id='h' data-z='/u'></div></body></html>");
+        let out = eval_str(
+            &mut vm,
+            r#"(function(){
+                var el = document.getElementById('h');
+                var a = el.getAttributeNodeNS(null, 'data-z');
+                el.setAttributeNS(null, 'data-z', '/v');
+                var same = el.getAttributeNodeNS(null, 'data-z') === a && a.value === '/v';
+                el.removeAttributeNS(null, 'data-z');
+                return [same, a.ownerElement === null, a.value,
+                    el.getAttributeNodeNS(null, 'data-z') === null].join('|');
+            })()"#,
+        );
+        assert_eq!(out, "true|true|/v|true");
     }
 
     #[test]
