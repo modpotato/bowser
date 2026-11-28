@@ -5468,6 +5468,20 @@ fn install_web_apis_inner(
                 def(heap, element_proto, "cloneNode", Value::Object(f))?;
             }
             def_native(heap, element_proto, "insertBefore", n_insert_before)?;
+            // `Element.moveBefore(node, child?)`: same arity as
+            // `insertBefore`, but a state-preserving atomic move
+            // (Chrome 112+). Installed with explicit name/length like
+            // `replaceChildren` rather than bare `def_native`.
+            {
+                let f = crate::builtin_string_number::new_native_function(
+                    heap,
+                    "moveBefore",
+                    n_move_before,
+                    2,
+                )
+                .map_err(|_| AllocError)?;
+                def(heap, element_proto, "moveBefore", Value::Object(f))?;
+            }
             def_native(heap, element_proto, "removeChild", n_remove_child)?;
             // ChildNode / ParentNode / adjacent-position tree mutation
             // (DOM §4.2.3 / §4.4.4 / §4.5): `remove` plus the variadic
@@ -18474,6 +18488,98 @@ fn n_insert_before(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value
         after_dom_mutation(heap, &mut g, &[op])?;
     }
     wrap_node(heap, &mut g, child).map_err(|_| NativeError::OutOfMemory)
+}
+
+/// `Element.moveBefore(node, child?)` — a *state-preserving* atomic
+/// move. Unlike `insertBefore`, it deliberately does not destroy and
+/// recreate the moved node's state (iframe browsing contexts, CSS
+/// transitions, fullscreen/popover state, etc.). Bowser has no separate
+/// rendering-state token per node, so moving an already-live wrapper is
+/// atomic by construction: we re-parent the arena node once and update
+/// just the wrappers, without the remove+insert pair that would drop a
+/// wrapper. The DOM constraints are enforced here (Chrome parity), then
+/// `Document::insert_before` performs the single re-parent.
+fn n_move_before(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    if args.len() < 2 {
+        return Err(err_type(format!(
+            "moveBefore: 2 arguments required, but only {} present.",
+            args.len()
+        )));
+    }
+    let rc = apis_rc(heap, this)?;
+    if !matches!(args[0], Value::Object(_)) {
+        return Err(err_type("moveBefore: parameter 1 is not of type 'Node'"));
+    }
+    let (parent, node) = {
+        let g = rc.borrow();
+        (
+            target_node(heap, this, &g)?,
+            target_node(heap, args[0], &g)?,
+        )
+    };
+    let before = if args[1].is_null() || args[1].is_undefined() {
+        None
+    } else {
+        if !matches!(args[1], Value::Object(_)) {
+            return Err(err_type("moveBefore: parameter 2 is not of type 'Node'"));
+        }
+        let g = rc.borrow();
+        let before = target_node(heap, args[1], &g)?;
+        let doc = g.live_document()?;
+        if doc.borrow().parent(before) != Some(parent) {
+            return Err(err_type(
+                "moveBefore: The node before which the new node is to be inserted is not a child of this node.",
+            ));
+        }
+        Some(before)
+    };
+
+    // Chrome's pre-insert checks for `moveBefore`. The DOM crate's
+    // `insert_before` is fail-closed, but it reports invalid moves as a
+    // silent no-op; the JS binding must surface the DOMException names.
+    {
+        let g = rc.borrow();
+        let doc = g.live_document()?;
+        let doc = doc.borrow();
+        check_can_parent(&doc, parent, "moveBefore")?;
+        if matches!(doc.kind(node), NodeKind::Document) || doc.is_shadow_root(node) {
+            return Err(err_type(
+                "moveBefore: State-preserving atomic move cannot be performed on nodes participating in an invalid hierarchy.",
+            ));
+        }
+        // MoveBefore needs an existing tree position: a freshly created
+        // detached node is rejected (Chrome 158), unlike insertBefore.
+        if doc.parent(node).is_none() {
+            return Err(err_type(
+                "moveBefore: State-preserving atomic move cannot be performed on nodes participating in an invalid hierarchy.",
+            ));
+        }
+        let mut cursor = Some(parent);
+        while let Some(c) = cursor {
+            if c == node {
+                return Err(err_type(
+                    "moveBefore: The new child element contains the parent.",
+                ));
+            }
+            cursor = doc.parent(c);
+        }
+    }
+
+    let old_parent = rc.borrow().live_document()?.borrow().parent(node);
+    {
+        let rc_doc = rc.borrow().live_document()?;
+        rc_doc.borrow_mut().insert_before(parent, node, before);
+    }
+    {
+        let mut g = rc.borrow_mut();
+        let mut touched = vec![parent, node];
+        if let Some(old) = old_parent.filter(|old| *old != parent) {
+            touched.push(old);
+        }
+        after_dom_mutation(heap, &mut g, &touched)?;
+        // Chrome's `moveBefore` returns undefined (it is not `insertBefore`).
+        Ok(Value::Undefined)
+    }
 }
 
 fn n_remove_child(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
@@ -46765,6 +46871,135 @@ mod tests {
         let err = call_method_err(&mut fx, outer, n_insert_adjacent_element, &[pos, outer]);
         assert!(matches!(err, NativeError::TypeError(_)), "got {err:?}");
         assert_eq!(child_node_ids(&fx, outer), Vec::<String>::new());
+    }
+
+    #[test]
+    fn element_mutation_move_before_shape_and_reorder() {
+        let mut fx = setup(
+            "<html><body><div id=\"p\"><i id=\"a\">A</i><i id=\"b\">B</i></div></body></html>",
+        );
+        // `new_native_function` pins the WebIDL shape: name and length 2.
+        let doc = global_prop(&fx, "document");
+        let f = prop_on_chain(&fx.heap, doc, "moveBefore").unwrap();
+        let Value::Object(o) = f else {
+            panic!("moveBefore is not callable")
+        };
+        assert_eq!(
+            fx.heap
+                .get_property(o, Wtf8::from_str("name"))
+                .unwrap()
+                .value,
+            str_val(&mut fx, "moveBefore")
+        );
+        assert_eq!(
+            fx.heap
+                .get_property(o, Wtf8::from_str("length"))
+                .unwrap()
+                .value,
+            Value::Int(2)
+        );
+        let p = call_get_element_by_id(&mut fx, "p");
+        let a = call_get_element_by_id(&mut fx, "a");
+        let b = call_get_element_by_id(&mut fx, "b");
+        assert_eq!(
+            call_method(&mut fx, p, n_move_before, &[b, a]),
+            Value::Undefined
+        );
+        assert_eq!(
+            child_node_ids(&fx, p),
+            vec!["b".to_string(), "a".to_string()]
+        );
+        // `null` reference moves to the end; a self reference is a no-op.
+        assert_eq!(
+            call_method(&mut fx, p, n_move_before, &[a, Value::Null]),
+            Value::Undefined
+        );
+        assert_eq!(
+            child_node_ids(&fx, p),
+            vec!["b".to_string(), "a".to_string()]
+        );
+        assert_eq!(
+            call_method(&mut fx, p, n_move_before, &[b, b]),
+            Value::Undefined
+        );
+        assert_eq!(
+            child_node_ids(&fx, p),
+            vec!["b".to_string(), "a".to_string()]
+        );
+    }
+
+    #[test]
+    fn element_mutation_move_before_moves_across_parents_and_returns_undefined() {
+        let mut fx = setup(
+            "<html><body><div id=\"p\"><i id=\"a\">A</i><i id=\"b\">B</i></div><div id=\"q\"></div></body></html>",
+        );
+        let p = call_get_element_by_id(&mut fx, "p");
+        let q = call_get_element_by_id(&mut fx, "q");
+        let a = call_get_element_by_id(&mut fx, "a");
+        let back = call_method(&mut fx, q, n_move_before, &[a, Value::Undefined]);
+        assert_eq!(back, Value::Undefined);
+        assert_eq!(child_node_ids(&fx, p), vec!["b".to_string()]);
+        assert_eq!(child_node_ids(&fx, q), vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn element_mutation_move_before_validates_nodes_and_positions() {
+        let mut fx = setup(
+            "<html><body id=\"body\"><div id=\"p\"><i id=\"a\">A</i><i id=\"b\">B</i></div><div id=\"q\"></div></body></html>",
+        );
+        let p = call_get_element_by_id(&mut fx, "p");
+        let q = call_get_element_by_id(&mut fx, "q");
+        let a = call_get_element_by_id(&mut fx, "a");
+        let body = call_get_element_by_id(&mut fx, "body");
+        let err = call_method_err(&mut fx, p, n_move_before, &[a]);
+        assert!(
+            format!("{err:?}").contains("2 arguments required"),
+            "{err:?}"
+        );
+        let err = call_method_err(&mut fx, p, n_move_before, &[Value::Int(1), a]);
+        assert!(format!("{err:?}").contains("not of type 'Node'"), "{err:?}");
+        // `q` is a sibling of `p`, so it is not a valid child position.
+        let err = call_method_err(&mut fx, p, n_move_before, &[a, q]);
+        assert!(format!("{err:?}").contains("not a child"), "{err:?}");
+        // An ancestor of the destination is an invalid hierarchy.
+        let err = call_method_err(&mut fx, p, n_move_before, &[body, a]);
+        assert!(
+            format!("{err:?}").contains("contains the parent"),
+            "{err:?}"
+        );
+        // A freshly created detached node is not an existing tree position.
+        let doc_val = global_prop(&fx, "document");
+        let tag_val = str_val(&mut fx, "i");
+        let detached = n_create_element(&mut fx.heap, doc_val, &[tag_val]).unwrap();
+        let err = call_method_err(&mut fx, p, n_move_before, &[detached, Value::Null]);
+        assert!(format!("{err:?}").contains("invalid hierarchy"), "{err:?}");
+        // Rejected moves leave the tree untouched.
+        assert_eq!(
+            child_node_ids(&fx, p),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert_eq!(child_node_ids(&fx, q), Vec::<String>::new());
+    }
+
+    #[test]
+    fn element_mutation_move_before_works_from_page_script() {
+        let mut vm = Vm::new();
+        let (doc, _) = Document::parse_html(
+            b"<html><body><div id=\"p\"><i id=\"a\">A</i><i id=\"b\">B</i></div><div id=\"q\"></div></body></html>",
+        );
+        let doc = Rc::new(RefCell::new(doc));
+        let base = bowser_url::parse("http://example.com/", None).unwrap();
+        let _ctx = ContextId(
+            vm.install_page_web_apis(doc.clone(), base, "BowserTest/1.0")
+                .expect("production install"),
+        );
+        assert_eq!(
+            node_list_str(
+                &mut vm,
+                "(function(){                    var p = document.getElementById('p');                    var q = document.getElementById('q');                    var a = document.getElementById('a');                    var b = document.getElementById('b');                    var back = p.moveBefore(b, a);                    var back2 = q.moveBefore(a, null);                    var out = function(el){                       var r=[];                       for (var i=0;i<el.childNodes.length;i++) {                         r.push(el.childNodes[i].id);                       }                       return r.join(',');                    };                    return (back===b) + '/' + (back2===a) + '/' + out(p) + '/' + out(q) + '/' + (typeof Element.prototype.moveBefore) + '/' + Element.prototype.moveBefore.length;                  })();"
+            ),
+            "false/false/b/a/function/2"
+        );
     }
 
     #[test]
