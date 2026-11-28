@@ -9,7 +9,9 @@
 //! * `language` / `languages` — the context's language preference;
 //! * `onLine` — online/offline status;
 //! * `pdfViewerEnabled` — whether embedded PDF is available;
-//! * `userAgentData` — a small, immutable `NavigatorUAData` shape.
+//! * `userAgentData` — a small, immutable `NavigatorUAData` shape;
+//! * `userActivation` — a SameObject `UserActivation` view with two boolean
+//!   accessors and a matching global interface object.
 //!
 //! # Storage model
 //!
@@ -34,15 +36,21 @@
 //! * `userAgentData` is a plain object with static brand data and a
 //!   `getHighEntropyValues()` thenable; it is not a WebIDL interface
 //!   object with a prototype chain.
+//! * `userActivation` starts at `false`/`false`: the engine has no real
+//!   user-activation tracking. An embedder can write [`UA_HAS_BEEN_ACTIVE_KEY`]
+//!   and [`UA_IS_ACTIVE_KEY`] on the stable view to expose its own state. The
+//!   `userActivation` accessor is an own property on the navigator wrapper
+//!   rather than on a separate `Navigator.prototype`, as with the other
+//!   details here.
 //!
 //! # Wiring
 //!
 //! Call `install_navigator_details(heap, global, ctx)` from
 //! `install_web_apis_inner` immediately after the base `navigator` is
 //! installed. There is no teardown hook (no host state).
-use crate::bindings::{ApiError, CTX_KEY, ContextId, web_apis};
+use crate::bindings::{ApiError, CTX_KEY, ContextId, web_apis, with_temp_root};
 use crate::builtin_string_number::new_native_function;
-use crate::gc::{Gc, Heap};
+use crate::gc::{AllocError, Gc, Heap, PropKey, WellKnown};
 use crate::value::{AccessorProp, NativeError, Object, ObjectKind, Property, Value};
 use crate::wtf8::Wtf8;
 use std::env;
@@ -55,6 +63,20 @@ pub const NAV_ONLINE_KEY: &str = "\u{0}bowser:navigator-details:online";
 /// `CTX_KEY` — bare test heaps only; production `navigator` already has
 /// one on the global but not necessarily on `navigator` itself).
 pub const NAV_CTX_KEY: &str = "\u{0}bowser:navigator-details:ctx";
+
+/// Hidden key on the stable `navigator.userActivation` object carrying the
+/// context id. The interface's accessors use it as their brand, so a forged
+/// plain object cannot read the activation state.
+pub const UA_CTX_KEY: &str = "\u{0}bowser:user-activation:ctx";
+
+/// Hidden key on `navigator` holding the SameObject `userActivation` view.
+pub const NAV_USER_ACTIVATION_KEY: &str = "\u{0}bowser:navigator-details:user-activation";
+
+/// Embedder override for `hasBeenActive` (a `Value::Bool`); absent means false.
+pub const UA_HAS_BEEN_ACTIVE_KEY: &str = "\u{0}bowser:user-activation:has-been-active";
+
+/// Embedder override for `isActive` (a `Value::Bool`); absent means false.
+pub const UA_IS_ACTIVE_KEY: &str = "\u{0}bowser:user-activation:is-active";
 
 fn type_err(msg: &str) -> NativeError {
     NativeError::TypeError(msg.to_string())
@@ -188,6 +210,64 @@ fn n_pdf_viewer_enabled(
     Ok(Value::Bool(false))
 }
 
+fn activation_of(heap: &Heap, this: Value) -> Result<Gc<Object>, NativeError> {
+    match this {
+        Value::Object(o) if heap.get_property(o, Wtf8::from_str(UA_CTX_KEY)).is_some() => Ok(o),
+        _ => Err(type_err("Illegal invocation")),
+    }
+}
+
+fn activation_bool(heap: &Heap, obj: Gc<Object>, key: &str) -> bool {
+    matches!(
+        heap.get_property(obj, Wtf8::from_str(key)),
+        Some(Property {
+            value: Value::Bool(true),
+            ..
+        })
+    )
+}
+
+fn n_activation_has_been_active(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let obj = activation_of(heap, this)?;
+    Ok(Value::Bool(activation_bool(
+        heap,
+        obj,
+        UA_HAS_BEEN_ACTIVE_KEY,
+    )))
+}
+
+fn n_activation_is_active(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let obj = activation_of(heap, this)?;
+    Ok(Value::Bool(activation_bool(heap, obj, UA_IS_ACTIVE_KEY)))
+}
+
+fn n_user_activation_get(
+    heap: &mut Heap,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    let nav = navigator_of(heap, this)?;
+    heap.get_property(nav, Wtf8::from_str(NAV_USER_ACTIVATION_KEY))
+        .map(|p| p.value)
+        .ok_or_else(|| type_err("Illegal invocation"))
+}
+
+fn n_user_activation_ctor(
+    _heap: &mut Heap,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, NativeError> {
+    Err(type_err("Illegal constructor"))
+}
+
 /// `navigator.userAgentData.brands` — a fixed, array-of-brands snapshot.
 fn build_brands(heap: &mut Heap) -> Result<Gc<Object>, NativeError> {
     let arr = heap
@@ -289,6 +369,88 @@ fn build_user_agent_data(heap: &mut Heap, ctx: u32) -> Result<Gc<Object>, Native
     Ok(data)
 }
 
+/// Build the `UserActivation` interface object and give `ua` its prototype.
+///
+/// The prototype and constructor are rooted by the global's `UserActivation`
+/// property for the lifetime of the realm; no Rust-side handle table is used.
+fn install_user_activation_shape(
+    heap: &mut Heap,
+    global: Gc<Object>,
+    ua: Gc<Object>,
+) -> Result<(), ApiError> {
+    let proto = heap
+        .alloc_object(Object::new(ObjectKind::Ordinary))
+        .map_err(|_| ApiError::OutOfMemory)?;
+    with_temp_root(heap, Value::Object(proto), |heap| {
+        type Getter = fn(&mut Heap, Value, &[Value]) -> Result<Value, NativeError>;
+        for (name, f) in [
+            ("hasBeenActive", n_activation_has_been_active as Getter),
+            ("isActive", n_activation_is_active as Getter),
+        ] {
+            let getter = new_native_function(heap, name, f, 0).map_err(|_| AllocError)?;
+            let mut prop = AccessorProp::new(Value::Object(getter), Value::Undefined);
+            prop.enumerable = true;
+            prop.configurable = true;
+            heap.define_accessor_str(proto, name, prop)?;
+        }
+        let sym = heap.well_known_symbol(WellKnown::ToStringTag)?;
+        let tag = heap.alloc_str("UserActivation")?;
+        heap.define_property_key(
+            proto,
+            PropKey::Symbol(sym),
+            Property {
+                value: Value::Str(tag),
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        )?;
+        let ctor = crate::builtin_reflect_proxy::new_native_constructor(
+            heap,
+            "UserActivation",
+            n_user_activation_ctor,
+            0,
+        )
+        .map_err(|_| AllocError)?;
+        with_temp_root(heap, Value::Object(ctor), |heap| {
+            heap.define_property_str(
+                proto,
+                "constructor",
+                Property {
+                    value: Value::Object(ctor),
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            )?;
+            heap.define_property_str(
+                ctor,
+                "prototype",
+                Property {
+                    value: Value::Object(proto),
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            )?;
+            heap.define_property_str(
+                global,
+                "UserActivation",
+                Property {
+                    value: Value::Object(ctor),
+                    writable: true,
+                    enumerable: false,
+                    configurable: true,
+                },
+            )?;
+            Ok::<(), AllocError>(())
+        })?;
+        Ok::<(), AllocError>(())
+    })?;
+    heap.set_prototype(ua, Value::Object(proto));
+    Ok(())
+}
+
 /// Install the detail accessors on the page's existing `navigator` object.
 /// If no `navigator` exists a fresh one is created on `global`.
 pub fn install_navigator_details(
@@ -321,6 +483,7 @@ pub fn install_navigator_details(
         ("languages", n_languages),
         ("onLine", n_on_line),
         ("pdfViewerEnabled", n_pdf_viewer_enabled),
+        ("userActivation", n_user_activation_get),
     ];
     for (name, f) in getters {
         let getter = new_native_function(heap, name, *f, 0).map_err(|_| ApiError::OutOfMemory)?;
@@ -329,6 +492,24 @@ pub fn install_navigator_details(
         prop.configurable = true;
         heap.define_accessor_str(navigator, name, prop)?;
     }
+
+    // `navigator.userActivation` is SameObject in Chrome. The object is
+    // rooted by the `NAV_USER_ACTIVATION_KEY` property on `navigator`, which
+    // is itself reachable from the global; `with_temp_root` keeps it alive
+    // while the constructor and prototype are allocated.
+    let ua = heap
+        .alloc_object(Object::new(ObjectKind::Ordinary))
+        .map_err(|_| ApiError::OutOfMemory)?;
+    with_temp_root(heap, Value::Object(ua), |heap| {
+        heap.define_property_str(ua, UA_CTX_KEY, Property::data(Value::Int(ctx.0 as i32)))?;
+        install_user_activation_shape(heap, global, ua)?;
+        heap.define_property_str(
+            navigator,
+            NAV_USER_ACTIVATION_KEY,
+            Property::data(Value::Object(ua)),
+        )?;
+        Ok::<(), ApiError>(())
+    })?;
 
     let ua_data = build_user_agent_data(heap, ctx.0).map_err(|_| ApiError::OutOfMemory)?;
     heap.define_property_str(
@@ -494,6 +675,156 @@ mod tests {
             heap.get_property(global, Wtf8::from_str("navigator"))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn user_activation_surface_matches_chrome() {
+        let mut fx = setup();
+        let src = r#"
+            (function () {
+                var ua = navigator.userActivation;
+                // Engine-wide divergence: detail accessors are own
+                // properties on the navigator wrapper, not on a separate
+                // Navigator.prototype.
+                var d = Object.getOwnPropertyDescriptor(navigator, "userActivation");
+                return [
+                    typeof ua,
+                    Object.prototype.toString.call(ua),
+                    ua instanceof UserActivation,
+                    navigator.userActivation === ua,
+                    typeof UserActivation,
+                    UserActivation.length,
+                    d.enumerable,
+                    d.configurable,
+                    typeof d.get
+                ].join(',');
+            })()
+        "#;
+        assert_eq!(
+            eval(&mut fx, src),
+            "object,[object UserActivation],true,true,function,0,true,true,function"
+        );
+        assert_eq!(
+            eval(
+                &mut fx,
+                "Object.getOwnPropertyNames(UserActivation.prototype).join(',')"
+            ),
+            // Engine-wide divergence: `getOwnPropertyNames` returns string
+            // keys in sorted order; Chrome preserves insertion order here.
+            "constructor,hasBeenActive,isActive"
+        );
+        assert_eq!(eval(&mut fx, "UserActivation.name"), "UserActivation");
+    }
+
+    #[test]
+    fn user_activation_descriptors_match_chrome() {
+        let mut fx = setup();
+        let src = r#"
+            (function () {
+                var p = Object.getOwnPropertyDescriptor(UserActivation, "prototype");
+                var g = Object.getOwnPropertyDescriptor(globalThis, "UserActivation");
+                var a = Object.getOwnPropertyDescriptor(UserActivation.prototype, "hasBeenActive");
+                var tag = Object.getOwnPropertyDescriptor(
+                    UserActivation.prototype, Symbol.toStringTag);
+                return [p.writable, p.enumerable, p.configurable,
+                        g.writable, g.enumerable, g.configurable,
+                        typeof a.get, a.set === undefined, a.enumerable,
+                        tag.value, tag.writable, tag.configurable].join(',');
+            })()
+        "#;
+        assert_eq!(
+            eval(&mut fx, src),
+            "false,false,false,true,false,true,function,true,true,UserActivation,false,true"
+        );
+    }
+
+    #[test]
+    fn user_activation_state_defaults_to_false_and_is_read_only() {
+        let mut fx = setup();
+        assert!(!eval_bool(
+            &mut fx,
+            "navigator.userActivation.hasBeenActive"
+        ));
+        assert!(!eval_bool(&mut fx, "navigator.userActivation.isActive"));
+        eval(&mut fx, "navigator.userActivation.hasBeenActive = true");
+        eval(&mut fx, "navigator.userActivation.isActive = true");
+        assert!(!eval_bool(
+            &mut fx,
+            "navigator.userActivation.hasBeenActive"
+        ));
+        assert!(!eval_bool(&mut fx, "navigator.userActivation.isActive"));
+    }
+
+    #[test]
+    fn user_activation_honors_embedder_overrides() {
+        let mut fx = setup();
+        let global = match fx.vm.eval("globalThis").unwrap() {
+            Value::Object(g) => g,
+            other => panic!("not object: {other:?}"),
+        };
+        let nav = match fx
+            .vm
+            .heap()
+            .get_property(global, Wtf8::from_str("navigator"))
+        {
+            Some(Property {
+                value: Value::Object(o),
+                ..
+            }) => o,
+            other => panic!("not object: {other:?}"),
+        };
+        let ua = match fx
+            .vm
+            .heap()
+            .get_property(nav, Wtf8::from_str(NAV_USER_ACTIVATION_KEY))
+        {
+            Some(Property {
+                value: Value::Object(o),
+                ..
+            }) => o,
+            other => panic!("not object: {other:?}"),
+        };
+        {
+            let heap = fx.vm.heap_mut();
+            heap.define_property_str(
+                ua,
+                UA_HAS_BEEN_ACTIVE_KEY,
+                Property::data(Value::Bool(true)),
+            )
+            .unwrap();
+        }
+        assert!(eval_bool(&mut fx, "navigator.userActivation.hasBeenActive"));
+        assert!(!eval_bool(&mut fx, "navigator.userActivation.isActive"));
+    }
+
+    #[test]
+    fn user_activation_accessors_reject_foreign_receivers() {
+        let mut fx = setup();
+        let src = r#"
+            (function () {
+                var g = Object.getOwnPropertyDescriptor(
+                    UserActivation.prototype, "isActive").get;
+                try { g.call({}); return "no-throw"; }
+                catch (e) { return e instanceof TypeError ? "TypeError" : "other"; }
+            })()
+        "#;
+        assert_eq!(eval(&mut fx, src), "TypeError");
+    }
+
+    #[test]
+    fn user_activation_constructor_is_illegal() {
+        let mut fx = setup();
+        let src = r#"
+            (function () {
+                var out = [];
+                try { new UserActivation(); out.push("no-throw-new"); }
+                catch (e) { out.push(e instanceof TypeError ? "TypeError" : "other"); }
+                try { UserActivation(); out.push("no-throw-call"); }
+                catch (e) { out.push(e instanceof TypeError ? "TypeError" : "other"); }
+                return out.join(',');
+            })()
+        "#;
+        assert_eq!(eval(&mut fx, src), "TypeError,TypeError");
     }
 
     #[test]
