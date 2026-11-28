@@ -609,6 +609,7 @@ pub fn remove_context(id: ContextId) {
     // `XMLSerializer` prototypes (see `bindings_xml`).
     crate::bindings_xml::remove_xml_context(id);
     crate::bindings_image_bitmap::remove_image_bitmap_context(id);
+    crate::bindings_dom_implementation::remove_dom_implementation_context(id);
     // `customElements` registry and queued lifecycle callbacks (see
     // `bindings_custom_el`).
     crate::bindings_custom_el::remove_custom_el_context(id);
@@ -6625,6 +6626,7 @@ fn install_web_apis_inner(
     // `XMLSerializer`: DOM-node serialization (see `bindings_xml`).
     crate::bindings_xml::install_xml(heap, global, ContextId(id))?;
     crate::bindings_image_bitmap::install_image_bitmap(heap, global, ContextId(id))?;
+    crate::bindings_dom_implementation::install_dom_implementation(heap, global, ContextId(id))?;
     crate::bindings_websocket::install_websocket(
         heap,
         global,

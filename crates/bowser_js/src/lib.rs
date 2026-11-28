@@ -114,9 +114,10 @@ mod bindings_dataset;
 mod bindings_dialog;
 /// `DOMException` global with legacy name/code table.
 mod bindings_dom_exception;
+mod bindings_dom_extras;
 /// `Element.toggleAttribute` and `insertAdjacentHTML` using the engine’s
 /// fragment parser (see `bindings_dom_extras`).
-mod bindings_dom_extras;
+mod bindings_dom_implementation;
 /// `DOMParser.parseFromString`: parses HTML into a detached
 /// document and hands back descriptor objects reading from it (see
 /// `bindings_dom_parse`).

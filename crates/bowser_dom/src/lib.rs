@@ -1206,6 +1206,33 @@ impl Document {
         self.alloc(NodeKind::Comment(data.to_string()))
     }
 
+    /// Create a detached document-type node.
+    ///
+    /// A dumb factory mirroring [`Self::create_processing_instruction`]: the
+    /// JS `DOMImplementation.createDocumentType()` binding owns the argument
+    /// coercion and error shapes; the crate only allocates the arena node so
+    /// the parsed tree sink and script-created documents share one path.
+    pub fn create_document_type(
+        &mut self,
+        name: &str,
+        public_id: &str,
+        system_id: &str,
+    ) -> NodeId {
+        self.alloc(NodeKind::DocumentType(DocumentTypeData {
+            name: name.to_string(),
+            public_id: if public_id.is_empty() {
+                None
+            } else {
+                Some(public_id.to_string())
+            },
+            system_id: if system_id.is_empty() {
+                None
+            } else {
+                Some(system_id.to_string())
+            },
+        }))
+    }
+
     /// Create a detached processing-instruction node.
     ///
     /// The DOM `Document.createProcessingInstruction()` binding validates the
