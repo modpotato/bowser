@@ -89,6 +89,9 @@ mod bindings_console_groups;
 /// `console.table`: tabular console output rendered via `console.log`
 /// (see `bindings_console_table`).
 mod bindings_console_table;
+/// `console.count`/`time`: label counters and timers rendered via `console.log`
+/// (see `bindings_console_timing`).
+mod bindings_console_timing;
 /// `crypto.getRandomValues`/`randomUUID`: CSPRNG-backed WebCrypto
 /// surface over `bowser_net::crypto` (see `bindings_crypto`).
 mod bindings_crypto;
