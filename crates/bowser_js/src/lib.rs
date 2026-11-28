@@ -84,6 +84,9 @@ mod bindings_canvas;
 /// `navigator.clipboard`: copy/paste text through a per-context buffer
 /// with promise-like thenables (see `bindings_clipboard`).
 mod bindings_clipboard;
+/// `console.assert`/`dir`/`trace`: text records rendered through `console.log`
+/// or `console.warn` (see `bindings_console_assert`).
+mod bindings_console_assert;
 /// `console.group`/`groupCollapsed`/`groupEnd`: indented log grouping.
 mod bindings_console_groups;
 /// `console.table`: tabular console output rendered via `console.log`
