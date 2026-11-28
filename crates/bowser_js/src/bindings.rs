@@ -6779,6 +6779,8 @@ fn install_web_apis_inner(
     // installed AFTER `register_context`.
     // `console.table`: adds `table` to the VM's console object.
     crate::bindings_console_table::install_console_table(heap, global)?;
+    // `console.group`/`groupCollapsed`/`groupEnd` on the same console object.
+    crate::bindings_console_groups::install_console_groups(heap, global)?;
     // `CSS.escape`: adds `escape` to the parse shim's `CSS` namespace
     // (see `bindings_css_escape`).
     crate::bindings_css_escape::install_css_escape(heap, global, ctx)?;
