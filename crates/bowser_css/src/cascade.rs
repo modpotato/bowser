@@ -2610,6 +2610,21 @@ fn apply_logical_mapping(
     }
 }
 
+/// CSS Position 4 §3.1: dialogs and popovers rendered in the top layer
+/// retain fixed/absolute positioning; all other positions become absolute.
+/// An absent sparse slot denotes the initial position (static).
+fn adjust_top_layer_position(
+    value: Option<Arc<CssValue>>,
+    in_top_layer: bool,
+) -> Option<Arc<CssValue>> {
+    if !in_top_layer || matches!(value.as_deref(), Some(CssValue::Keyword(k))
+        if k.eq_ignore_ascii_case("absolute") || k.eq_ignore_ascii_case("fixed"))
+    {
+        return value;
+    }
+    Some(Arc::new(CssValue::Keyword("absolute".into())))
+}
+
 /// Cross-axis computed-value adjustment for `overflow-x`/`overflow-y`
 /// (CSS Overflow 3 §3): if one axis is `visible` and the other is
 /// neither `visible` nor `clip`, the `visible` axis computes to `auto`.
@@ -2624,55 +2639,6 @@ fn apply_logical_mapping(
 /// path (see `finish_overflow_prop`), so a value memoized by — or
 /// inherited through — a cold single-axis resolution is adjusted too,
 /// not just the values a full `compute` produces.
-/// w83, dialog-scoped ONLY (read this first: this is NOT the full
-/// CSS Position 4 §3.1 rule). What this fixup actually does: a
-/// `dialog` element that is in the top layer and whose computed
-/// `position` is `sticky` computes `absolute` instead — so a modal
-/// dialog with author `position: sticky` (which beats the UA
-/// `dialog:modal { position: fixed; }` rule in the cascade)
-/// computes `absolute`, and layout never runs the sticky
-/// constraints on it. The gate is element-kind, not show-method:
-/// a `<dialog popover>` shown via `showPopover` is still a dialog
-/// in the top layer, so it converts too (pinned by
-/// `top_layer_sticky_dialog_computes_absolute`); a non-dialog
-/// popover never converts, whatever method showed it.
-/// Runs in `compute` after `fixup_overflow_axes` and before the
-/// memo batch write, and in [`Styler::finish_prop_raw`] on the
-/// cold single-property path, so every consumer reads the adjusted
-/// value. TODO(w83-followup): widen to the full §3.1 rule, whose
-/// wording ("every element rendered in the top layer whose
-/// specified `position` is not `absolute` or `fixed` computes to
-/// `absolute`") also covers popovers and fullscreen elements and
-/// non-sticky values. Until that lands, the following are KNOWN
-/// DEVIATIONS, pinned as current-behavior assertions (not as
-/// spec-correct results) by
-/// `top_layer_sticky_dialog_computes_absolute`, so widening flips
-/// them deliberately: a modal dialog with `relative` or `static`
-/// still computes `relative`/`static`, and a top-layer popover
-/// with `sticky`, `relative`, or `static` still computes that
-/// value unchanged.
-fn adjust_top_layer_dialog_position(
-    value: Option<Arc<CssValue>>,
-    is_top_layer_dialog: bool,
-) -> Option<Arc<CssValue>> {
-    if !is_top_layer_dialog {
-        return value;
-    }
-    if let Some(CssValue::Keyword(k)) = value.as_deref()
-        && k.eq_ignore_ascii_case("sticky")
-    {
-        return Some(Arc::new(CssValue::Keyword("absolute".into())));
-    }
-    value
-}
-
-fn fixup_top_layer_dialog_position(props: &mut [Option<Arc<CssValue>>], is_top_layer_dialog: bool) {
-    props[props::POSITION as usize] = adjust_top_layer_dialog_position(
-        props[props::POSITION as usize].take(),
-        is_top_layer_dialog,
-    );
-}
-
 fn fixup_overflow_axes(props: &mut [Option<Arc<CssValue>>]) {
     fn kw(props: &[Option<Arc<CssValue>>], idx: u8) -> Option<&str> {
         match props[idx as usize].as_deref() {
@@ -4846,20 +4812,8 @@ impl<'a> Styler<'a> {
         // every consumer reads the adjusted values.
         fixup_overflow_axes(&mut props);
 
-        // w83, dialog-scoped only (see `fixup_top_layer_dialog_position`
-        // for the full scope note and the TODO(w83-followup) widening):
-        // a top-layer dialog's `sticky` computes to `absolute`, and
-        // nothing else converts. Mirrors the overlay exemption's
-        // membership source (`Document::is_in_top_layer`, which counts
-        // an unexpired exit retention, so a retained dialog keeps
-        // computing `absolute` while it still renders as top-layer),
-        // gated additionally on the element actually being a dialog —
-        // so a `<dialog popover>` shown via `showPopover` converts,
-        // while a non-dialog popover does not.
-        fixup_top_layer_dialog_position(
-            &mut props,
-            self.doc.is_in_top_layer(node) && self.doc.is_dialog_element(node),
-        );
+        let position = &mut props[props::POSITION as usize];
+        *position = adjust_top_layer_position(position.take(), self.doc.is_in_top_layer(node));
 
         // One memo borrow per node instead of two per property. The
         // entry is retagged with the current epoch: a stale entry from
@@ -10730,7 +10684,7 @@ impl<'a> Styler<'a> {
     /// pair together. `position` is the same shape of exception on a
     /// smaller scale: its computed value depends on the node's own
     /// top-layer/dialog membership (see
-    /// [`fixup_top_layer_dialog_position`]), so
+    /// [`adjust_top_layer_position`]), so
     /// [`Styler::finish_prop_raw`] adjusts it per frame on the climb
     /// below — a raw `sticky` memoized by a cold single-property
     /// resolution must never reach a consumer unadjusted, and a
@@ -10881,7 +10835,7 @@ impl<'a> Styler<'a> {
     /// every property except the `overflow` axes (which need the pair
     /// driver above). For `position` it also applies the w83
     /// top-layer dialog fixup per frame, top-down (see
-    /// [`fixup_top_layer_dialog_position`]): a frame that is itself
+    /// [`adjust_top_layer_position`]): a frame that is itself
     /// a top-layer dialog converts its `sticky` to `absolute`
     /// before memoizing, so frames below it inherit the adjusted
     /// value, while frames above it keep the raw value they computed
@@ -10929,19 +10883,13 @@ impl<'a> Styler<'a> {
                 }
             }
         };
-        // w83: per-frame top-layer dialog fixup for `position`
-        // (other properties pass through unchanged). Applied
-        // before each memo write, so no frame memoizes a raw
-        // `sticky` that its own top-layer/dialog membership
-        // converts, and descendants inherit the converted value.
+        // Resolve each frame before inheritance and memoization, just as full style does.
         let adjust = |m: NodeId, v: Option<Arc<CssValue>>| {
-            if idx != props::POSITION {
-                return v;
+            if idx == props::POSITION {
+                adjust_top_layer_position(v, self.doc.is_in_top_layer(m))
+            } else {
+                v
             }
-            adjust_top_layer_dialog_position(
-                v,
-                self.doc.is_in_top_layer(m) && self.doc.is_dialog_element(m),
-            )
         };
         if frames.is_empty() {
             // No climb happened: writing the single frame directly
@@ -23394,35 +23342,7 @@ mod tests {
         assert!(!doc.is_in_top_layer(outer));
     }
 
-    // w83, dialog-scoped ONLY (not the full CSS Position 4 §3.1
-    // rule — see `fixup_top_layer_dialog_position` for the scope
-    // note and the TODO(w83-followup) widening): a dialog with
-    // author `position: sticky` computes `sticky` before
-    // `showModal()` and `absolute` once in the top layer, and
-    // returns to `sticky` on close — mirroring WPT
-    // `css/css-position/sticky-dialog.html`, which uses an
-    // inline style (so this test sets the `style` attribute,
-    // not an author rule; author rules are pinned separately by
-    // `top_layer_author_rule_dialog_positions`). A non-modal
-    // `show()` dialog is not in the top layer and keeps `sticky`;
-    // a modal dialog with no author position keeps the UA
-    // `dialog:modal` `fixed` (the conversion touches `sticky`
-    // only, never `fixed`). An exit-retained dialog keeps
-    // computing `absolute` while the retention is unexpired
-    // (its `is_in_top_layer` membership is what the fixup reads,
-    // so a live-top-layer-only gate would wrongly return it to
-    // `sticky` mid-transition — this section is the regression
-    // pin for that gate). A top-layer popover keeps `sticky`:
-    // §3.1's wording covers every top-layer element, but this
-    // wave is dialog-scoped by design — widening is a follow-up,
-    // and the deviation pins below (modal dialog
-    // `relative`/`static`, popover `relative`/`static`) pin the
-    // current scope so the widening lands as a deliberate
-    // change, not a silent one. The gate is element-kind, not
-    // show-method: a `<dialog popover>` shown via `showPopover`
-    // DOES convert, and that dual is pinned explicitly below
-    // (it is not a counterexample to the popover pin, which is
-    // about non-dialog popovers).
+    // Top-layer promotion, exit retention, and return to normal flow.
     #[test]
     fn top_layer_sticky_dialog_computes_absolute() {
         let mut doc = Document::new();
@@ -23463,7 +23383,7 @@ mod tests {
         doc.show_dialog_modal(bare).unwrap();
         let s = style(&doc, bare, "", &vp());
         assert_eq!(s.get_str_by_index(props::POSITION), Some("fixed"));
-        // Top-layer popover: dialog-only scope, still `sticky`.
+        // A non-dialog popover follows the same top-layer rule.
         let pop = doc.create_element("div");
         doc.append_child(body, pop);
         doc.set_attribute(pop, "style", "position: sticky");
@@ -23471,7 +23391,7 @@ mod tests {
         doc.show_popover(pop).unwrap();
         assert!(doc.is_in_top_layer(pop));
         let s = style(&doc, pop, "", &vp());
-        assert_eq!(s.get_str_by_index(props::POSITION), Some("sticky"));
+        assert_eq!(s.get_str_by_index(props::POSITION), Some("absolute"));
         // Plain non-top-layer element: untouched.
         let s = style(&doc, plain, "", &vp());
         assert_eq!(s.get_str_by_index(props::POSITION), Some("sticky"));
@@ -23494,45 +23414,36 @@ mod tests {
             Some("absolute"),
             "exit-retained sticky dialog must keep computing absolute"
         );
-        // Known deviations (TODO(w83-followup)): under the full
-        // §3.1 rule these would all compute `absolute`. They
-        // currently do not, and these assertions pin that so the
-        // widening flips them deliberately, not silently.
-        // Modal dialog, `relative` / `static`: NOT converted.
-        for value in ["relative", "static"] {
-            let d = doc.create_element("dialog");
-            doc.append_child(body, d);
-            doc.set_attribute(d, "style", &format!("position: {value}"));
-            doc.show_dialog_modal(d).unwrap();
-            assert!(doc.is_in_top_layer(d));
-            let s = style(&doc, d, "", &vp());
-            assert_eq!(
-                s.get_str_by_index(props::POSITION),
-                Some(value),
-                "modal dialog {value} is a known deviation until TODO(w83-followup) widens the fixup"
-            );
+        // Exercise all position keywords on both element types. Explicit
+        // fixed and absolute survive; a hidden popover returns to normal flow.
+        for value in ["relative", "static", "sticky", "fixed", "absolute"] {
+            let expected = if value == "fixed" { "fixed" } else { "absolute" };
+            for tag in ["dialog", "div"] {
+                let el = doc.create_element(tag);
+                doc.append_child(body, el);
+                doc.set_attribute(el, "style", &format!("position: {value}"));
+                if tag == "dialog" {
+                    doc.show_dialog_modal(el).unwrap();
+                } else {
+                    doc.set_attribute(el, "popover", "manual");
+                    doc.show_popover(el).unwrap();
+                }
+                assert_eq!(
+                    style(&doc, el, "", &vp()).get_str_by_index(props::POSITION),
+                    Some(expected), "{tag} with position: {value}"
+                );
+                if tag == "dialog" {
+                    doc.close_dialog(el, None).unwrap();
+                } else {
+                    doc.hide_popover(el).unwrap();
+                }
+                assert_eq!(
+                    style(&doc, el, "", &vp()).get_str_by_index(props::POSITION),
+                    Some(value), "demoted {tag} with position: {value}"
+                );
+            }
         }
-        // Top-layer popover (non-dialog), `relative` / `static`:
-        // NOT converted. `manual` so showing it does not
-        // auto-close the `auto` popover above.
-        for value in ["relative", "static"] {
-            let p = doc.create_element("div");
-            doc.append_child(body, p);
-            doc.set_attribute(p, "style", &format!("position: {value}"));
-            doc.set_attribute(p, "popover", "manual");
-            doc.show_popover(p).unwrap();
-            assert!(doc.is_in_top_layer(p));
-            let s = style(&doc, p, "", &vp());
-            assert_eq!(
-                s.get_str_by_index(props::POSITION),
-                Some(value),
-                "top-layer popover {value} is a known deviation until TODO(w83-followup) widens the fixup"
-            );
-        }
-        // `<dialog popover>` dual: the gate is element-kind, so
-        // a dialog shown via `showPopover` (not `showModal`)
-        // DOES convert its `sticky` to `absolute` — unlike the
-        // non-dialog popovers pinned above.
+        // A dialog shown as a popover rather than a modal uses the same rule.
         let dual = doc.create_element("dialog");
         doc.append_child(body, dual);
         doc.set_attribute(dual, "style", "position: sticky");
@@ -23554,7 +23465,7 @@ mod tests {
     // dialog beats the UA `dialog:modal` `fixed` rule (author
     // normal beats UA normal) and is then converted to
     // `absolute`, while an author `fixed` is already `fixed`
-    // and stays `fixed` (the conversion touches `sticky` only).
+    // and stays `fixed`.
     #[test]
     fn top_layer_author_rule_dialog_positions() {
         let mut doc = Document::new();

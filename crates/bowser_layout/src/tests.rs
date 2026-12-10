@@ -13674,6 +13674,24 @@ fn w83_sticky_dialog_top_layer_lays_out_as_absolute() {
 }
 
 #[test]
+fn promoted_popover_position_controls_real_box_geometry() {
+    let (mut doc, _) = bowser_dom::Document::parse_html(
+        br#"<!doctype html><body><div style="height:180px"></div><div id="menu" popover></div></body>"#.as_slice(),
+    );
+    let pop = doc.get_element_by_id("menu").unwrap();
+    doc.show_popover(pop).unwrap();
+    for position in ["static", "relative", "sticky", "absolute"] {
+        let css = bowser_css::parse_stylesheet(&format!(
+            "{TABLE_TEST_RESET_CSS} body {{margin:0}} #menu {{position:{position}; top:26px; left:34px; right:auto; bottom:auto; margin:0; width:100px; height:48px; padding:0; border:0}}"
+        ));
+        let tree = layout(&doc, &[&css], VP, &FixedFontMetrics);
+        let r = find_box(&tree, pop).expect("visible popover").rect;
+        assert!(approx(r.x, 34.0) && approx(r.y, 26.0) && approx(r.w, 100.0) && approx(r.h, 48.0),
+            "{position} menu: actual {r:?}, expected (34,26) 100x48");
+    }
+}
+
+#[test]
 fn w83fix_sticky_dialog_top_layer_scrolled_lays_out_as_absolute() {
     // w83fix NIT: scrolled twin of
     // `w83_sticky_dialog_top_layer_lays_out_as_absolute` (which
