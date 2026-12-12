@@ -4076,6 +4076,24 @@ impl Vm {
         )
     }
 
+    /// Dispatch the trusted click or post-commit notifications for one
+    /// native checkbox activation. Use the locked host path: page code
+    /// cannot replace the dispatch function or alter the target's ID.
+    pub fn dispatch_checkbox_event(
+        &mut self,
+        target: NodeId,
+        kind: &'static str,
+        inline: Option<&str>,
+    ) -> HostEventOutcome {
+        debug_assert!(matches!(kind, "click" | "input" | "change"));
+        self.dispatch_host_event(
+            target,
+            dom::Event::new(kind, true, kind == "click"),
+            false,
+            inline,
+        )
+    }
+
     /// Dispatch a trusted, non-bubbling, non-cancelable popover
     /// Queue a `toggle` event at `target` carrying the `old_state` ->
     /// `new_state` pair through `ToggleEvent.prototype` (the same
@@ -5037,6 +5055,7 @@ fn upgrade_shim_element_wrappers(
                             n_anchor_search_set,
                         )?;
                     }
+                    install_input_accessors(heap, apis, node, obj)?;
                     if is_img {
                         def_accessor(heap, obj, "src", n_img_src_get, n_img_src_set)?;
                         // `complete` is readonly (WebIDL): the setter is
@@ -7100,6 +7119,9 @@ fn create_wrapper(
             Ok::<(), AllocError>(())
         })?;
     }
+    with_temp_root(heap, Value::Object(obj), |heap| {
+        install_input_accessors(heap, apis, node, obj)
+    })?;
     if is_img {
         // Same temp-root discipline as the anchor accessors above: the
         // wrapper is unreachable until it lands in `wrapper_cache`.
@@ -9459,10 +9481,73 @@ fn n_element_focus(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Valu
     Ok(Value::Undefined)
 }
 
+// Only inputs expose these accessors. Both shim upgrades and fresh
+// wrappers call this helper while the receiver is rooted.
+fn install_input_accessors(
+    heap: &mut Heap,
+    apis: &WebApis,
+    node: NodeId,
+    obj: Gc<Object>,
+) -> Result<(), AllocError> {
+    if apis.live_document().is_ok_and(|d| d.borrow().is_html_input(node)) {
+        def_accessor(heap, obj, "checked", n_checked_get, n_checked_set)?;
+        def_accessor(heap, obj, "defaultChecked", n_default_checked_get, n_default_checked_set)?;
+        def_accessor(heap, obj, "indeterminate", n_mixed_get, n_mixed_set)?;
+    }
+    Ok(())
+}
+
+fn input_receiver(heap: &mut Heap, this: Value) -> Result<(Rc<RefCell<Document>>, NodeId), NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = target_node(heap, this, &rc.borrow())?;
+    let document = rc.borrow().live_document()?;
+    if !document.borrow().is_html_input(node) {
+        return Err(err_type("expected an HTML input element"));
+    }
+    Ok((document, node))
+}
+
+fn n_checked_get(heap: &mut Heap, this: Value, _: &[Value]) -> Result<Value, NativeError> {
+    let (doc, node) = input_receiver(heap, this)?;
+    Ok(Value::Bool(doc.borrow().input_checked(node)))
+}
+
+fn n_checked_set(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let (doc, node) = input_receiver(heap, this)?;
+    doc.borrow_mut().set_input_checked(node, args.first().copied().is_some_and(Value::is_truthy));
+    Ok(Value::Undefined)
+}
+
+fn n_default_checked_get(heap: &mut Heap, this: Value, _: &[Value]) -> Result<Value, NativeError> {
+    let (doc, node) = input_receiver(heap, this)?;
+    Ok(Value::Bool(doc.borrow().has_attribute(node, "checked")))
+}
+
+fn n_default_checked_set(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let (doc, node) = input_receiver(heap, this)?;
+    if args.first().copied().is_some_and(Value::is_truthy) {
+        doc.borrow_mut().set_attribute(node, "checked", "");
+    } else {
+        doc.borrow_mut().remove_attribute(node, "checked");
+    }
+    Ok(Value::Undefined)
+}
+
+fn n_mixed_get(heap: &mut Heap, this: Value, _: &[Value]) -> Result<Value, NativeError> {
+    let (doc, node) = input_receiver(heap, this)?;
+    Ok(Value::Bool(doc.borrow().input_indeterminate(node)))
+}
+
+fn n_mixed_set(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let (doc, node) = input_receiver(heap, this)?;
+    doc.borrow_mut().set_input_indeterminate(node, args.first().copied().is_some_and(Value::is_truthy));
+    Ok(Value::Undefined)
+}
+
 /// Scripted activation in the installed document. A click is not a user
 /// gesture: dispatch an untrusted, cancelable pointer event, without
 /// synthesizing pointerdown/up, focus, or granting transient activation.
-/// This handles popover invokers, not form submission or navigation.
+/// This handles checkboxes and popover invokers, not submission or navigation.
 fn n_element_click(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
     let rc = apis_rc(heap, this)?;
     let node = target_node(heap, this, &rc.borrow())?;
@@ -9504,7 +9589,30 @@ fn n_element_click(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Valu
             )
             .map_err(|_| NativeError::OutOfMemory)?
         };
-        if run_event_dispatch(heap, &rc, node, event, handle, false, false)? {
+        let checkbox = document.borrow_mut().begin_checkbox_click(node);
+        let dispatch = run_event_dispatch(heap, &rc, node, event, handle, false, false);
+        if let Some(checkbox) = checkbox {
+            let notify = document
+                .borrow_mut()
+                .finish_checkbox_click(checkbox, !matches!(dispatch, Ok(false)));
+            dispatch?;
+            if notify {
+                // The click is untrusted, but these two events are issued by
+                // the UA as a consequence of committing the new state.
+                for kind in ["input", "change"] {
+                    let (event, handle) = wrap_event(
+                        heap,
+                        &mut rc.borrow_mut(),
+                        dom::Event::new(kind, true, false),
+                        true,
+                    )
+                    .map_err(|_| NativeError::OutOfMemory)?;
+                    run_event_dispatch(heap, &rc, node, event, handle, false, false)?;
+                }
+            }
+            return Ok(Value::Undefined);
+        }
+        if dispatch? {
             return Ok(Value::Undefined);
         }
         // Listeners may remove the invoker or change its target/action.
@@ -52168,6 +52276,34 @@ mod tests {
             .install_page_web_apis(doc.clone(), base, "BowserTest/1.0")
             .expect("production install");
         (probe, doc, ctx)
+    }
+
+    #[test]
+    fn post_load_checkbox_pre_activation_and_cancel() {
+        let (mut probe, doc, ctx) = captured_install(
+            br#"<body><input id="t" type="checkbox" checked>
+            <script>globalThis.box = document.getElementById('t');</script>"#,
+        );
+        let node = doc.borrow().get_element_by_id("t").unwrap();
+        probe.vm.eval(
+            "globalThis.calls = [];
+             box.indeterminate = true;
+             box.addEventListener('click', function(e) {
+                 calls.push(box.checked, box.indeterminate);
+                 e.preventDefault();
+             }, {once:true});
+             box.addEventListener('input', function(e) { calls.push('i',e.isTrusted); });
+             box.addEventListener('change', function(e) { calls.push('h',e.isTrusted); });
+             box.click();",
+        ).unwrap();
+        assert_eq!(eval_log(&mut probe.vm, "calls.join(',')"), "false,false");
+        assert!(doc.borrow().input_checked(node));
+        assert!(doc.borrow().input_indeterminate(node));
+        probe.vm.eval("box.click()").unwrap();
+        assert_eq!(eval_log(&mut probe.vm, "calls.join(',')"), "false,false,i,true,h,true");
+        assert!(!doc.borrow().input_checked(node));
+        assert!(doc.borrow().has_attribute(node, "checked"));
+        remove_context(ContextId(ctx));
     }
 
     #[test]

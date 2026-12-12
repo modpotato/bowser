@@ -2,10 +2,10 @@
 # requires-python = ">=3.11"
 # dependencies = ["playwright==1.60.0", "Pillow==13.0.0", "psutil==7.2.2"]
 # ///
-"""Local post-load popover regression, NOT WPT, test262 or a browser speed ranking.
+"""Local post-load popover and form control regressions, NOT WPT, test262 or a browser speed ranking.
 
   cargo build --locked -p bowser_app --bin bowser
-  uv run tools/popover-parity.py path/to/bowser
+  uv run tools/popover-parity.py path/to/bowser --suite all
 
 Requires the matching Playwright Chromium headless shell and Firefox already
 installed. Only loopback documents, no downloads. Each engine gets a fresh
@@ -21,6 +21,7 @@ from contextlib import ExitStack
 from urllib.parse import urlsplit
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -77,12 +78,97 @@ def document(css, action):
     }});</script>""".encode()
 
 
+# Check the rendered result *and* the DOM/event trace. These documents and
+# popovers share the same green completion square and exact pixel oracle.
+CHECKED = (0, 8)
+CHECKS = {
+    "initial-checked": ("checked", "if (!box.checked || !box.defaultChecked) return", CHECKED),
+    "pre-activation": ("", """
+        box.addEventListener('click', function(e) {
+            if (box.checked && !e.isTrusted && e.cancelable) order += 'C';
+            box.click();
+        });
+        parentBox.addEventListener('input', function(e) {
+            if (e.target === box && e.isTrusted && !e.cancelable) order += 'I';
+        });
+        box.addEventListener('change', function(e) {
+            if (e.bubbles && e.isTrusted && !e.cancelable) order += 'H';
+        });
+        box.click();
+        if (order !== 'CIH' || !box.checked || box.defaultChecked || box.hasAttribute('checked')) return;
+    """, CHECKED),
+    "canceled": ("checked", """
+        box.indeterminate = true;
+        box.addEventListener('click', function(e) {
+            if (!box.checked && !box.indeterminate) order += 'C';
+            e.preventDefault();
+        });
+        box.addEventListener('input', function() {order += 'I';});
+        box.addEventListener('change', function() {order += 'H';});
+        box.click();
+        if (order !== 'C' || !box.checked || !box.indeterminate) return;
+        // Chromium and Firefox disagree on :checked while mixed. Assert the
+        // restored value above, then clear the mixed flag before painting.
+        box.indeterminate = false;
+    """, CHECKED),
+    "dirty-state": ("", """
+        box.defaultChecked = true;
+        if (!box.checked || !box.hasAttribute('checked')) return;
+        box.checked = false;
+        box.removeAttribute('checked');
+        box.setAttribute('checked', '');
+        if (box.checked || !box.defaultChecked) return;
+    """, None),
+    "disabled": ("disabled", """
+        box.addEventListener('click', function() {order += 'C';});
+        box.click();
+        if (box.checked !== false || order !== '') return;
+    """, None),
+    "two-toggles": ("", """
+        box.addEventListener('change', function() {order += box.checked ? '1' : '0';});
+        box.click(); box.click();
+        if (box.checked || order !== '10') return;
+    """, None),
+    "detached": ("", """
+        var fresh = document.createElement('input');
+        fresh.setAttribute('type','checkbox');
+        fresh.addEventListener('click', function() {order += 'C';});
+        fresh.addEventListener('input', function() {order += 'I';});
+        fresh.addEventListener('change', function() {order += 'H';});
+        fresh.click();
+        if (!fresh.checked || order !== 'C') return;
+        box.checked = fresh.checked;
+    """, CHECKED),
+}
+
+
+def check_document(attrs, action):
+    return f"""<!doctype html><style>
+    body {{margin:0}}
+    #done {{width:8px;height:8px}}
+    #panel {{width:100px;height:48px}}
+    #box:checked + #panel {{background:red}}
+    </style><div id="done"></div><div id="holder">
+    <input hidden id="box" type="checkbox" {attrs}><div id="panel"></div></div>
+    <script>var box = document.getElementById('box');
+    window.addEventListener('load', function() {{
+        var parentBox = document.getElementById('holder');
+        var order = '';
+        {action};
+        document.getElementById('done').setAttribute('style', 'background:lime');
+    }});</script>""".encode()
+
+
 class LocalPage(BaseHTTPRequestHandler):
     def do_GET(self):
-        case = CASES.get(urlsplit(self.path).path[1:])
+        key = urlsplit(self.path).path[1:]
+        if key.startswith("check-"):
+            case, render = CHECKS.get(key[6:]), check_document
+        else:
+            case, render = CASES.get(key), document
         if not case:
             return self.send_error(404)
-        body = document(*case[:2])
+        body = render(*case[:2])
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -122,15 +208,20 @@ def measure(render):
 
 
 def bowser(exe, url, start):
-    run = subprocess.run(
-        [exe, "--headless", "--cpu", "--viewport", "320x240", url],
-        stdout=subprocess.PIPE, check=True, timeout=40,
-        env={**os.environ, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"},
-    )
+    # Do not trim a polluted stdout stream or guess which bytes were
+    # rendered. The engine creates a new, exclusive raw frame each time.
+    with tempfile.TemporaryDirectory() as work:
+        raw = Path(work) / "frame.rgba"
+        subprocess.run(
+            [exe, "--headless", "--cpu", "--rgba-out", raw, "--viewport", "320x240", url],
+            stdout=subprocess.DEVNULL, check=True, timeout=40,
+            env={**os.environ, "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"},
+        )
+        pixels = raw.read_bytes()
     elapsed = time.perf_counter() - start
-    if len(run.stdout) != 4 * SIZE[0] * SIZE[1]:
-        raise ValueError(f"Corrupt RGBA stream: {len(run.stdout)} bytes")
-    return Image.frombytes("RGBA", SIZE, run.stdout).convert("RGB"), "CPU", elapsed
+    if len(pixels) != 4 * SIZE[0] * SIZE[1]:
+        raise ValueError(f"Corrupt RGBA frame: {len(pixels)} bytes")
+    return Image.frombytes("RGBA", SIZE, pixels).convert("RGB"), "CPU", elapsed
 
 
 def reference(engine, url, start):
@@ -149,13 +240,18 @@ def reference(engine, url, start):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bowser", type=Path)
-    exe = parser.parse_args().bowser.resolve(strict=True)
+    parser.add_argument("--suite", choices=("popover", "checkbox", "all"), default="popover")
+    args = parser.parse_args()
+    exe = args.bowser.resolve(strict=True)
+    cases = {} if args.suite == "checkbox" else dict(CASES)
+    if args.suite != "popover":
+        cases.update({"check-" + key: case for key, case in CHECKS.items()})
     print("Bowser SHA256", hashlib.sha256(exe.read_bytes()).hexdigest())
     failures = 0
     with ThreadingHTTPServer(("127.0.0.1", 0), LocalPage) as server, sync_playwright() as pw, ExitStack() as cleanup:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         cleanup.callback(server.shutdown)
-        for name, (_, _, location) in CASES.items():
+        for name, (_, _, location) in cases.items():
             url = f"http://127.0.0.1:{server.server_port}/{name}"
             expected = Image.new("RGB", SIZE, "white")
             expected.paste("lime", (0, 0, 8, 8))

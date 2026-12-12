@@ -803,6 +803,8 @@ pub struct Document {
     /// is never in this set. Nodes are arena-allocated and never
     /// freed, so the set only grows with the node count.
     dialog_modal: HashSet<NodeId>,
+    /// Sparse HTML input state. Untouched controls follow the markup.
+    input_state: HashMap<NodeId, activation::InputState>,
     /// Dialog show-order sequence (w86fix B1, Chrome 155 A3):
     /// a monotonically increasing number assigned when a
     /// dialog becomes open (`show()` / `showModal()` / a
@@ -1004,6 +1006,7 @@ impl Document {
             top_layer_seq: HashMap::new(),
             next_top_layer_seq: 0,
             dialog_modal: HashSet::new(),
+            input_state: HashMap::new(),
             dialog_show_seq: HashMap::new(),
             next_dialog_show_seq: 1,
             dialog_return_values: HashMap::new(),
@@ -1477,6 +1480,7 @@ impl Document {
         // `cloneNode(false)` copies a `clonable` shadow tree.
         let shadow_fragment = self.maybe_clone_shadow_root(&mut kind);
         let clone = self.alloc(kind);
+        self.clone_input_state(node, clone);
         if let Some(fragment) = shadow_fragment {
             self.shadow_hosts.insert(fragment, clone);
         }
@@ -1506,6 +1510,7 @@ impl Document {
                 let mut kind = self.node(k).kind.clone();
                 let shadow_fragment = self.maybe_clone_shadow_root(&mut kind);
                 let nk = self.alloc(kind);
+                self.clone_input_state(k, nk);
                 if let Some(fragment) = shadow_fragment {
                     self.shadow_hosts.insert(fragment, nk);
                 }

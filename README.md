@@ -30,5 +30,31 @@ cargo build --release
 cargo test --workspace
 ```
 
-See `AGENTS.md` for the engineering rules every contributor (human or
-agent) follows.
+### Verify a change against Chromium and Firefox
+
+With the Chromium headless shell and Firefox for Playwright 1.60 already
+installed, run the authored loopback corpus:
+
+```sh
+cargo build --locked -p bowser_app --bin bowser --target-dir target
+uv run tools/popover-parity.py target/debug/bowser --suite all
+```
+
+Use `target/debug/bowser.exe` on Windows. The harness starts a new process per
+case. Six popover fixtures and seven checkbox fixtures test both completed
+script execution and exact 320×240 pixel output. A green marker records
+completion; the red panel depends on the real popover or CSS `:checked` state.
+The cancellation case checks restoration of both checkbox flags, then clears
+the mixed flag before painting because Chromium and Firefox disagree on
+`:checked` while indeterminate.
+
+For a raw capture, use `--headless --cpu --rgba-out frame.rgba`. That creates
+a **new** RGBA8 file and refuses to overwrite an existing one. Omitting
+`--rgba-out` retains the binary stdout stream, which desktop overlays can
+pollute with their own diagnostics.
+
+This corpus exercises post-load activation, not radio groups, form reset,
+native widget drawing or general web compatibility. Timings include process
+startup and different transport costs; sampled RSS is not private memory.
+
+See `AGENTS.md` for contributor guidance.

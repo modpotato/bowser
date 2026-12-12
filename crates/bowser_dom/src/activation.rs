@@ -110,3 +110,123 @@ fn in_first_legend(doc: &Document, fieldset: NodeId, node: NodeId) -> bool {
     };
     node == legend || doc.descendants(legend).contains(&node)
 }
+
+/// Live HTML input state; `None` means the content attribute still governs
+/// checkedness. Assigning even the current value sets the dirty flag.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct InputState {
+    checked: Option<bool>,
+    indeterminate: bool,
+}
+
+/// State captured before click dispatch, consumed after event listeners.
+/// The caller must never hold a document borrow across those listeners.
+#[derive(Debug)]
+pub struct CheckboxActivation {
+    node: NodeId,
+    checked: bool,
+    indeterminate: bool,
+}
+
+impl Document {
+    /// Whether the node is an HTML input (not a foreign-namespace element).
+    pub fn is_html_input(&self, node: NodeId) -> bool {
+        matches!(self.kind(node), NodeKind::Element(data)
+            if data.namespace == Namespace::Html && data.tag_name == "input")
+    }
+
+    /// Whether the input's current type has checkbox activation behavior.
+    pub fn is_checkbox(&self, node: NodeId) -> bool {
+        self.is_html_input(node)
+            && self
+                .get_attribute(node, "type")
+                .is_some_and(|t| t.eq_ignore_ascii_case("checkbox"))
+    }
+
+    /// Current checkedness, separate from the checked content attribute.
+    pub fn input_checked(&self, node: NodeId) -> bool {
+        self.input_state
+            .get(&node)
+            .and_then(|s| s.checked)
+            .unwrap_or_else(|| self.has_attribute(node, "checked"))
+    }
+
+    /// Set live checkedness without reflecting the value back into HTML.
+    pub fn set_input_checked(&mut self, node: NodeId, value: bool) {
+        if self.owns(node) && self.is_html_input(node) {
+            let changed = self.input_checked(node) != value;
+            self.input_state.entry(node).or_default().checked = Some(value);
+            if changed {
+                self.mark_dirty_and_shadow_host(node, true);
+            }
+        }
+    }
+
+    /// The mixed state is independent of checkedness and of markup.
+    pub fn input_indeterminate(&self, node: NodeId) -> bool {
+        self.input_state.get(&node).is_some_and(|s| s.indeterminate)
+    }
+
+    /// Set the mixed state. Checking an input by script need not clear it.
+    pub fn set_input_indeterminate(&mut self, node: NodeId, value: bool) {
+        if self.owns(node) && self.is_html_input(node) && self.input_indeterminate(node) != value {
+            self.input_state.entry(node).or_default().indeterminate = value;
+            self.mark_dirty_and_shadow_host(node, true);
+        }
+    }
+
+    pub(super) fn clone_input_state(&mut self, source: NodeId, copy: NodeId) {
+        if let Some(checked) = self.input_state.get(&source).and_then(|s| s.checked) {
+            self.input_state.entry(copy).or_default().checked = Some(checked);
+        }
+    }
+
+    /// Legacy pre-activation: listeners see the *new* state. Disabled
+    /// controls must already have been filtered by the invoking API.
+    pub fn begin_checkbox_click(&mut self, node: NodeId) -> Option<CheckboxActivation> {
+        if !self.is_checkbox(node) {
+            return None;
+        }
+        let old = CheckboxActivation {
+            node,
+            checked: self.input_checked(node),
+            indeterminate: self.input_indeterminate(node),
+        };
+        self.set_input_checked(node, !old.checked);
+        self.set_input_indeterminate(node, false);
+        Some(old)
+    }
+
+    /// Restore a canceled activation. Otherwise return whether to fire
+    /// input followed by change (no such events on a detached checkbox).
+    pub fn finish_checkbox_click(&mut self, old: CheckboxActivation, canceled: bool) -> bool {
+        let node = old.node;
+        if canceled {
+            self.set_input_checked(node, old.checked);
+            self.set_input_indeterminate(node, old.indeterminate);
+            return false;
+        }
+        self.is_checkbox(node) && self.is_attached(node)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkbox_dirty_state_survives_clone_and_unlink() {
+        let (mut doc, _) = Document::parse_html(b"<input type=checkbox>");
+        let node = doc.get_elements_by_tag_name("input").first().unwrap();
+        doc.set_input_checked(node, false);
+        doc.set_attribute(node, "checked", "");
+        assert!(!doc.input_checked(node));
+        let copy = doc.clone_node(node, false);
+        assert!(doc.has_attribute(copy, "checked"));
+        assert!(!doc.input_checked(copy));
+        let old = doc.begin_checkbox_click(copy).unwrap();
+        assert!(!doc.finish_checkbox_click(old, false));
+        assert!(doc.input_checked(copy));
+        assert!(!doc.input_checked(node));
+    }
+}

@@ -471,6 +471,7 @@ span, a, b, i, em, strong, code { display: inline; }
 head, script, style, title, meta, link { display: none; }
 img { display: inline-block; }
 button, input, select, textarea { display: inline-block; }
+[hidden]:not([hidden="until-found" i]), input[type="hidden" i] { display: none; }
 pre { white-space: pre; }
 /* HTML rendering (popover): a popover is a fixed, viewport-centered
    box while open, and hidden until opened. `width` / `height:
@@ -15113,6 +15114,18 @@ mod tests {
         // to itself, not fall back to `normal`.
         let s = style(&doc, div, "div { white-space: break-spaces; }", &vp());
         assert_eq!(s.get_str("white-space"), Some("break-spaces"));
+    }
+
+    #[test]
+    fn checkbox_hidden_attribute_does_not_push_siblings_down() {
+        let (doc, _) = Document::parse_html(
+            br#"<input hidden type="checkbox"><input type="HiDDen"><input type="checkbox">"#,
+        );
+        for (node, expected) in doc.get_elements_by_tag_name("input")
+            .into_iter().zip(["none", "none", "inline-block"])
+        {
+            assert_eq!(compute_style(&doc, node, &[], &ua(), &vp()).get_str("display"), Some(expected));
+        }
     }
 
     #[test]

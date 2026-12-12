@@ -2407,7 +2407,6 @@ impl crate::window::JsDispatch for PageEventDispatch {
         // Disjoint field borrow: the DOM handle and the realm, with no
         // `Rc` clone — the tab keeps the sole strong owner.
         let (doc, page_vm) = installed.document_and_vm_mut();
-        let mut prevented = false;
         // Reentrancy gate (see `InstalledDocument::assert_no_live_borrow`):
         // the inline source and the `dispatchEvent` eval re-enter the page
         // VM while `doc` is held, so no `Ref`/`RefMut` may be alive across
@@ -2421,9 +2420,36 @@ impl crate::window::JsDispatch for PageEventDispatch {
         // One eval: the inline handler runs with the dispatched event
         // object bound as `event`, then the same object goes to the
         // listeners via `dispatchEvent`.
-        if self.dispatch_click_with_inline(doc, page_vm, target, inline.as_deref()) {
-            prevented = true;
+        {
+            let d = doc.borrow();
+            if d.is_checkbox(target)
+                && (d.has_attribute(target, "disabled")
+                    || bowser_dom::activation::disabled_by_fieldset_ancestor(&d, target))
+            {
+                return true;
+            }
         }
+        let checkbox = doc.borrow_mut().begin_checkbox_click(target);
+        let prevented = if let Some(old) = checkbox {
+            let mut send = |kind, source: Option<&str>| {
+                let result = page_vm.vm_mut().dispatch_checkbox_event(target, kind, source);
+                for error in [result.inline_error, result.dispatch_error].into_iter().flatten() {
+                    page_vm.record_error(ScriptError::from_vm_error(target, None, &error));
+                }
+                result.prevented
+            };
+            let canceled = send("click", inline.as_deref());
+            let notify = doc.borrow_mut().finish_checkbox_click(old, canceled);
+            if notify {
+                for (attribute, event) in [("oninput", "input"), ("onchange", "change")] {
+                    let source = doc.borrow().get_attribute(target, attribute).map(str::to_owned);
+                    send(event, source.as_deref());
+                }
+            }
+            canceled
+        } else {
+            self.dispatch_click_with_inline(doc, page_vm, target, inline.as_deref())
+        };
         page_vm.pump();
         tab.sync_dirty_flags();
         prevented
@@ -3948,6 +3974,31 @@ mod tests {
         let mut tab = Tab::new(Size { w: 800.0, h: 600.0 });
         tab.install_document(doc, page);
         (tab, target)
+    }
+
+    #[test]
+    fn checkbox_host_click_notifies_and_parent_can_cancel() {
+        use crate::window::JsDispatch;
+
+        let (mut tab, input) = dispatch_tab(
+            "<html><body><div id='p'><input type='checkbox' id='t'></div></body></html>",
+        );
+        tab.page_vm_mut().unwrap().eval(
+            "var box = document.getElementById('t'); globalThis.steps = 0;
+             document.getElementById('p').addEventListener('click', function(e) {
+                 if (box.checked && e.isTrusted) steps++;
+                 e.preventDefault();
+             }, {once:true});
+             box.addEventListener('input', function(e) { if (e.bubbles) steps += 2; });
+             box.addEventListener('change', function(e) { if (e.isTrusted) steps += 4; });",
+        ).unwrap();
+        let mut dispatch = PageEventDispatch::new();
+        assert!(dispatch.dispatch_click(&mut tab, input));
+        assert!(!tab.document_ref().unwrap().input_checked(input));
+        assert_eq!(tab.page_vm_mut().unwrap().eval("steps").unwrap(), Value::Int(1));
+        assert!(!dispatch.dispatch_click(&mut tab, input));
+        assert!(tab.document_ref().unwrap().input_checked(input));
+        assert_eq!(tab.page_vm_mut().unwrap().eval("steps").unwrap(), Value::Int(7));
     }
 
     #[test]

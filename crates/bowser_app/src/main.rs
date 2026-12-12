@@ -37,6 +37,7 @@ struct Args {
     url: Option<String>,
     headless: bool,
     cpu: bool,
+    rgba_out: Option<String>,
     check: bool,
     session: bool,
     viewport: (u32, u32),
@@ -50,6 +51,7 @@ impl Default for Args {
             url: None,
             headless: false,
             cpu: false,
+            rgba_out: None,
             check: false,
             session: false,
             viewport: (1280, 800),
@@ -119,6 +121,13 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
                         return Err("--headless takes no value".to_string());
                     }
                     args.headless = true;
+                }
+                "rgba-out" => {
+                    let path = take_value(name, inline, raw, &mut i)?;
+                    if path.is_empty() || args.rgba_out.is_some() {
+                        return Err("--rgba-out requires one new file path".into());
+                    }
+                    args.rgba_out = Some(path.to_owned());
                 }
                 "cpu" => {
                     if inline.is_some() {
@@ -192,6 +201,9 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
             set[0], set[1]
         ));
     }
+    if args.rgba_out.is_some() && !args.headless {
+        return Err("--rgba-out requires --headless".into());
+    }
     if args.cpu && !args.headless {
         return Err("--cpu requires --headless".to_string());
     }
@@ -208,6 +220,7 @@ fn print_usage() {
          options:\n\
          \x20 --headless             render offscreen, write raw pixels to stdout\n\
          \x20 --cpu                  force CPU rasterization with --headless\n\
+         \x20 --rgba-out FILE        write headless pixels to a new file instead of stdout\n\
          \x20 --check                load the page through the real pipeline and\n\
          \x20                         run its scripts, without rendering;\n\
          \x20                         exit 0 = clean load, no uncaught script errors,\n\
@@ -597,13 +610,20 @@ fn run_headless(args: &Args) -> ExitCode {
         );
         return ExitCode::from(2);
     };
-    if let Err(e) = std::io::stdout().write_all(&pixels) {
+    // Other writers (including host overlays on Windows) can pollute
+    // stdout. A private file preserves exactly one frame for automation.
+    let output = match args.rgba_out.as_deref() {
+        Some(path) => std::fs::File::create_new(path).and_then(|mut file| file.write_all(&pixels)),
+        None => std::io::stdout().write_all(&pixels),
+    };
+    if let Err(e) = output {
         eprintln!("bowser: failed writing pixels: {e}");
         return ExitCode::from(1);
     }
     eprintln!(
-        "bowser: wrote {w}x{h} RGBA8 row-major ({} bytes) to stdout",
-        pixels.len()
+        "bowser: wrote {w}x{h} RGBA8 row-major ({} bytes) to {}",
+        pixels.len(),
+        args.rgba_out.as_deref().unwrap_or("stdout")
     );
     ExitCode::SUCCESS
 }
@@ -739,6 +759,13 @@ mod tests {
 
     #[test]
     fn cpu_is_an_opt_in_headless_modifier() {
+        assert!(parse_args(&raw(&["--rgba-out", "frame"])).is_err());
+        assert!(parse_args(&raw(&["--headless", "--rgba-out="])).is_err());
+        assert!(parse_args(&raw(&["--headless", "--rgba-out=a", "--rgba-out=b"])).is_err());
+        assert_eq!(
+            parse_args(&raw(&["--headless", "--rgba-out", "frame"])).unwrap().rgba_out.as_deref(),
+            Some("frame")
+        );
         assert!(!parse_args(&raw(&["--headless"])).unwrap().cpu);
         assert!(parse_args(&raw(&["--cpu", "--headless"])).unwrap().cpu);
         assert!(parse_args(&raw(&["--cpu", "--check"])).is_err());

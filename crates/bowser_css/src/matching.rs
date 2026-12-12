@@ -2193,9 +2193,8 @@ fn is_html_link(doc: &Document, node: NodeId) -> bool {
         && attr_value(data, "href").is_some()
 }
 
-/// `:checked`: checkbox/radio inputs with the `checked` attribute, and
-/// options with the `selected` attribute. Static attribute presence is
-/// the signal — there is no live checkedness state yet.
+/// `:checked` follows the input's live state, not just its HTML default.
+/// Options continue to use the selected attribute.
 fn is_checked(doc: &Document, node: NodeId) -> bool {
     let data = match element_data(doc, node) {
         Some(d) => d,
@@ -2207,7 +2206,7 @@ fn is_checked(doc: &Document, node: NodeId) -> bool {
     if data.tag_name.eq_ignore_ascii_case("input") {
         let checkable = attr_value(data, "type")
             .is_some_and(|t| t.eq_ignore_ascii_case("checkbox") || t.eq_ignore_ascii_case("radio"));
-        return checkable && attr_value(data, "checked").is_some();
+        return checkable && doc.input_checked(node);
     }
     if data.tag_name.eq_ignore_ascii_case("option") {
         return attr_value(data, "selected").is_some();
@@ -3893,6 +3892,18 @@ mod tests {
             selected_opt,
             plain_opt,
         )
+    }
+
+    #[test]
+    fn checkbox_live_state_matches_independently_of_checked_attribute() {
+        let (mut doc, yes, no, ..) = form_fixture();
+        let _ = doc.take_dirty();
+        doc.set_input_checked(yes, false);
+        doc.set_input_checked(no, true);
+        assert!(doc.take_dirty().style);
+        assert!(m("[checked]:not(:checked)", &doc, yes));
+        assert!(m("input:checked:not([checked])", &doc, no));
+        assert!(m("form:has(input:checked)", &doc, doc.parent(no).unwrap()));
     }
 
     #[test]
