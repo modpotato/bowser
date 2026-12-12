@@ -13999,7 +13999,7 @@ fn promise_construct_fn(
 }
 
 /// `Promise.resolve(v)` / `Promise.reject(e)`.
-fn promise_resolve_static(
+pub(crate) fn promise_resolve_static(
     heap: &mut Heap,
     _this: Value,
     args: &[Value],
@@ -14019,7 +14019,7 @@ fn promise_resolve_static(
     })
 }
 
-fn promise_reject_static(
+pub(crate) fn promise_reject_static(
     heap: &mut Heap,
     _this: Value,
     args: &[Value],

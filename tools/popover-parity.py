@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["playwright==1.60.0", "Pillow==13.0.0", "psutil==7.2.2"]
 # ///
-"""Local post-load popover and form control regressions, NOT WPT, test262 or a browser speed ranking.
+"""Local post-load popover, form control and canvas regressions, NOT WPT, test262 or a browser speed ranking.
 
   cargo build --locked -p bowser_app --bin bowser
   uv run tools/popover-parity.py path/to/bowser --suite all
@@ -14,6 +14,7 @@ includes automation and different transports; RSS is sampled sum over new
 descendants, not private memory. Figures diagnose gross changes, not parity.
 """
 import argparse
+import base64
 import hashlib
 import io
 import os
@@ -159,10 +160,98 @@ def check_document(attrs, action):
     }});</script>""".encode()
 
 
+# Inline lossless sprite: inspect the painted canvas, not a JS-reported hash.
+# Each case must also set the marker after its asynchronous assertions.
+BITMAPS = {
+    "sprite": ("src, 100, 0, 100, 48", """
+        if (bmp.width !== 100 || bmp.height !== 48) return;
+        ctx.drawImage(bmp, 0, 0);
+        bmp.close();
+        if (bmp.width !== 0 || bmp.height !== 0) return;
+    """, CHECKED),
+    "destination": ("src", """
+        ctx.drawImage(bmp, 100, 0, 100, 48, 110, 88, 100, 48);
+    """, CENTER),
+    "snapshot": ("src, 200, 48, -100, -48", """
+        var buffer = document.createElement("canvas");
+        buffer.width = 100;
+        buffer.height = 48;
+        var staging = buffer.getContext("2d");
+        staging.drawImage(bmp, 0, 0);
+        var snapshot = createImageBitmap(buffer);
+        buffer.width = buffer.width;
+        ctx.drawImage(buffer, 150, 10);
+        snapshot.then(function(frozen) {
+            ctx.drawImage(frozen, 0, 0);
+            done();
+        });
+        return;
+    """, CHECKED),
+    "resized-copy": ("src, 110, 0, 50, 24, {resizeWidth:100, resizeHeight:48, resizeQuality:'pixelated'}", """
+        if (bmp.width !== 100 || bmp.height !== 48) return;
+        var pending = createImageBitmap(bmp);
+        bmp.close();
+        pending.then(function(copy) {
+            ctx.drawImage(copy, 0, 0, 100, 48);
+            done();
+        });
+        return;
+    """, CHECKED),
+    "outside": ("src, 100, 0, 200, 48", """
+        if (bmp.width !== 200) return;
+        ctx.drawImage(bmp, 0, 0);
+    """, CHECKED),
+    "closed": ("src", """
+        bmp.close();
+        try { ctx.drawImage(bmp, 0, 0); return; }
+        catch (e) { if (e.name !== "InvalidStateError") return; }
+        createImageBitmap(bmp).then(null, function(e) {
+            if (e.name === "InvalidStateError") done();
+        });
+        return;
+    """, None),
+    "zero": ("src, 0, 0, 0, 48", "return", None),
+}
+
+
+def bitmap_document(source, action):
+    sprite = Image.new("RGB", (200, 48), "blue")
+    sprite.paste("red", (100, 0, 200, 48))
+    data = io.BytesIO()
+    sprite.save(data, format="PNG")
+    encoded = base64.b64encode(data.getvalue()).decode("ascii")
+    return f"""<!doctype html><style>
+    body {{margin:0}} #done {{width:8px;height:8px}}
+    canvas {{display:block}}
+    </style><div id="done"></div>
+    <canvas id="target" width="320" height="232"></canvas>
+    <img id="sprite" hidden src="data:image/png;base64,{encoded}">
+    <script>window.addEventListener("load", function() {{
+        var src = document.getElementById("sprite");
+        var target = document.getElementById("target");
+        var ctx = target.getContext("2d");
+        if (ctx !== target.getContext("2d") || ctx.canvas !== target) return;
+        function done() {{
+            document.getElementById("done").setAttribute("style", "background:lime");
+        }}
+        var sync = true;
+        createImageBitmap({source}).then(function(bmp) {{
+            if (sync) return;
+            {action};
+            done();
+        }}, function(e) {{
+            if (e.name === "RangeError" && "{source}" === "src, 0, 0, 0, 48") done();
+        }});
+        sync = false;
+    }});</script>""".encode()
+
+
 class LocalPage(BaseHTTPRequestHandler):
     def do_GET(self):
         key = urlsplit(self.path).path[1:]
-        if key.startswith("check-"):
+        if key.startswith("bitmap-"):
+            case, render = BITMAPS.get(key[7:]), bitmap_document
+        elif key.startswith("check-"):
             case, render = CHECKS.get(key[6:]), check_document
         else:
             case, render = CASES.get(key), document
@@ -230,6 +319,8 @@ def reference(engine, url, start):
         page = browser.new_page(viewport={"width": SIZE[0], "height": SIZE[1]})
         page.route("**/*", lambda r: r.continue_() if r.request.url == url else r.abort())
         page.goto(url)
+        if "/bitmap-" in url:
+            page.wait_for_selector("#done[style]", timeout=4000)
         png = page.screenshot()
         elapsed = time.perf_counter() - start
         return Image.open(io.BytesIO(png)).convert("RGB"), browser.version, elapsed
@@ -240,11 +331,13 @@ def reference(engine, url, start):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bowser", type=Path)
-    parser.add_argument("--suite", choices=("popover", "checkbox", "all"), default="popover")
+    parser.add_argument("--suite", choices=("popover", "checkbox", "bitmap", "all"), default="popover")
     args = parser.parse_args()
     exe = args.bowser.resolve(strict=True)
-    cases = {} if args.suite == "checkbox" else dict(CASES)
-    if args.suite != "popover":
+    cases = dict(CASES) if args.suite in ("popover", "all") else {}
+    if args.suite in ("bitmap", "all"):
+        cases.update({"bitmap-" + key: case for key, case in BITMAPS.items()})
+    if args.suite in ("checkbox", "all"):
         cases.update({"check-" + key: case for key, case in CHECKS.items()})
     print("Bowser SHA256", hashlib.sha256(exe.read_bytes()).hexdigest())
     failures = 0

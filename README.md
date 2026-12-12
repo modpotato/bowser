@@ -48,12 +48,20 @@ The cancellation case checks restoration of both checkbox flags, then clears
 the mixed flag before painting because Chromium and Firefox disagree on
 `:checked` while indeterminate.
 
+Seven more cases (`--suite bitmap`) decode an inline PNG sprite, crop or
+resize it with `createImageBitmap`, and paint with `getContext("2d").drawImage`.
+They check snapshots across resize and close, transparent padding, and errors
+on closed bitmaps or zero-sized crops. The red pixels come from the canvas
+backing store, not a styled element. This first path supports data-URL images,
+canvas and bitmap sources with integer, nearest-neighbour drawing. It is not
+a full Canvas API: network images, Blob and ImageData sources are not covered.
+
 For a raw capture, use `--headless --cpu --rgba-out frame.rgba`. That creates
 a **new** RGBA8 file and refuses to overwrite an existing one. Omitting
 `--rgba-out` retains the binary stdout stream, which desktop overlays can
 pollute with their own diagnostics.
 
-This corpus exercises post-load activation, not radio groups, form reset,
+This corpus exercises post-load activation and bitmap drawing, not radio groups, form reset,
 native widget drawing or general web compatibility. Timings include process
 startup and different transport costs; sampled RSS is not private memory.
 

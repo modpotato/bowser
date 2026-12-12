@@ -48,6 +48,7 @@ mod tests;
 pub mod anchor;
 
 pub mod activation;
+mod canvas;
 mod event;
 
 pub use bowser_html::{
@@ -805,6 +806,8 @@ pub struct Document {
     dialog_modal: HashSet<NodeId>,
     /// Sparse HTML input state. Untouched controls follow the markup.
     input_state: HashMap<NodeId, activation::InputState>,
+    canvas_buffers: HashMap<NodeId, Vec<u8>>,
+    canvas_bytes: usize,
     /// Dialog show-order sequence (w86fix B1, Chrome 155 A3):
     /// a monotonically increasing number assigned when a
     /// dialog becomes open (`show()` / `showModal()` / a
@@ -1007,6 +1010,8 @@ impl Document {
             next_top_layer_seq: 0,
             dialog_modal: HashSet::new(),
             input_state: HashMap::new(),
+            canvas_buffers: HashMap::new(),
+            canvas_bytes: 0,
             dialog_show_seq: HashMap::new(),
             next_dialog_show_seq: 1,
             dialog_return_values: HashMap::new(),
@@ -2074,6 +2079,7 @@ impl Document {
     /// parsing), so the `get_element_by_id` O(1) guarantee holds as long
     /// as attribute mutation goes through this API.
     pub fn set_attribute(&mut self, el: NodeId, name: &str, value: &str) {
+        self.reset_canvas_dimension(el, name);
         // Shared-borrow pre-pass: the namespace (for name matching) and
         // the old id's atom, resolved before the write below takes
         // `&mut self`. The atom lookup is clone-free; the old code cloned
@@ -2233,6 +2239,7 @@ impl Document {
             self.note_id_loss(atom, el);
         }
         if removed_any {
+            self.reset_canvas_dimension(el, name);
             // Removing the `popover` attribute while open hides the
             // popover (HTML "popover attribute changed" step).
             if name.eq_ignore_ascii_case("popover") {

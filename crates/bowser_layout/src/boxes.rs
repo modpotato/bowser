@@ -1952,7 +1952,8 @@ fn build_box_tree_rooted(
         let tag = tag_name(doc, root_el);
         let root_line_height = forest.nodes[root_idx].data.line_height;
         forest.nodes[root_idx].intrinsic = Some(sanitize_intrinsic(
-            intrinsics.get(&root_el).copied(),
+            doc.canvas_size(root_el).map(|(w,h)| IntrinsicDims::from_size(w as f32, h as f32))
+                .or_else(|| intrinsics.get(&root_el).copied()),
             tag,
             input_default_line_height(tag, doc.get_attribute(root_el, "type"), root_line_height),
         ));
@@ -2325,7 +2326,8 @@ fn build_box_tree_rooted(
                     // [`input_default_line_height`]).
                     let line_height = forest.nodes[idx].data.line_height;
                     forest.nodes[idx].intrinsic = Some(sanitize_intrinsic(
-                        intrinsics.get(&item.dom).copied(),
+                        doc.canvas_size(item.dom).map(|(w,h)| IntrinsicDims::from_size(w as f32, h as f32))
+                            .or_else(|| intrinsics.get(&item.dom).copied()),
                         tag,
                         input_default_line_height(
                             tag,

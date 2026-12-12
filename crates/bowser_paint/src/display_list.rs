@@ -4922,7 +4922,17 @@ fn build_box<'a>(
     if let Some(node) = box_.node
         && let NodeKind::Element(el) = doc.kind(node)
     {
-        if el.tag_name == "img" {
+        if el.tag_name == "canvas" {
+            if let Some(pixels) = doc.canvas_pixels(node)
+                && let Some((width, height)) = doc.canvas_size(node)
+            {
+                // The app assigns external image IDs upward from zero.
+                // A canvas is node-local, never resolved by URL.
+                let id = ImageId(u32::MAX - node.index() as u32);
+                b.register_image(id, DecodedImage::from_rgba(width, height, pixels.to_vec()));
+                b.push_image(box_.rect, id);
+            }
+        } else if el.tag_name == "img" {
             let mut painted = false;
             if let Some(src) = doc.get_attribute(node, "src")
                 && let Some((id, decoded)) = image_resolver(src)

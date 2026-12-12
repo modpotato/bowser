@@ -78,6 +78,9 @@
 //!   working until their heap dies, but host calls then fail with "web
 //!   api context is gone".
 
+#[path = "bindings_canvas.rs"]
+mod canvas;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::rc::{Rc, Weak};
@@ -1871,6 +1874,7 @@ struct GcRoots {
     /// and its identity. Never holds the document node itself (see
     /// [`wrap_node`]).
     wrapper_cache: HashMap<NodeId, Gc<Object>>,
+    canvas: canvas::Cache,
     /// The document wrapper, for refreshing `head`/`body`/
     /// `documentElement`/`title` after DOM mutations (test-only).
     document_wrapper: Option<Gc<Object>>,
@@ -5055,7 +5059,7 @@ fn upgrade_shim_element_wrappers(
                             n_anchor_search_set,
                         )?;
                     }
-                    install_input_accessors(heap, apis, node, obj)?;
+                    install_element_accessors(heap, apis, node, obj)?;
                     if is_img {
                         def_accessor(heap, obj, "src", n_img_src_get, n_img_src_set)?;
                         // `complete` is readonly (WebIDL): the setter is
@@ -5311,6 +5315,7 @@ fn install_web_apis_inner(
             if let Some(roots) = weak_roots.upgrade()
                 && let Ok(mut guard) = roots.try_borrow_mut()
             {
+                guard.canvas.sweep(|o| is_live(o.as_ptr() as *const () as usize));
                 guard
                     .wrapper_cache
                     .retain(|_, w| is_live(w.as_ptr() as *const () as usize));
@@ -6009,6 +6014,7 @@ fn install_web_apis_inner(
     // completions need it even where the timer globals are skipped.
     def_native(heap, global, FIRE_TASK_KEY, n_fire_task)?;
     def_native(heap, global, "fetch", n_fetch)?;
+    def_native(heap, global, "createImageBitmap", canvas::create_bitmap)?;
     def_native(heap, global, "getComputedStyle", n_get_computed_style)?;
     // testdriver.js automation bridge: the vendor shim the WPT fixture
     // server appends to `/resources/testdriver.js` calls these natives
@@ -6300,8 +6306,10 @@ fn def_accessor(
     set: NativeFn,
 ) -> Result<(), AllocError> {
     let g = native_val(heap, get)?;
-    let s = native_val(heap, set)?;
-    heap.define_accessor(obj, Wtf8::from_str(name), AccessorProp::new(g, s))
+    with_temp_root(heap, g, |heap| {
+        let s = native_val(heap, set)?;
+        heap.define_accessor(obj, Wtf8::from_str(name), AccessorProp::new(g, s))
+    })
 }
 
 /// Build a wrapper while it is still unreachable from any GC root: hold
@@ -7120,7 +7128,7 @@ fn create_wrapper(
         })?;
     }
     with_temp_root(heap, Value::Object(obj), |heap| {
-        install_input_accessors(heap, apis, node, obj)
+        install_element_accessors(heap, apis, node, obj)
     })?;
     if is_img {
         // Same temp-root discipline as the anchor accessors above: the
@@ -9481,15 +9489,17 @@ fn n_element_focus(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Valu
     Ok(Value::Undefined)
 }
 
-// Only inputs expose these accessors. Both shim upgrades and fresh
+// Both shim upgrades and fresh
 // wrappers call this helper while the receiver is rooted.
-fn install_input_accessors(
+fn install_element_accessors(
     heap: &mut Heap,
     apis: &WebApis,
     node: NodeId,
     obj: Gc<Object>,
 ) -> Result<(), AllocError> {
-    if apis.live_document().is_ok_and(|d| d.borrow().is_html_input(node)) {
+    if apis.live_document().is_ok_and(|d| d.borrow().canvas_size(node).is_some()) {
+        canvas::install(heap, obj)?;
+    } else if apis.live_document().is_ok_and(|d| d.borrow().is_html_input(node)) {
         def_accessor(heap, obj, "checked", n_checked_get, n_checked_set)?;
         def_accessor(heap, obj, "defaultChecked", n_default_checked_get, n_default_checked_set)?;
         def_accessor(heap, obj, "indeterminate", n_mixed_get, n_mixed_set)?;
