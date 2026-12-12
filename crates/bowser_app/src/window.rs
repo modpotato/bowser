@@ -61,6 +61,7 @@ use bowser_css::{
     ComputedStyle, CssValue, ElementState as CssElementState, LengthUnit, Stylesheet,
     selectors_are_subtree_local,
 };
+use bowser_dom::activation::{disabled_by_fieldset_ancestor, form_owner, is_valid_popover_invoker};
 use bowser_dom::{
     DialogFocusEvent, Document, EscapeTarget, Namespace, NodeId, NodeKind, PopoverState,
 };
@@ -3037,64 +3038,6 @@ pub(crate) fn activate_popover_target_full(
     }
 }
 
-/// Whether `node` can be a popover invoker at all, before any
-/// target lookup: an HTML-namespace `<button>`, or an
-/// HTML-namespace `<input type="button">` or `<input
-/// type="submit">`, not `disabled`, and — for a submit
-/// `<button>` or `<input type="submit">` — with no form owner
-/// (see [`has_form_owner`]). This is the validity half of
-/// [`activate_popover_target`], shared by the light-dismiss
-/// invoker exemption, which must not exempt clicks on elements
-/// that could never activate (a `<div>` with `popovertarget`,
-/// a disabled button, a submit button owned by a form).
-///
-/// Gate versus activation, kept distinct: the submit gate is
-/// implemented here for both `<button>` and `<input
-/// type="submit">`, but activation for input submit buttons is
-/// deferred — [`resolve_popover_invoker`] still routes only
-/// `<button>` and `<input type="button">` clicks, so an input
-/// submit never reaches activation today and this gate is
-/// behaviorally latent in production until the routing question
-/// (whether "button" in the popover-target algorithm includes
-/// input submit) is settled.
-fn is_valid_popover_invoker(doc: &Document, node: NodeId) -> bool {
-    let NodeKind::Element(data) = doc.kind(node) else {
-        return false;
-    };
-    if data.namespace != Namespace::Html {
-        return false;
-    }
-    let tag = data.tag_name.as_str();
-    let is_button = tag == "button";
-    let input_type = if tag == "input" {
-        doc.get_attribute(node, "type")
-    } else {
-        None
-    };
-    let is_button_input = input_type.is_some_and(|t| t.eq_ignore_ascii_case("button"));
-    // Explicit type=submit only: a missing/invalid input type
-    // defaults to text, never to submit.
-    let is_submit_input = input_type.is_some_and(|t| t.eq_ignore_ascii_case("submit"));
-    if !is_button && !is_button_input && !is_submit_input {
-        return false;
-    }
-    if doc.has_attribute(node, "disabled") {
-        return false;
-    }
-    if is_button {
-        // Submit-button gate: missing/invalid type defaults to submit.
-        let is_submit = doc
-            .get_attribute(node, "type")
-            .is_none_or(|t| !matches!(t.to_ascii_lowercase().as_str(), "button" | "reset"));
-        if is_submit && has_form_owner(doc, node) {
-            return false;
-        }
-    } else if is_submit_input && has_form_owner(doc, node) {
-        return false;
-    }
-    true
-}
-
 /// The popover invoker for a click whose event target is `node`:
 /// the nearest element on the inclusive ancestor chain (the node
 /// itself, then parents upward) that is an HTML-namespace
@@ -3125,36 +3068,6 @@ pub(crate) fn resolve_popover_invoker(doc: &Document, node: NodeId) -> Option<No
         }
     }
     None
-}
-
-/// True when `node` has a form owner (HTML §4.10.17.3): when the
-/// `form` attribute is present it overrides — the owner is the
-/// HTML `<form>` element with that id, or nothing when the id
-/// names nothing or a non-form (no ancestor fallback). Only with
-/// no `form` attribute is the owner the nearest ancestor HTML
-/// `<form>`.
-fn has_form_owner(doc: &Document, node: NodeId) -> bool {
-    form_owner(doc, node).is_some()
-}
-
-/// The form owner of `node` (HTML §4.10.17.3), as a node: the
-/// element named by the `form` attribute when present (or nothing
-/// when that id names nothing or a non-form — no ancestor
-/// fallback), else the nearest ancestor HTML `<form>`. The node
-/// form of [`has_form_owner`], for submit activation, which needs
-/// the form itself (its method, its dialog ancestor) rather than
-/// just the existence of an owner.
-pub(crate) fn form_owner(doc: &Document, node: NodeId) -> Option<NodeId> {
-    if let Some(form_id) = doc.get_attribute(node, "form") {
-        return doc.get_element_by_id(form_id).filter(|form| {
-            matches!(doc.kind(*form), NodeKind::Element(data)
-                if data.tag_name.as_str() == "form" && data.namespace == Namespace::Html)
-        });
-    }
-    doc.ancestors(node).into_iter().find(|ancestor| {
-        matches!(doc.kind(*ancestor), NodeKind::Element(data)
-            if data.tag_name.as_str() == "form" && data.namespace == Namespace::Html)
-    })
 }
 
 /// A resolved submit activation: the clicked submitter, its form
@@ -3189,45 +3102,6 @@ fn live_submit_method_and_value(doc: &Document, submitter: NodeId, form: NodeId)
         .unwrap_or("")
         .to_owned();
     (dialog_method, return_value)
-}
-
-/// Whether `node` is disabled through an ancestor
-/// `<fieldset disabled>`: any HTML-namespace disabled
-/// fieldset ancestor disables it, except when the node is the
-/// fieldset's first `legend` element child or a descendant of
-/// it (the same first-legend rule `:disabled` uses in
-/// `bowser_css`). A directly `disabled` node is handled by
-/// the caller; this covers only the ancestor case.
-fn disabled_by_fieldset_ancestor(doc: &Document, node: NodeId) -> bool {
-    let mut ancestor = doc.parent(node);
-    while let Some(fieldset) = ancestor {
-        let is_fieldset = matches!(doc.kind(fieldset), NodeKind::Element(data)
-            if data.namespace == Namespace::Html
-                && data.tag_name.eq_ignore_ascii_case("fieldset"));
-        if is_fieldset
-            && doc.has_attribute(fieldset, "disabled")
-            && !in_first_legend(doc, fieldset, node)
-        {
-            return true;
-        }
-        ancestor = doc.parent(fieldset);
-    }
-    false
-}
-
-/// Whether `node` is the fieldset's first `legend` element
-/// child or a descendant of it (see
-/// [`disabled_by_fieldset_ancestor`]).
-fn in_first_legend(doc: &Document, fieldset: NodeId, node: NodeId) -> bool {
-    let legend = doc.children(fieldset).into_iter().find(|child| {
-        matches!(doc.kind(*child), NodeKind::Element(data)
-            if data.namespace == Namespace::Html
-                && data.tag_name.eq_ignore_ascii_case("legend"))
-    });
-    let Some(legend) = legend else {
-        return false;
-    };
-    node == legend || doc.descendants(legend).contains(&node)
 }
 
 /// Resolve a click at `node` to a submit activation, if any

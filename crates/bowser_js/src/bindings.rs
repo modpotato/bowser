@@ -2184,6 +2184,8 @@ pub struct WebApis {
     /// In-flight host dialog/popover dispatch frames, innermost
     /// last. See [`HostEventFrame`].
     host_event_frames: Vec<HostEventFrame>,
+    /// HTML click-in-progress flag, scoped to each element, not the document.
+    scripted_clicks: HashSet<NodeId>,
     /// Armed only for the duration of the host's synchronous inline
     /// trampoline eval ([`Vm::dispatch_host_event`]): the inline
     /// trampoline acts only while this is set, then clears it, so a
@@ -2495,6 +2497,7 @@ impl WebApis {
             next_callback: 1,
             next_job: 1,
             host_event_frames: Vec::new(),
+            scripted_clicks: HashSet::new(),
             host_event_inline_armed: false,
             host_event_core_armed: false,
             pending_toggles: Vec::new(),
@@ -4729,6 +4732,7 @@ pub fn web_apis_now_ms(ctx: u32) -> Option<f64> {
 /// is deliberately absent: it is kept, as production-adjacent data.
 const SHIM_ELEMENT_OWN_NAMES: &[&str] = &[
     "setAttribute",
+    "removeAttribute",
     "getAttribute",
     "replaceChild",
     "querySelector",
@@ -5653,6 +5657,7 @@ fn install_web_apis_inner(
             // `n_element_focus`). Pages call `scroller.focus()` before
             // scrolling; without this the call throws.
             def_native(heap, element_proto, "focus", n_element_focus)?;
+            def_native(heap, element_proto, "click", n_element_click)?;
             // `NonDocumentTypeChildNode.nextElementSibling` /
             // `previousElementSibling` (w79): the parse shim defined
             // these as own accessors, but the upgrade strips every
@@ -9452,6 +9457,88 @@ fn n_contains(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, Nat
 fn n_element_focus(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
     let _ = apis_rc(heap, this)?;
     Ok(Value::Undefined)
+}
+
+/// Scripted activation in the installed document. A click is not a user
+/// gesture: dispatch an untrusted, cancelable pointer event, without
+/// synthesizing pointerdown/up, focus, or granting transient activation.
+/// This handles popover invokers, not form submission or navigation.
+fn n_element_click(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = target_node(heap, this, &rc.borrow())?;
+    let document = rc.borrow().live_document()?;
+    {
+        let doc = document.borrow();
+        let NodeKind::Element(el) = doc.kind(node) else {
+            return Err(err_type("click: expected an HTML element"));
+        };
+        if el.namespace != Namespace::Html {
+            return Err(err_type("click: expected an HTML element"));
+        }
+        if matches!(el.tag_name.as_str(), "button" | "input" | "select" | "textarea")
+            && (doc.has_attribute(node, "disabled")
+                || dom::activation::disabled_by_fieldset_ancestor(&doc, node))
+        {
+            return Ok(Value::Undefined);
+        }
+    }
+    if !rc.borrow_mut().scripted_clicks.insert(node) {
+        return Ok(Value::Undefined);
+    }
+    let result = with_temp_root(heap, this, |heap| {
+        let (event, handle) = {
+            let mut apis = rc.borrow_mut();
+            let proto = apis.gc_roots.borrow().pointer_event_proto;
+            let data = dom::PointerData {
+                pointer_id: -1,
+                width: 1.0,
+                height: 1.0,
+                ..Default::default()
+            };
+            wrap_pointer_mouse_event(
+                heap,
+                &mut apis,
+                dom::Event::new("click", true, true).with_pointer(data),
+                false,
+                proto,
+            )
+            .map_err(|_| NativeError::OutOfMemory)?
+        };
+        if run_event_dispatch(heap, &rc, node, event, handle, false, false)? {
+            return Ok(Value::Undefined);
+        }
+        // Listeners may remove the invoker or change its target/action.
+        let activation = {
+            let doc = document.borrow();
+            if !doc.has_attribute(node, "popovertarget")
+                || !dom::activation::is_valid_popover_invoker(&doc, node)
+                || !doc.ancestors(node).contains(&doc.root())
+            {
+                return Ok(Value::Undefined);
+            }
+            let id = doc.get_attribute(node, "popovertarget").unwrap_or("");
+            let Some(target) = doc.get_element_by_id(id) else {
+                return Ok(Value::Undefined);
+            };
+            if node == target || doc.popover_state(target).is_none() {
+                return Ok(Value::Undefined);
+            }
+            let action = doc.get_attribute(node, "popovertargetaction").unwrap_or("");
+            let force = if action.eq_ignore_ascii_case("show") {
+                Some(true)
+            } else if action.eq_ignore_ascii_case("hide") {
+                Some(false)
+            } else {
+                None
+            };
+            (target, force)
+        };
+        // Default actions silently ignore a failed popover validity check.
+        toggle_popover_node(heap, &rc, activation.0, activation.1, true)?;
+        Ok(Value::Undefined)
+    });
+    rc.borrow_mut().scripted_clicks.remove(&node);
+    result
 }
 
 /// Wall clock as ms since the epoch (`Date.now()` semantics; cf.
@@ -13853,25 +13940,39 @@ fn n_toggle_popover(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Valu
         Value::Str(s) => Some(!s.as_wtf8().is_empty()),
         _ => Some(true),
     };
+    toggle_popover_node(heap, &rc, node, force, false)
+}
+
+fn toggle_popover_node(
+    heap: &mut Heap,
+    rc: &Rc<RefCell<WebApis>>,
+    node: NodeId,
+    force: Option<bool>,
+    activation: bool,
+) -> Result<Value, NativeError> {
     let doc_rc = rc.borrow().live_document()?;
     let was_live = doc_rc.borrow().top_layer().contains(&node);
     // w82: same pre-hide measurement as `hidePopover` for the
     // hide branches; show branches are unaffected.
-    let exit = production_exit_transition_duration(&rc, node);
-    let (open, closed) = match exit {
+    let exit = production_exit_transition_duration(rc, node);
+    let change = match exit {
         Some(d) => {
             doc_rc
                 .borrow_mut()
                 .toggle_popover_deferred(node, force, d + EXIT_RETENTION_GRACE_S)
         }
         None => doc_rc.borrow_mut().toggle_popover(node, force),
-    }
-    .map_err(|e| err_type(format!("togglePopover: {e}")))?;
+    };
+    let (open, closed) = match change {
+        Ok(change) => change,
+        Err(_) if activation => return Ok(Value::Undefined),
+        Err(e) => return Err(err_type(format!("togglePopover: {e}"))),
+    };
     if open && !was_live {
         // Show branch: measure-while-open for the
         // window/testdriver paths, then fire the auto-closed
         // toggles before the target's own.
-        if let Some(d) = production_exit_transition_duration(&rc, node) {
+        if let Some(d) = production_exit_transition_duration(rc, node) {
             doc_rc
                 .borrow_mut()
                 .store_exit_duration(node, d + EXIT_RETENTION_GRACE_S);
@@ -13879,12 +13980,12 @@ fn n_toggle_popover(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Valu
             doc_rc.borrow_mut().store_exit_duration(node, 0.0);
         }
         for victim in closed {
-            dispatch_popover_toggle(heap, &rc, victim, "open", "closed")?;
+            dispatch_popover_toggle(heap, rc, victim, "open", "closed")?;
         }
-        dispatch_popover_toggle(heap, &rc, node, "closed", "open")?;
+        dispatch_popover_toggle(heap, rc, node, "closed", "open")?;
     } else if !open && was_live {
         doc_rc.borrow_mut().take_stored_exit_duration(node);
-        dispatch_popover_toggle(heap, &rc, node, "open", "closed")?;
+        dispatch_popover_toggle(heap, rc, node, "open", "closed")?;
     }
     Ok(Value::Bool(open))
 }
@@ -52070,6 +52171,62 @@ mod tests {
     }
 
     #[test]
+    fn post_load_click_is_untrusted_bubbles_and_honors_cancellation() {
+        let (mut probe, doc, ctx) = captured_install(
+            br#"<body><div id="p"><button id="b" popovertarget="x"></button></div>
+            <div id="x" popover></div><script>
+            globalThis.b = document.getElementById('b');
+            globalThis.log = [];
+            b.addEventListener('click', function(e) {
+                log.push(e.isTrusted, e.cancelable, e.target === b);
+                if (log.length === 3) b.click();
+            });
+            </script>"#,
+        );
+        let x = doc.borrow().get_element_by_id("x").unwrap();
+        probe.vm.eval(
+            "document.getElementById('p').addEventListener('click', function(e) {
+                log.push('parent');
+                e.preventDefault();
+            }, {once:true}); b.click();",
+        ).unwrap();
+        assert_eq!(eval_log(&mut probe.vm, "log.join(',')"), "false,true,true,parent");
+        assert!(!doc.borrow().is_popover_open(x));
+        probe.vm.eval("b.click()").unwrap();
+        assert!(doc.borrow().is_popover_open(x));
+        probe.vm.eval("b.click()").unwrap();
+        assert!(!doc.borrow().is_popover_open(x));
+        remove_context(ContextId(ctx));
+    }
+
+    #[test]
+    fn post_load_click_respects_disabled_fieldset_and_live_target() {
+        let (mut probe, doc, ctx) = captured_install(
+            br#"<body><fieldset disabled><legend><button id="ok" type="button" popovertarget="a"></button></legend>
+            <button id="blocked" popovertarget="a"></button></fieldset>
+            <div id="a" popover></div><div id="z" popover></div>"#,
+        );
+        let a = doc.borrow().get_element_by_id("a").unwrap();
+        let z = doc.borrow().get_element_by_id("z").unwrap();
+        probe.vm.eval(
+            "globalThis.calls = 0;
+            var blocked = document.getElementById('blocked');
+            blocked.addEventListener('click', function() { calls++; });
+            blocked.click();
+            var ok = document.getElementById('ok');
+            ok.addEventListener('click', function() {
+                calls++;
+                ok.setAttribute('popovertarget', 'z');
+            });
+            ok.click();",
+        ).unwrap();
+        assert_eq!(probe.vm.eval("calls").unwrap(), Value::Int(1));
+        assert!(!doc.borrow().is_popover_open(a));
+        assert!(doc.borrow().is_popover_open(z));
+        remove_context(ContextId(ctx));
+    }
+
+    #[test]
     fn upgraded_shim_element_wrapper_identity_matches_production_lookup() {
         let mut probe = ShimEval { vm: Vm::new() };
         let (doc, _) = Document::parse_html_with_executor(
@@ -52229,6 +52386,9 @@ mod tests {
         );
         assert_eq!(doc.borrow().get_attribute(cap_node, "data-x"), Some("7"));
         assert_eq!(doc.borrow().get_attribute(cap_node, "data-mid"), Some("1"));
+        // A stale own parser native would shadow the live prototype method.
+        probe.vm.eval("__cap.removeAttribute('data-mid');").unwrap();
+        assert!(!doc.borrow().has_attribute(cap_node, "data-mid"));
         // Geometry through the production getters against a shared
         // layout tree.
         let sheet = bowser_css::parse_stylesheet(

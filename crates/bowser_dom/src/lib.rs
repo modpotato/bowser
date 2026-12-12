@@ -47,6 +47,7 @@ mod tests;
 
 pub mod anchor;
 
+pub mod activation;
 mod event;
 
 pub use bowser_html::{

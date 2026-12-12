@@ -1,7 +1,7 @@
 //! `bowser` binary: command-line entry point for the Bowser browser.
 //!
 //! ```
-//! bowser [URL] [--headless] [--viewport WxH] [--dump-display-list] [--timeout SECS]
+//! bowser [URL] [--headless [--cpu]] [--viewport WxH] [--dump-display-list] [--timeout SECS]
 //! ```
 //!
 //! * Without flags, opens `URL` (default: a built-in welcome page) in a
@@ -36,6 +36,7 @@ use bowser_paint::fonts::{FontCache, FontKey};
 struct Args {
     url: Option<String>,
     headless: bool,
+    cpu: bool,
     check: bool,
     session: bool,
     viewport: (u32, u32),
@@ -48,6 +49,7 @@ impl Default for Args {
         Self {
             url: None,
             headless: false,
+            cpu: false,
             check: false,
             session: false,
             viewport: (1280, 800),
@@ -118,6 +120,12 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
                     }
                     args.headless = true;
                 }
+                "cpu" => {
+                    if inline.is_some() {
+                        return Err("--cpu takes no value".to_string());
+                    }
+                    args.cpu = true;
+                }
                 "check" => {
                     if inline.is_some() {
                         return Err("--check takes no value".to_string());
@@ -184,6 +192,9 @@ fn parse_args(raw: &[String]) -> Result<Args, String> {
             set[0], set[1]
         ));
     }
+    if args.cpu && !args.headless {
+        return Err("--cpu requires --headless".to_string());
+    }
     Ok(args)
 }
 
@@ -196,6 +207,7 @@ fn print_usage() {
          \n\
          options:\n\
          \x20 --headless             render offscreen, write raw pixels to stdout\n\
+         \x20 --cpu                  force CPU rasterization with --headless\n\
          \x20 --check                load the page through the real pipeline and\n\
          \x20                         run its scripts, without rendering;\n\
          \x20                         exit 0 = clean load, no uncaught script errors,\n\
@@ -334,6 +346,7 @@ fn render_headless_pixels(
     viewport: Size,
     fonts: &Mutex<FontCache>,
     settle_deadline: Instant,
+    cpu: bool,
 ) -> Result<Vec<u8>, String> {
     let mut tab =
         bowser_app::load_tab_headless(url, viewport).map_err(|e| format!("load failed: {e}"))?;
@@ -389,7 +402,7 @@ fn render_headless_pixels(
         &document,
         viewport,
         &mut resolve_images,
-        &mut fonts,
+        if cpu { None } else { Some(&mut fonts) },
         scroll,
         backdrop_styles,
     ))
@@ -468,14 +481,18 @@ fn render_layout_to_rgba_with_fonts(
         bowser_paint::display_list::ImageId,
         bowser_paint::display_list::DecodedImage,
     )>,
-    fonts: &mut FontCache,
+    gpu_fonts: Option<&mut FontCache>,
     scroll: (f32, f32),
     backdrop_styles: HashMap<NodeId, Rc<ComputedStyle>>,
 ) -> Vec<u8> {
     let Some((w, h)) = viewport_whole(viewport) else {
         return Vec::new();
     };
-    if WgpuBackend::new_headless().is_some() {
+    // --cpu must avoid even loading an adapter. GPU overlays can emit
+    // diagnostics on stdout, corrupting the raw frame stream on Windows.
+    if let Some(fonts) = gpu_fonts
+        && WgpuBackend::new_headless().is_some()
+    {
         let display_list = {
             let mut resolve_fonts =
                 |style: &ComputedStyle| -> FontKey { bowser_app::font_key_for_style(fonts, style) };
@@ -528,6 +545,7 @@ fn run_headless(args: &Args) -> ExitCode {
     // The reftest-wait handshake gets its own budget inside the overall
     // `--timeout`: the worker thread (and its `recv_timeout` below) stays
     // the hard bound for load + settle + rasterize together.
+    let cpu = args.cpu;
     let settle_deadline = Instant::now() + bowser_app::REFTEST_SETTLE_BUDGET;
     // 8 MiB stack, like the `--check` worker above: the install path
     // (`install_loaded_document`) raises the page realm's native-stack
@@ -541,6 +559,7 @@ fn run_headless(args: &Args) -> ExitCode {
                 viewport,
                 &fonts,
                 settle_deadline,
+                cpu,
             ));
         })
         .expect("headless worker thread spawns");
@@ -716,6 +735,15 @@ mod tests {
         let a = parse_args(&raw(&["https://example.com/"])).unwrap();
         assert_eq!(a.url.as_deref(), Some("https://example.com/"));
         assert!(!a.headless);
+    }
+
+    #[test]
+    fn cpu_is_an_opt_in_headless_modifier() {
+        assert!(!parse_args(&raw(&["--headless"])).unwrap().cpu);
+        assert!(parse_args(&raw(&["--cpu", "--headless"])).unwrap().cpu);
+        assert!(parse_args(&raw(&["--cpu", "--check"])).is_err());
+        assert!(parse_args(&raw(&["--cpu=true", "--headless"])).is_err());
+        assert!(parse_args(&raw(&["--cpu"])).is_err());
     }
 
     #[test]
