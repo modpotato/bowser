@@ -532,6 +532,26 @@ pub struct LayoutBox {
     pub phantom_h: bool,
 }
 
+// Construction and traversal are iterative. The implicit Vec drop would
+// still recurse once per ancestor when a tab navigates or relays out.
+// Detach each generation before dropping its parents; the child drops
+// then see empty vectors. No auxiliary allocation for a leaf.
+impl Drop for LayoutBox {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut pending = vec![std::mem::take(&mut self.children)];
+        while let Some(mut siblings) = pending.pop() {
+            for child in &mut siblings {
+                if !child.children.is_empty() {
+                    pending.push(std::mem::take(&mut child.children));
+                }
+            }
+        }
+    }
+}
+
 /// Size tripwire: `LayoutBox` is stored inline in the parent's `children`
 /// vec, so every byte here is memmoved on vec realloc and copied on
 /// full-tree rebuilds. The cold, rarely-`Some` fields stay off the hot

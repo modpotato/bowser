@@ -44171,25 +44171,38 @@ mod tests {
     fn fetch_network_error_rejects_via_microtask() {
         let mut fx = setup("<html></html>");
         let global = Value::Object(fx.global);
-        // Nothing listens on discard port 9: connection refused, fast, no
-        // DNS, no traffic leaves the machine.
-        let fetch_url = str_val(&mut fx, "http://127.0.0.1:9/x");
+        // Exercise the real fetch worker without depending on an unused
+        // port or the OS-specific timeout before connection refusal.
+        // Accept on loopback, then close before sending an HTTP response.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/x", listener.local_addr().unwrap());
+        let fetch_url = str_val(&mut fx, &url);
         let promise = n_fetch(&mut fx.heap, global, &[fetch_url]).unwrap();
         let bad = probe_listener(&mut fx.heap);
         n_then(&mut fx.heap, promise, &[Value::Undefined, bad]).unwrap();
         assert!(fx.invoker.borrow().calls.borrow().is_empty());
 
         // Wait for the worker thread, bounded.
-        let mut done = false;
+        let mut accepted = false;
         for _ in 0..200 {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    accepted = true;
+                    drop(stream);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(err) => panic!("loopback accept: {err}"),
+            }
             poll_fetch_completions(&fx.apis);
-            done = !fx.apis.borrow().fetch_outcomes.is_empty();
-            if done {
+            if !fx.apis.borrow().fetch_outcomes.is_empty() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(done, "fetch worker did not complete");
+        assert!(accepted, "fetch worker did not connect");
+        assert!(fx.apis.borrow().fetch_outcomes.values().any(Result::is_err));
+        assert!(fx.invoker.borrow().calls.borrow().is_empty());
 
         run_loop(&mut fx);
         let inv = fx.invoker.borrow();

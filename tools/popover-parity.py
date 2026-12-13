@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["playwright==1.60.0", "Pillow==13.0.0", "psutil==7.2.2"]
 # ///
-"""Local post-load popover, form control and canvas regressions, NOT WPT, test262 or a browser speed ranking.
+"""Local post-load popover, form control, canvas and script regressions, NOT WPT, test262 or a browser speed ranking.
 
   cargo build --locked -p bowser_app --bin bowser
   uv run tools/popover-parity.py path/to/bowser --suite all
@@ -246,10 +246,42 @@ def bitmap_document(source, action):
     }});</script>""".encode()
 
 
+# A feed assembled in a classic script, then read by another script.
+# Neither script returns the accumulated string as its completion value.
+SCRIPTS = {
+    "feed": ("""
+        let feed = "";
+        for (let i = 0; i < 25000; i++) { feed += "row;"; }
+        let snapshot = feed;
+        feed += "end";
+        0;
+    """, """
+        if (snapshot.length === 100000 && feed.length === 100003 &&
+            feed.slice(-7) === "row;end") done();
+    """, CHECKED),
+}
+
+
+def script_document(setup, check):
+    return f"""<!doctype html><style>
+    body {{margin:0}}
+    #done {{width:8px;height:8px}}
+    #panel {{width:100px;height:48px}}
+    </style><div id="done"></div><div id="panel"></div>
+    <script>{setup}</script>
+    <script>function done() {{
+        document.getElementById('panel').setAttribute('style', 'background:red');
+        document.getElementById('done').setAttribute('style', 'background:lime');
+    }}
+    {check}</script>""".encode()
+
+
 class LocalPage(BaseHTTPRequestHandler):
     def do_GET(self):
         key = urlsplit(self.path).path[1:]
-        if key.startswith("bitmap-"):
+        if key.startswith("script-"):
+            case, render = SCRIPTS.get(key[7:]), script_document
+        elif key.startswith("bitmap-"):
             case, render = BITMAPS.get(key[7:]), bitmap_document
         elif key.startswith("check-"):
             case, render = CHECKS.get(key[6:]), check_document
@@ -331,7 +363,7 @@ def reference(engine, url, start):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bowser", type=Path)
-    parser.add_argument("--suite", choices=("popover", "checkbox", "bitmap", "all"), default="popover")
+    parser.add_argument("--suite", choices=("popover", "checkbox", "bitmap", "script", "all"), default="popover")
     args = parser.parse_args()
     exe = args.bowser.resolve(strict=True)
     cases = dict(CASES) if args.suite in ("popover", "all") else {}
@@ -339,6 +371,8 @@ def main():
         cases.update({"bitmap-" + key: case for key, case in BITMAPS.items()})
     if args.suite in ("checkbox", "all"):
         cases.update({"check-" + key: case for key, case in CHECKS.items()})
+    if args.suite in ("script", "all"):
+        cases.update({"script-" + key: case for key, case in SCRIPTS.items()})
     print("Bowser SHA256", hashlib.sha256(exe.read_bytes()).hexdigest())
     failures = 0
     with ThreadingHTTPServer(("127.0.0.1", 0), LocalPage) as server, sync_playwright() as pw, ExitStack() as cleanup:

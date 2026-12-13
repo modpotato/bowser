@@ -56,12 +56,20 @@ backing store, not a styled element. This first path supports data-URL images,
 canvas and bitmap sources with integer, nearest-neighbour drawing. It is not
 a full Canvas API: network images, Blob and ImageData sources are not covered.
 
+The script case (`--suite script`) builds a 25,000-row string in one script.
+A second script checks the original snapshot and the appended result before
+painting the panel. To measure append scaling without browser startup costs:
+
+```sh
+cargo test --locked -p bowser_js --lib str_append_bench_100k -- --test-threads=1 --nocapture
+```
+
 For a raw capture, use `--headless --cpu --rgba-out frame.rgba`. That creates
 a **new** RGBA8 file and refuses to overwrite an existing one. Omitting
 `--rgba-out` retains the binary stdout stream, which desktop overlays can
 pollute with their own diagnostics.
 
-This corpus exercises post-load activation and bitmap drawing, not radio groups, form reset,
+These checks do not cover radio groups, form reset,
 native widget drawing or general web compatibility. Timings include process
 startup and different transport costs; sampled RSS is not private memory.
 

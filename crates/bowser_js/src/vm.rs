@@ -4690,10 +4690,10 @@ impl Interp {
                 69 => {
                     let i = u16::from_le_bytes([tmpl.code[pc + 1], tmpl.code[pc + 2]]);
                     pc += 3;
-                    let v = self.pop_op();
-                    // A live `s += x` accumulator owns the slot's
-                    // observable value: materialize it before overwriting.
+                    // Keep the incoming value rooted on the stack while
+                    // materializing the previous string can collect.
                     op!(self.str_acc_flush(heap, fi, i));
+                    let v = self.pop_op();
                     // A global-passthrough alias (accessor/inherited
                     // global) writes straight through the global object.
                     // The prologue's `undefined` initialization is still
@@ -5617,6 +5617,11 @@ impl Interp {
     /// Pop the current frame with return `value`.
     /// Returns `Some` when the run loop should exit.
     fn do_return(&mut self, heap: &mut Heap, value: Value, base: usize) -> Option<RunOutcome> {
+        if self.frames.len() == 1
+            && let Err(fault) = self.flush_root_lexical(heap, Some(value))
+        {
+            return self.cont_fault(heap, fault, base);
+        }
         let mut frame = self.frames.pop().expect("return with no frame");
         // Terminal pop: the frame never runs again, so its vectors go
         // back to the free-lists. Everything below reads only the
@@ -6071,6 +6076,11 @@ impl Interp {
                         continue;
                     }
                 }
+            }
+            if self.frames.len() == 1
+                && let Err(fault) = self.flush_root_lexical(heap, Some(value))
+            {
+                return self.cont_fault(heap, fault, base);
             }
             let mut frame = self.frames.pop().expect("throw with no frame");
             // Terminal pop of a handler-less frame: its vectors go back
@@ -6631,6 +6641,7 @@ impl Interp {
                 if self.frame_binding_tdz(*caller, *id) {
                     return Err(self.eval_tdz_error(heap, name));
                 }
+                let _incoming = RootsGuard::new(self, &[v]);
                 self.str_acc_flush(heap, *caller, *id)?;
                 if self.slot_or_global_set(heap, *caller, *id, v, strict)? {
                     return Ok(());
@@ -6701,6 +6712,48 @@ impl Interp {
         }
     }
 
+    // A top-level let is shared with the realm even without any closure.
+    // Keep appends deferred only while those are its *only* two owners.
+    // Capture and direct eval already flush the slot before aliasing it.
+    fn can_defer_append(&self, fi: usize, slot: u16) -> bool {
+        let frame = &self.frames[fi];
+        match frame.env.get(slot as usize) {
+            Some(EnvSlot::Plain(Value::Str(_))) => true,
+            Some(EnvSlot::Shared(cell))
+                if fi == 0
+                    && Rc::strong_count(cell) == 2
+                    && matches!(*cell.borrow(), Value::Str(_)) =>
+            {
+                let template = &self.funcs[frame.func as usize].template;
+                template
+                    .binding_names
+                    .get(slot as usize)
+                    .and_then(|name| self.global_lexical.get(name.as_str()))
+                    .is_some_and(|binding| Rc::ptr_eq(&binding.cell, cell))
+            }
+            _ => false,
+        }
+    }
+
+    // Nested scripts, indirect eval and functions compiled by earlier
+    // scripts can resolve a root lexical by name, bypassing LoadLocal.
+    // Publish the pending value before they observe or replace the cell,
+    // and before the root frame exits (even on an uncaught exception).
+    fn flush_root_lexical(&mut self, heap: &mut Heap, live: Option<Value>) -> Result<(), OpFault> {
+        let Some(root) = self.frames.first() else {
+            return Ok(());
+        };
+        let Some(acc) = &root.str_acc else {
+            return Ok(());
+        };
+        let slot = acc.slot;
+        if matches!(root.env.get(slot as usize), Some(EnvSlot::Shared(_))) {
+            let _root = RootsGuard::new(self, live.as_slice());
+            self.str_acc_flush(heap, 0, slot)?;
+        }
+        Ok(())
+    }
+
     fn load_name(&mut self, heap: &mut Heap, fi: usize, idx: u16) -> Result<Value, OpFault> {
         let func = self.frames[fi].func as usize;
         let tmpl = Rc::clone(&self.funcs[func].template);
@@ -6729,6 +6782,9 @@ impl Interp {
         // binding is a TDZ `ReferenceError`, not "not defined". The
         // emptiness guard keeps the no-lexicals fast path free of the
         // hash lookup.
+        if fi != 0 {
+            self.flush_root_lexical(heap, None)?;
+        }
         if !self.global_lexical.is_empty()
             && let Some(s) = name.as_utf8()
             && let Some(b) = self.global_lexical.get(s)
@@ -6804,6 +6860,9 @@ impl Interp {
         // The realm's global declarative record: `typeof` of a TDZ
         // binding throws (like the in-script TDZ guard); otherwise the
         // typeof of the shared cell's value.
+        if fi != 0 {
+            self.flush_root_lexical(heap, None)?;
+        }
         if !self.global_lexical.is_empty()
             && let Some(s) = name.as_utf8()
             && let Some(b) = self.global_lexical.get(s)
@@ -6852,6 +6911,7 @@ impl Interp {
         let tmpl = Rc::clone(&self.funcs[self.frames[fi].func as usize].template);
         let name = self.const_str(&tmpl, idx)?;
         if let Some(id) = self.frame_own_binding(fi, name) {
+            let _incoming = RootsGuard::new(self, &[v]);
             self.str_acc_flush(heap, fi, id)?;
             // A global-passthrough alias (accessor/inherited global) goes
             // straight through the global object; anything else updates
@@ -6875,6 +6935,9 @@ impl Interp {
         // (declarative `SetMutableBinding`); a post-initialization store
         // to a `const` is a `TypeError`, matching the compiler's
         // in-script const check (which fires regardless of strictness).
+        if fi != 0 {
+            self.flush_root_lexical(heap, Some(v))?;
+        }
         if !self.global_lexical.is_empty()
             && let Some(s) = name.as_utf8()
             && let Some(b) = self.global_lexical.get(s)
@@ -9143,6 +9206,7 @@ impl Interp {
             let base = self.slot_or_global_get(heap, fi, id)?;
             return self.str_append_base_local(heap, fi, id, base, rhs);
         }
+        let _rhs_root = RootsGuard::new(self, &[rhs]);
         let old = self.load_name(heap, fi, idx)?;
         let r = self.arith(heap, Arith::Add, old, rhs)?;
         // `name += rhs` is a user assignment, never a prologue
@@ -9205,7 +9269,7 @@ impl Interp {
     /// Shared body of `Op::StrAppendLocal` and `Op::StrAppendBaseLocal`:
     /// fused `local += rhs` with the pre-rhs base value `base`.
     ///
-    /// When the slot holds a plain (uncaptured) string, the converted
+    /// When the slot holds an uncaptured string, the converted
     /// `rhs` is pushed as a chunk onto the frame's accumulator:
     /// amortized O(1) per append, one allocation per materialization.
     /// Anything else — a captured slot, a non-string base, or user code
@@ -9284,15 +9348,10 @@ impl Interp {
             .is_some_and(|a| a.slot != slot)
         {
             let other = self.frames[fi].str_acc.as_ref().unwrap().slot;
+            let _operands = RootsGuard::new(self, &[base, rhs]);
             self.str_acc_flush(heap, fi, other)?;
         }
-        // Only a plain (uncaptured) string slot accumulates: a shared
-        // (captured) slot must stay observable to its closure on every
-        // read, so it takes the generic path.
-        if !matches!(
-            self.frames[fi].env.get(slot as usize),
-            Some(EnvSlot::Plain(Value::Str(_)))
-        ) {
+        if !self.can_defer_append(fi, slot) {
             return self.str_append_generic(heap, fi, slot, base, rhs, snap);
         }
         // Root `base` and `rhs` across the conversion: it runs user code
@@ -9314,10 +9373,7 @@ impl Interp {
         // a non-string. A plain overwrite keeps the pre-conversion base
         // (see above); only capture/rebind falls back — reusing `piece`
         // so user conversion hooks ran exactly once.
-        if !matches!(
-            self.frames[fi].env.get(slot as usize),
-            Some(EnvSlot::Plain(Value::Str(_)))
-        ) {
+        if !self.can_defer_append(fi, slot) {
             return self.str_append_fallback(heap, fi, slot, base, piece, snap);
         }
         // The effective base: the value flushed during rhs/conversion, if
@@ -17006,6 +17062,11 @@ impl Vm {
         // On a fatal abort the script left a partial frame/operands behind;
         // restore the baselines (see `Interp::invoke`).
         if matches!(outcome, RunOutcome::Fatal(_)) {
+            // Preserve completed assignments if a later instruction ran
+            // out of fuel. Never replace the original fatal error.
+            if base == 0 {
+                let _ = self.interp.flush_root_lexical(&mut self.heap, None);
+            }
             self.interp.sweep_abandoned_resolvers(base);
             self.interp.frames.truncate(base);
             self.interp.stack.truncate(stack_base);
@@ -19594,6 +19655,19 @@ mod tests {
     }
 
     #[test]
+    fn str_append_realm_lexical_visible_to_other_scripts() {
+        let mut vm = Vm::new();
+        eval_ok(&mut vm, r#"function read() { return text; } function replace() { text = "new"; }"#);
+        assert_eq!(
+            eval_str(&mut vm, r#"let text = "a"; text += "b"; let seen = read(); text += "c"; replace(); text += "!"; seen;"#),
+            "ab"
+        );
+        assert_eq!(eval_str(&mut vm, "text;"), "new!");
+        assert!(vm.eval(r#"let t = "before"; t += " throw"; throw 42;"#).is_err());
+        assert_eq!(eval_str(&mut vm, "t;"), "before throw");
+    }
+
+    #[test]
     fn str_append_capture_flattens() {
         let mut vm = Vm::new();
         assert_eq!(
@@ -19885,7 +19959,7 @@ mod tests {
         let rss_note = rss
             .map(|b| format!("{:.1} MB", b as f64 / 1e6))
             .unwrap_or_else(|| "unknown".to_string());
-        eprintln!("str_append_bench_100k: peak RSS {rss_note}");
+        eprintln!("str_append_bench_100k: 25k {t25:?}, 100k {t100:?}, ratio {ratio:.2}x; peak RSS {rss_note}");
         assert!(
             ratio < 8.0,
             "append scaling looks quadratic: 25k took {t25:?}, 100k took {t100:?} \

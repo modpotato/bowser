@@ -391,39 +391,15 @@ impl AnimationOptions {
     }
 }
 
-/// Shift an `Instant` by signed milliseconds, saturating at the
-/// `Instant` bounds instead of panicking on overflow.
-///
-/// The clamp is load-bearing, not cosmetic:
-/// `Duration::from_secs_f64` panics on magnitudes it cannot
-/// represent (on rustc 1.98 even `Duration::MAX.as_secs_f64()`
-/// itself panics on the way back in, because the `f64` rounds
-/// just past `Duration::MAX`), so a huge finite JS time such as
-/// `anim.currentTime = 1e25` must be clamped *before* conversion.
-/// `1e18` seconds is far below both that float-conversion
-/// threshold (`~1.844e19` s) and the platform `Instant`'s `i64`
-/// timespec range, so the `checked_add` / `checked_sub` below
-/// then succeed and the seek saturates at the clamped bound
-/// (reading back `~1e21` ms) instead of collapsing to `now`.
-/// The residual `unwrap_or(now)` covers only a clock whose
-/// range is narrower than that bound.
-const MAX_SHIFT_SECS: f64 = 1.0e18;
-
-fn shift_ms(now: Instant, ms: f64) -> Instant {
-    if !ms.is_finite() {
-        return now;
-    }
-    let dur = Duration::from_secs_f64((ms / 1000.0).abs().min(MAX_SHIFT_SECS));
-    if ms >= 0.0 {
-        now.checked_add(dur).unwrap_or(now)
-    } else {
-        now.checked_sub(dur).unwrap_or(now)
-    }
-}
+// A seek is an offset on the animation timeline, not an operating
+// system timestamp. On Windows even an ordinary positive seek can
+// predate the monotonic clock's origin. Keep the existing running-time
+// saturation bound without constructing an unrepresentable Instant.
+const MAX_SEEK_MS: f64 = 1.0e21;
 
 /// One live `Animation`: the registry entry behind a JS `Animation`
-/// object. `start` is the wall-clock instant at which the animation
-/// time is `0`; when paused or finished, `hold_time_ms` carries the
+/// object. `start` anchors the running timeline at `start_time_ms`;
+/// when paused or finished, `hold_time_ms` carries the
 /// frozen animation time and `start` is stale.
 ///
 /// The `id` / `target_key` / `keyframes` fields are worker B's read
@@ -443,6 +419,7 @@ pub struct AnimationState {
     pub options: AnimationOptions,
     /// Wall-clock start instant (running state only).
     pub start: Instant,
+    start_time_ms: f64,
     /// Frozen local time while paused / finished; `None` while
     /// running or idle.
     pub hold_time_ms: Option<f64>,
@@ -464,6 +441,7 @@ impl AnimationState {
             keyframes,
             options,
             start: Instant::now(),
+            start_time_ms: 0.0,
             hold_time_ms: None,
             play_state: PlayState::Running,
         }
@@ -480,15 +458,7 @@ impl AnimationState {
             PlayState::Idle => None,
             PlayState::Paused | PlayState::Finished => self.hold_time_ms,
             PlayState::Running => {
-                // Signed elapsed time, not a clamp: a negative
-                // seek stores a start instant in the future
-                // (`set_current_time` shifts by `-value`), so
-                // `now < start` is exactly a negative animation
-                // time and must read back negative. The old
-                // `unwrap_or(0.0)` collapsed every negative seek
-                // to `0` on read. The reverse `checked_duration`
-                // is infallible here: if `now < start` the start
-                // instant is after `now` by construction.
+                // Samples may come from an earlier frame than the seek.
                 let elapsed_ms = match now.checked_duration_since(self.start) {
                     Some(d) => d.as_secs_f64() * 1000.0,
                     None => {
@@ -500,9 +470,18 @@ impl AnimationState {
                             * 1000.0
                     }
                 };
-                Some(elapsed_ms)
+                Some(self.start_time_ms + elapsed_ms)
             }
         }
+    }
+
+    fn anchor(&mut self, now: Instant, ms: f64) {
+        self.start = now;
+        self.start_time_ms = if ms.is_finite() {
+            ms.clamp(-MAX_SEEK_MS, MAX_SEEK_MS)
+        } else {
+            0.0
+        };
     }
 
     /// Set the animation time: `None` clears the animation to idle
@@ -520,7 +499,7 @@ impl AnimationState {
                     self.hold_time_ms = Some(v);
                 }
                 PlayState::Running | PlayState::Idle => {
-                    self.start = shift_ms(now, -v);
+                    self.anchor(now, v);
                     self.hold_time_ms = None;
                     self.play_state = PlayState::Running;
                 }
@@ -548,12 +527,12 @@ impl AnimationState {
         match self.play_state {
             PlayState::Paused => {
                 let hold = self.hold_time_ms.unwrap_or(0.0);
-                self.start = shift_ms(now, -hold);
+                self.anchor(now, hold);
                 self.hold_time_ms = None;
                 self.play_state = PlayState::Running;
             }
             PlayState::Idle | PlayState::Finished => {
-                self.start = now;
+                self.anchor(now, 0.0);
                 self.hold_time_ms = None;
                 self.play_state = PlayState::Running;
             }
@@ -3171,10 +3150,6 @@ mod tests {
         // panic inside `Duration::from_secs_f64` before any
         // saturating `checked_add`/`checked_sub` ran.
         let now = Instant::now();
-        let fwd = shift_ms(now, 1e25);
-        assert!(fwd.checked_duration_since(now).is_some());
-        let back = shift_ms(now, -1e25);
-        assert!(now.checked_duration_since(back).is_some());
         // Paused (hold-time) path stores the huge value exactly.
         let mut s = state_with(100_000.0);
         s.pause(now);
@@ -3185,11 +3160,26 @@ mod tests {
         // not the literal 1e25 and not a collapse to 0.
         let mut r = state_with(100_000.0);
         r.set_current_time(now, Some(1e25));
-        let got = r.current_time_ms(now).expect("running has a time");
-        assert!(
-            got.is_finite() && got > 0.0,
-            "saturated huge seek, got {got}"
-        );
+        assert_eq!(r.current_time_ms(now), Some(MAX_SEEK_MS));
+        r.set_current_time(now, Some(-1e25));
+        assert_eq!(r.current_time_ms(now), Some(-MAX_SEEK_MS));
+        s.play(now);
+        assert_eq!(s.current_time_ms(now), Some(MAX_SEEK_MS));
+    }
+
+    #[test]
+    fn seek_preserves_offset_across_pause_resume_and_cancel() {
+        let now = Instant::now();
+        let later = |ms| now + Duration::from_millis(ms);
+        let mut s = state_with(100_000.0);
+        s.set_current_time(now, Some(2_000.5));
+        s.pause(later(25));
+        assert_eq!(s.current_time_ms(later(100)), Some(2_025.5));
+        s.play(later(100));
+        assert_eq!(s.current_time_ms(later(110)), Some(2_035.5));
+        s.cancel();
+        s.play(later(200));
+        assert_eq!(s.current_time_ms(later(205)), Some(5.0));
     }
 
     #[test]

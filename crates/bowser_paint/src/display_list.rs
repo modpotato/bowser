@@ -7110,10 +7110,8 @@ mod tests {
             text_range: 0..5,
         }];
         let float_box = mk(BoxType::Block, blue_float);
-        let root_box = LayoutBox {
-            children: vec![text_box, float_box],
-            ..mk(BoxType::Block, plain)
-        };
+        let mut root_box = mk(BoxType::Block, plain);
+        root_box.children = vec![text_box, float_box];
         let list = build_display_list(
             &root_box,
             &doc,
@@ -7194,14 +7192,12 @@ mod tests {
             baseline: 8.0,
             text_range: 0..1,
         }];
-        let root_box = LayoutBox {
-            children: vec![
-                mk(BoxType::Block, plain.clone()),
-                text_box,
-                mk(BoxType::Block, red),
-            ],
-            ..mk(BoxType::Block, plain)
-        };
+        let mut root_box = mk(BoxType::Block, plain.clone());
+        root_box.children = vec![
+            mk(BoxType::Block, plain),
+            text_box,
+            mk(BoxType::Block, red),
+        ];
         let list = build_display_list(
             &root_box,
             &doc,
@@ -7346,14 +7342,10 @@ mod tests {
             phantom_h: false,
         };
         let oof = mk(BoxType::Block, styled(oof_style));
-        let wrap = LayoutBox {
-            children: vec![oof],
-            ..mk(BoxType::Block, styled(wrap_style))
-        };
-        let root = LayoutBox {
-            children: vec![wrap],
-            ..mk(BoxType::Block, styled("color: black;"))
-        };
+        let mut wrap = mk(BoxType::Block, styled(wrap_style));
+        wrap.children = vec![oof];
+        let mut root = mk(BoxType::Block, styled("color: black;"));
+        root.children = vec![wrap];
         build_display_list(
             &root,
             &doc,
@@ -7552,35 +7544,25 @@ mod tests {
             BoxType::Block,
             styled("position: absolute; background-color: blue;"),
         );
-        let wrap = LayoutBox {
-            children: vec![abs],
-            ..mk(
-                BoxType::Block,
-                styled("overflow: hidden; background-color: green;"),
-            )
-        };
-        let sib = LayoutBox {
-            z_index: Some(0),
-            ..mk(
-                BoxType::Block,
-                styled("position: relative; z-index: 0; background-color: yellow;"),
-            )
-        };
-        let sc = LayoutBox {
-            children: vec![wrap, sib],
-            ..mk(
-                BoxType::Block,
-                styled("opacity: 0.5; overflow: hidden; background-color: red;"),
-            )
-        };
-        let outer = LayoutBox {
-            children: vec![sc],
-            ..mk(BoxType::Block, styled("position: relative;"))
-        };
-        let root = LayoutBox {
-            children: vec![outer],
-            ..mk(BoxType::Block, styled("color: black;"))
-        };
+        let mut wrap = mk(
+            BoxType::Block,
+            styled("overflow: hidden; background-color: green;"),
+        );
+        wrap.children = vec![abs];
+        let mut sib = mk(
+            BoxType::Block,
+            styled("position: relative; z-index: 0; background-color: yellow;"),
+        );
+        sib.z_index = Some(0);
+        let mut sc = mk(
+            BoxType::Block,
+            styled("opacity: 0.5; overflow: hidden; background-color: red;"),
+        );
+        sc.children = vec![wrap, sib];
+        let mut outer = mk(BoxType::Block, styled("position: relative;"));
+        outer.children = vec![sc];
+        let mut root = mk(BoxType::Block, styled("color: black;"));
+        root.children = vec![outer];
         let list = build_display_list(
             &root,
             &doc,
@@ -7704,39 +7686,27 @@ mod tests {
             BoxType::Block,
             styled("position: absolute; background-color: blue;"),
         );
-        let wrap = LayoutBox {
-            children: vec![abs],
-            ..mk(
-                BoxType::Block,
-                styled("overflow: hidden; background-color: green;"),
-            )
-        };
-        let sib = LayoutBox {
-            z_index: Some(0),
-            ..mk(
-                BoxType::Block,
-                styled("position: relative; z-index: 0; background-color: yellow;"),
-            )
-        };
-        let sc = LayoutBox {
-            children: vec![wrap, sib],
-            ..mk(
-                BoxType::Block,
-                styled("opacity: 0.5; overflow: hidden; background-color: red;"),
-            )
-        };
-        let mid = LayoutBox {
-            children: vec![sc],
-            ..mk(BoxType::Block, styled("overflow: hidden;"))
-        };
-        let outer = LayoutBox {
-            children: vec![mid],
-            ..mk(BoxType::Block, styled("position: relative;"))
-        };
-        let root = LayoutBox {
-            children: vec![outer],
-            ..mk(BoxType::Block, styled("color: black;"))
-        };
+        let mut wrap = mk(
+            BoxType::Block,
+            styled("overflow: hidden; background-color: green;"),
+        );
+        wrap.children = vec![abs];
+        let mut sib = mk(
+            BoxType::Block,
+            styled("position: relative; z-index: 0; background-color: yellow;"),
+        );
+        sib.z_index = Some(0);
+        let mut sc = mk(
+            BoxType::Block,
+            styled("opacity: 0.5; overflow: hidden; background-color: red;"),
+        );
+        sc.children = vec![wrap, sib];
+        let mut mid = mk(BoxType::Block, styled("overflow: hidden;"));
+        mid.children = vec![sc];
+        let mut outer = mk(BoxType::Block, styled("position: relative;"));
+        outer.children = vec![mid];
+        let mut root = mk(BoxType::Block, styled("color: black;"));
+        root.children = vec![outer];
         let list = build_display_list(
             &root,
             &doc,
