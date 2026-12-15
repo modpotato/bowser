@@ -62,7 +62,7 @@ fn bowser_exe(override_path: Option<PathBuf>) -> PathBuf {
     }
     let mut me = std::env::current_exe().unwrap_or_else(|_| usage());
     me.pop();
-    me.join("bowser")
+    me.join(format!("bowser{}", std::env::consts::EXE_SUFFIX))
 }
 
 /// Load every `*.ini` under `dir` (recursively, sorted for

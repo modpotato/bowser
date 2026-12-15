@@ -1293,6 +1293,23 @@ pub fn share_completed_image_loads(ctx: u32, set: Rc<RefCell<HashSet<NodeId>>>) 
     }
 }
 
+/// Loader outcomes for the current navigation; requests with uncertain
+/// origin carry no pixels. The key is re-bound to the actual parsed node.
+pub type CanvasImageSnapshots = HashMap<
+    NodeId,
+    (
+        String,
+        Option<Arc<bowser_paint::display_list::DecodedImage>>,
+    ),
+>;
+
+/// Replace the snapshots for a newly installed realm. This embedder-only
+/// interface never fetches or reads from the process-wide paint cache.
+pub fn install_canvas_images(ctx: u32, images: CanvasImageSnapshots) {
+    if let Some(apis) = web_apis(ContextId(ctx)) {
+        apis.borrow_mut().canvas_images = images;
+    }
+}
 /// Share the embedder's profile cookie jar with the web APIs
 /// installed as `ctx`: from then on same-origin `FontFace.load()`
 /// URL fetches send profile cookies (see [`font_fetch_jar_for`]).
@@ -2329,6 +2346,7 @@ pub struct WebApis {
     /// `HTMLImageElement.complete` getter. Shared with the embedder's
     /// tab, which owns the load bookkeeping.
     completed_image_loads: Rc<RefCell<HashSet<NodeId>>>,
+    canvas_images: CanvasImageSnapshots,
     /// Per-event dispatch state for the wrappers above (target,
     /// currentTarget, phase, stop flags, trusted, timeStamp), keyed by the
     /// same handle. Split out because `dom::Event` is JS-agnostic.
@@ -2466,6 +2484,7 @@ impl WebApis {
             shim_window_scroll: None,
             shim_element_scroll: Vec::new(),
             completed_image_loads: Rc::new(RefCell::new(HashSet::new())),
+            canvas_images: HashMap::new(),
             layout_tree: Rc::new(RefCell::new(None)),
             layout_box_index: RefCell::new(None),
             layout_tree_epoch: Cell::new(0),
@@ -5062,6 +5081,20 @@ fn upgrade_shim_element_wrappers(
                     install_element_accessors(heap, apis, node, obj)?;
                     if is_img {
                         def_accessor(heap, obj, "src", n_img_src_get, n_img_src_set)?;
+                        def_accessor(
+                            heap,
+                            obj,
+                            "naturalWidth",
+                            n_img_natural_width,
+                            n_img_complete_set_noop,
+                        )?;
+                        def_accessor(
+                            heap,
+                            obj,
+                            "naturalHeight",
+                            n_img_natural_height,
+                            n_img_complete_set_noop,
+                        )?;
                         // `complete` is readonly (WebIDL): the setter is
                         // a silent no-op.
                         def_accessor(
@@ -7136,6 +7169,20 @@ fn create_wrapper(
         // `complete` is readonly (WebIDL): the setter is a silent no-op.
         with_temp_root(heap, Value::Object(obj), |heap| {
             def_accessor(heap, obj, "src", n_img_src_get, n_img_src_set)?;
+            def_accessor(
+                heap,
+                obj,
+                "naturalWidth",
+                n_img_natural_width,
+                n_img_complete_set_noop,
+            )?;
+            def_accessor(
+                heap,
+                obj,
+                "naturalHeight",
+                n_img_natural_height,
+                n_img_complete_set_noop,
+            )?;
             def_accessor(
                 heap,
                 obj,
@@ -13164,12 +13211,60 @@ fn n_img_complete_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<V
     let complete = {
         let g = rc.borrow();
         let doc = g.live_document()?;
-        let has_src = doc.borrow().get_attribute(node, "src").is_some();
-        has_src && g.completed_image_loads.borrow().contains(&node)
+        let doc = doc.borrow();
+        doc.get_attribute(node, "src").is_some()
+            && (canvas_image(&g, &doc, node).is_some()
+                || g.completed_image_loads.borrow().contains(&node))
     };
     Ok(Value::Bool(complete))
 }
 
+/// Verify the resource still belongs to this DOM node and its current
+/// resolved URL, including changes to <base>. Never decode a new URL here.
+fn canvas_image<'a>(
+    api: &'a WebApis,
+    doc: &Document,
+    node: NodeId,
+) -> Option<&'a Option<Arc<bowser_paint::display_list::DecodedImage>>> {
+    let (key, image) = api.canvas_images.get(&node)?;
+    let src = doc.get_attribute(node, "src")?;
+    let base = doc
+        .descendants(doc.root())
+        .into_iter()
+        .find_map(|node| {
+            let NodeKind::Element(data) = doc.kind(node) else {
+                return None;
+            };
+            if data.tag_name == "base" {
+                return doc
+                    .get_attribute(node, "href")
+                    .filter(|href| !href.trim().is_empty());
+            }
+            None
+        })
+        .and_then(|href| bowser_url::parse(href, Some(&api.base_url)).ok());
+    let url = bowser_url::parse(src, Some(base.as_ref().unwrap_or(&api.base_url))).ok()?;
+    (url.serialize() == *key).then_some(image)
+}
+
+fn natural_size(heap: &Heap, value: Value, width: bool) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, value)?;
+    let api = rc.borrow();
+    let node = target_node(heap, value, &api)?;
+    let doc = api.live_document()?;
+    let size = canvas_image(&api, &doc.borrow(), node)
+        .and_then(|img| img.as_ref())
+        .map_or(0, |img| if width { img.width } else { img.height });
+    Ok(Value::Int(size as i32))
+}
+
+fn n_img_natural_width(heap: &mut Heap, this: Value, _: &[Value]) -> Result<Value, NativeError> {
+    natural_size(heap, this, true)
+}
+
+fn n_img_natural_height(heap: &mut Heap, this: Value, _: &[Value]) -> Result<Value, NativeError> {
+    natural_size(heap, this, false)
+}
 /// `HTMLImageElement.complete` is readonly (WebIDL): setting it is a
 /// silent no-op.
 fn n_img_complete_set_noop(

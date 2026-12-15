@@ -504,7 +504,7 @@ fn render_layout_to_rgba_with_fonts(
     // --cpu must avoid even loading an adapter. GPU overlays can emit
     // diagnostics on stdout, corrupting the raw frame stream on Windows.
     if let Some(fonts) = gpu_fonts
-        && WgpuBackend::new_headless().is_some()
+        && let Some(mut backend) = WgpuBackend::new_headless()
     {
         let display_list = {
             let mut resolve_fonts =
@@ -520,16 +520,21 @@ fn render_layout_to_rgba_with_fonts(
                 backdrop_styles.clone(),
             )
         };
-        if let Some(mut pixels) =
-            WgpuBackend::render_offscreen_with_scroll(&display_list, w, h, fonts, scroll)
+        // Submit on the device we just acquired. A second request here used
+        // to create another Vulkan instance and shader cache for one frame.
+        backend.set_font_data(fonts.resolver());
+        if let Some(mut pixels) = backend.render_to_rgba_with_scroll(&display_list, w, h, scroll)
+            && Some(pixels.len()) == rgba_len(w, h)
         {
+            if std::env::var_os("BOWSER_GPU_TRACE").is_some() {
+                eprintln!("bowser-headless: Vulkan readback {w}x{h}");
+            }
             composite_over_white(&mut pixels);
             return pixels;
         }
-        // Adapter vanished between probe and render; fall through to the
-        // CPU path below.
+        // Oversized texture or failed readback: fall through to the CPU path.
     }
-    bowser_paint::render::render_layout_to_rgba_with_scroll_and_backdrop_styles(
+    bowser_paint::render::render_layout_to_rgba_cpu_with_scroll_and_backdrop_styles(
         root,
         doc,
         viewport,
@@ -537,6 +542,10 @@ fn render_layout_to_rgba_with_fonts(
         scroll,
         backdrop_styles,
     )
+}
+
+fn rgba_len(w: u32, h: u32) -> Option<usize> {
+    (w as usize).checked_mul(h as usize)?.checked_mul(4)
 }
 
 fn run_headless(args: &Args) -> ExitCode {
@@ -596,10 +605,7 @@ fn run_headless(args: &Args) -> ExitCode {
     // The headless contract is exactly 4*w*h raw RGBA8 bytes on stdout. A
     // short or overlong buffer means the renderer is broken: fail loudly
     // (exit 2, bowser-internal error) instead of writing a corrupt frame.
-    let expected = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|n| n.checked_mul(4));
-    let Some(expected) = expected else {
+    let Some(expected) = rgba_len(w, h) else {
         eprintln!("bowser: viewport {w}x{h} overflows the pixel buffer size");
         return ExitCode::from(2);
     };
@@ -763,7 +769,10 @@ mod tests {
         assert!(parse_args(&raw(&["--headless", "--rgba-out="])).is_err());
         assert!(parse_args(&raw(&["--headless", "--rgba-out=a", "--rgba-out=b"])).is_err());
         assert_eq!(
-            parse_args(&raw(&["--headless", "--rgba-out", "frame"])).unwrap().rgba_out.as_deref(),
+            parse_args(&raw(&["--headless", "--rgba-out", "frame"]))
+                .unwrap()
+                .rgba_out
+                .as_deref(),
             Some("frame")
         );
         assert!(!parse_args(&raw(&["--headless"])).unwrap().cpu);

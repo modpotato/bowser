@@ -764,6 +764,14 @@ impl CpuBackend {
             Some(px) => px,
             None => return Vec::new(),
         };
+        if let Some(color) = list.canvas_color {
+            px.fill(tiny_skia::Color::from_rgba8(
+                color.r8(),
+                color.g8(),
+                color.b8(),
+                color.a8(),
+            ));
+        }
         {
             let mut painter = Painter::new(
                 &mut px,

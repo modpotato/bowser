@@ -118,7 +118,7 @@ use bowser_layout::IntrinsicDims;
 use bowser_net::cookies::CookieJar;
 use bowser_net::fetch::{
     FetchError, FetchTrace, NavigationContext, Request, Response, fetch_with_jar_in_context,
-    fetch_with_trace, fetch_with_trace_credentials_in_context,
+    fetch_with_trace, fetch_with_trace_credentials_in_context, fetch_with_trace_in_context,
 };
 use bowser_paint::fonts::{FontCache, FontStyle, decode_webfont};
 use bowser_paint::images::{DecodedImage, decode_image};
@@ -148,6 +148,7 @@ const IMAGE_FETCH_BYTES: usize = 64 * 1024;
 /// (server ignored `Range`) is already bounded; a 206 whose `Content-Range`
 /// advertises more than this is abandoned before the follow-ups start.
 const IMAGE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const IMAGE_SNAPSHOT_BUDGET: usize = 64 * 1024 * 1024;
 /// Maximum `@font-face` fonts fetched per document. Extra rules are
 /// skipped; a rule that fails every `src` entry records nothing.
 const MAX_WEBFONTS: usize = 64;
@@ -329,6 +330,8 @@ pub struct LoadedDocument {
     /// makes node IDs from the loader's discovery parse stale; the
     /// install re-keys by URL when it walks the scripted document.
     pub image_sizes: HashMap<String, IntrinsicDims>,
+    /// Per-load HTML image outcomes eligible for this navigation only.
+    pub canvas_images: HashMap<String, Option<Arc<DecodedImage>>>,
     /// Prefetched external classic script sources by serialized URL,
     /// mirroring [`crate::script::resolve_scripts`]' gating: modules and
     /// data blocks are never fetched, and failed or over-cap fetches are
@@ -613,6 +616,8 @@ fn load_document_inner(
     //    request URL), so without this step they would always miss.
     let mut image_sizes: HashMap<String, IntrinsicDims> = HashMap::new();
     let mut fetched: HashMap<String, Option<LoadedImage>> = HashMap::new();
+    let mut canvas_images = HashMap::new();
+    let mut snapshot_bytes = 0;
     let mut image_urls: Vec<(Option<NodeId>, Url)> = collect_images(&document, &base)
         .into_iter()
         .map(|(node, url)| (Some(node), url))
@@ -624,7 +629,22 @@ fn load_document_inner(
     );
     for (node, img_url) in image_urls.into_iter().take(MAX_IMAGES) {
         let key = img_url.serialize();
-        let loaded = fetch_and_cache_image(&key, &img_url, &sub, &mut fetched);
+        let snapshot = node.is_some()
+            && matches!(img_url.scheme(), "http" | "https")
+            && sub.document_origin.is_same_origin(&img_url.origin());
+        let loaded = fetch_and_cache_image(&key, &img_url, &sub, &mut fetched, snapshot);
+        if snapshot && !canvas_images.contains_key(&key) {
+            let pixels = loaded
+                .as_ref()
+                .filter(|record| record.origin_clean)
+                .and_then(|record| record.pixels.as_ref())
+                .filter(|image| image.rgba.len() <= IMAGE_SNAPSHOT_BUDGET - snapshot_bytes)
+                .cloned();
+            if let Some(image) = &pixels {
+                snapshot_bytes += image.rgba.len();
+            }
+            canvas_images.insert(key.clone(), pixels);
+        }
         let Some(loaded) = loaded else { continue };
         // Intrinsics are recorded for `<img>`s only, keyed by serialized
         // request URL; background images do not size their element. The
@@ -655,6 +675,7 @@ fn load_document_inner(
         document,
         stylesheets,
         image_sizes,
+        canvas_images,
         script_sources,
         body: response.body,
         webfonts,
@@ -1223,8 +1244,9 @@ fn collect_background_image_urls(
 /// v1, so paint keeps showing the placeholder for SVG `<img>`s.
 #[derive(Clone, Debug)]
 struct LoadedImage {
-    pixels: Option<DecodedImage>,
+    pixels: Option<Arc<DecodedImage>>,
     dims: IntrinsicDims,
+    origin_clean: bool,
 }
 
 /// Fetch, decode, and cache one image, returning its load.
@@ -1241,13 +1263,17 @@ fn fetch_and_cache_image(
     url: &Url,
     sub: &SubresourceFetch<'_>,
     fetched: &mut HashMap<String, Option<LoadedImage>>,
+    for_canvas: bool,
 ) -> Option<LoadedImage> {
     let loaded = fetched.entry(key.to_string()).or_insert_with(|| {
-        if let Some(pixels) = cached_image(key) {
+        // Display cache hits did not travel through this document's fetch
+        // and must never become script-readable. HTML snapshots bypass it.
+        if !for_canvas && let Some(pixels) = cached_image(key) {
             let dims = IntrinsicDims::from_size(pixels.width as f32, pixels.height as f32);
             return Some(LoadedImage {
-                pixels: Some(pixels),
+                pixels: Some(Arc::new(pixels)),
                 dims,
+                origin_clean: false,
             });
         }
         load_image(url, sub)
@@ -1259,7 +1285,7 @@ fn fetch_and_cache_image(
         IMAGE_CACHE
             .lock()
             .expect("loader: image cache mutex poisoned")
-            .insert(key.to_string(), pixels.clone());
+            .insert(key.to_string(), (**pixels).clone());
     }
     Some(loaded.clone())
 }
@@ -1313,26 +1339,39 @@ pub fn decode_data_image_url(url: &Url) -> Option<IntrinsicDims> {
 }
 
 fn load_image(url: &Url, sub: &SubresourceFetch<'_>) -> Option<LoadedImage> {
-    let (bytes, mediatype) = image_bytes(url, sub)?;
-    let dims = decode_image_dims(&bytes, &mediatype)?;
-    let pixels = if mediatype.contains("svg") {
-        // Declared SVG: intrinsics from the markup, no rasterizer.
-        None
-    } else {
-        decode_image(&bytes).ok() // SVG sniffed under a non-SVG media type.
+    let (bytes, mediatype, origin_clean) = image_bytes(url, sub)?;
+    if !mediatype.contains("svg")
+        && let Ok(decoded) = decode_image(&bytes)
+    {
+        let dims = IntrinsicDims::from_size(decoded.width as f32, decoded.height as f32);
+        return Some(LoadedImage {
+            pixels: Some(Arc::new(decoded)),
+            dims,
+            origin_clean,
+        });
+    }
+    let svg = svg_intrinsics(&bytes)?;
+    let dims = IntrinsicDims {
+        w: svg.width,
+        h: svg.height,
+        ratio: svg.ratio,
     };
-    Some(LoadedImage { pixels, dims })
+    Some(LoadedImage {
+        pixels: None,
+        dims,
+        origin_clean: false,
+    })
 }
 
 /// One image's complete bytes plus its media type: `data:` URLs decode
 /// inline, anything else is assembled via `Range` requests (see
 /// [`fetch_image_bytes`]). `None` when the image cannot or should not
 /// be fetched in full.
-fn image_bytes(url: &Url, sub: &SubresourceFetch<'_>) -> Option<(Vec<u8>, String)> {
+fn image_bytes(url: &Url, sub: &SubresourceFetch<'_>) -> Option<(Vec<u8>, String, bool)> {
     if let Some((bytes, mediatype)) = decode_data_url(url) {
-        return Some((bytes, mediatype));
+        return Some((bytes, mediatype, false));
     }
-    fetch_image_bytes(url, sub).map(|bytes| (bytes, String::new()))
+    fetch_image_bytes(url, sub).map(|(bytes, origin_clean)| (bytes, String::new(), origin_clean))
 }
 
 /// Decode a `data:` URL to its bytes and media type (lowercased),
@@ -1460,7 +1499,7 @@ pub fn fetch_late_image(
     // The per-load URL dedup map the load-time step threads through has
     // no meaning for a one-shot late fetch: pass a throwaway.
     let mut fetched: HashMap<String, Option<LoadedImage>> = HashMap::new();
-    fetch_and_cache_image(&key, url, &sub, &mut fetched).map(|loaded| loaded.dims)
+    fetch_and_cache_image(&key, url, &sub, &mut fetched, false).map(|loaded| loaded.dims)
 }
 
 /// Fetch one image and decode it: `Range` requests starting at the first
@@ -1479,12 +1518,13 @@ pub fn fetch_late_image(
 /// Assemble one image's complete bytes via `Range` requests (see
 /// [`image_bytes`]). `None` when the image cannot or should not be
 /// fetched in full.
-fn fetch_image_bytes(url: &Url, sub: &SubresourceFetch<'_>) -> Option<Vec<u8>> {
+fn fetch_image_bytes(url: &Url, sub: &SubresourceFetch<'_>) -> Option<(Vec<u8>, bool)> {
     let first = fetch_image_range(url, sub, 0, IMAGE_FETCH_BYTES as u64 - 1)?;
+    let mut origin_clean = first.origin_clean;
     match first.status {
         // The server ignored Range: the body is already the whole
         // resource (bowser_net capped it at IMAGE_MAX_BYTES).
-        200 => Some(first.body),
+        200 => Some((first.body, origin_clean)),
         206 => {
             let mut body = first.body;
             if body.is_empty() {
@@ -1497,7 +1537,7 @@ fn fetch_image_bytes(url: &Url, sub: &SubresourceFetch<'_>) -> Option<Vec<u8>> {
             // A short first 206 without a Content-Range total is the final
             // chunk: there is nothing more to request.
             if total.is_none() && body.len() < IMAGE_FETCH_BYTES {
-                return Some(body);
+                return Some((body, origin_clean));
             }
             let mut next = body.len() as u64;
             loop {
@@ -1515,6 +1555,7 @@ fn fetch_image_bytes(url: &Url, sub: &SubresourceFetch<'_>) -> Option<Vec<u8>> {
                     None => next + IMAGE_FETCH_BYTES as u64 - 1,
                 };
                 let chunk = fetch_image_range(url, sub, next, end)?;
+                origin_clean &= chunk.origin_clean;
                 match chunk.status {
                     206 => {
                         if chunk.body.is_empty() {
@@ -1538,13 +1579,13 @@ fn fetch_image_bytes(url: &Url, sub: &SubresourceFetch<'_>) -> Option<Vec<u8>> {
                     }
                     // The server stopped honoring Range mid-stream: a 200
                     // body is the whole resource from byte 0.
-                    200 => return Some(chunk.body),
+                    200 => return Some((chunk.body, origin_clean)),
                     // Past the end of the resource: keep what we have.
                     416 => break,
                     _ => return None,
                 }
             }
-            Some(body)
+            Some((body, origin_clean))
         }
         _ => None,
     }
@@ -1557,6 +1598,7 @@ fn fetch_image_bytes(url: &Url, sub: &SubresourceFetch<'_>) -> Option<Vec<u8>> {
 /// locked only for this request.
 struct ImageRangeResponse {
     status: u16,
+    origin_clean: bool,
     body: Vec<u8>,
     /// Total resource length from `Content-Range: bytes a-b/total`, when
     /// the server sent one we could parse (`*` totals stay `None`).
@@ -1574,15 +1616,20 @@ fn fetch_image_range(
         sub.user_agent,
         vec![("Range".to_string(), format!("bytes={start}-{end}"))],
     );
-    let response = {
+    let (response, trace) = {
         let mut guard = sub.jar.lock().expect("loader: cookie jar mutex poisoned");
-        fetch_with_jar_in_context(&request, Some(&mut guard), &sub.nav).ok()?
+        fetch_with_trace_in_context(&request, Some(&mut guard), &sub.nav).ok()?
     };
     let content_range_total = response
         .header("content-range")
         .and_then(parse_content_range_total);
     Some(ImageRangeResponse {
         status: response.status,
+        origin_clean: !trace.hops.is_empty()
+            && trace
+                .hops
+                .iter()
+                .all(|hop| sub.document_origin.is_same_origin(&hop.origin())),
         body: response.body,
         content_range_total,
     })
@@ -3106,7 +3153,7 @@ mod tests {
                 top_level_safe_navigation: false,
             },
         };
-        fetch_image_bytes(&url, &sub)
+        fetch_image_bytes(&url, &sub).map(|(bytes, _)| bytes)
     }
 
     #[test]

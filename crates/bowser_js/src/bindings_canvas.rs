@@ -1,6 +1,5 @@
-//! Window.createImageBitmap and the canvas 2D drawImage path. Limit image
-//! elements to self-contained data URLs until the loader carries origin-clean
-//! provenance. Never consult the process-global URL cache from script.
+//! Canvas 2D integer raster subset and ImageBitmap. A network source is
+//! readable only from the current realm's preloaded, origin-clean snapshot.
 use super::*;
 use bowser_paint::{display_list::DecodedImage, images::decode_image};
 
@@ -11,14 +10,17 @@ const CLOSED: &str = "InvalidStateError";
 /// A context holds its canvas wrapper through its normal JS canvas property.
 #[derive(Default)]
 pub(super) struct Cache {
-    bitmaps: HashMap<Gc<Object>, Option<Rc<DecodedImage>>>,
+    bitmaps: HashMap<Gc<Object>, Option<Arc<DecodedImage>>>,
     contexts: HashMap<NodeId, Gc<Object>>,
+    fills: HashMap<NodeId, [u8; 4]>,
     bytes: usize,
 }
 
 impl Cache {
     pub fn sweep(&mut self, live: impl Fn(Gc<Object>) -> bool) {
         self.contexts.retain(|_, obj| live(*obj));
+        self.fills
+            .retain(|node, _| self.contexts.contains_key(node));
         self.bitmaps.retain(|obj, image| {
             if live(*obj) {
                 return true;
@@ -94,6 +96,10 @@ fn context(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, Native
     with_temp_root(heap, Value::Object(ctx), |heap| {
         def_locked_data(heap, ctx, "canvas", this)?;
         def_native(heap, ctx, "drawImage", draw_image)?;
+        def_native(heap, ctx, "fillRect", fill_rect)?;
+        def_native(heap, ctx, "clearRect", clear_rect)?;
+        def_native(heap, ctx, "getImageData", get_image_data)?;
+        def_accessor(heap, ctx, "fillStyle", fill_style, set_fill_style)?;
         roots.borrow_mut().canvas.contexts.insert(node, ctx);
         Ok(Value::Object(ctx))
     })
@@ -109,7 +115,7 @@ fn len(w: u32, h: u32) -> Option<usize> {
         .filter(|&n| n <= LIMIT)
 }
 
-fn snapshot(heap: &Heap, source: Value) -> Result<Rc<DecodedImage>, &'static str> {
+fn snapshot(heap: &Heap, source: Value) -> Result<Arc<DecodedImage>, &'static str> {
     let Value::Object(obj) = source else {
         return Err("TypeError");
     };
@@ -126,19 +132,22 @@ fn snapshot(heap: &Heap, source: Value) -> Result<Rc<DecodedImage>, &'static str
         let rgba = doc
             .canvas_pixels(node)
             .map_or_else(|| vec![0; size], <[u8]>::to_vec);
-        return Ok(Rc::new(DecodedImage::from_rgba(w, h, rgba)));
+        return Ok(Arc::new(DecodedImage::from_rgba(w, h, rgba)));
     }
     if !is_img_element(&doc, node) {
         return Err("TypeError");
     }
     let src = doc.get_attribute(node, "src").ok_or(CLOSED)?;
+    if let Some(image) = canvas_image(&api, &doc, node) {
+        return image.clone().ok_or(CLOSED);
+    }
     if data_url_over_cap(src) {
         return Err(CLOSED);
     }
     let bytes = data_url_bytes(src).ok_or(CLOSED)?;
     let image = decode_image(&bytes).map_err(|_| CLOSED)?;
     len(image.width, image.height).ok_or(CLOSED)?;
-    Ok(Rc::new(image))
+    Ok(Arc::new(image))
 }
 
 #[derive(Copy, Clone)]
@@ -167,6 +176,185 @@ impl Rect {
     }
 }
 
+const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+struct Context {
+    owner: Value,
+    doc: Rc<RefCell<Document>>,
+    node: NodeId,
+    width: u32,
+    height: u32,
+}
+
+fn checked_context(heap: &Heap, this: Value) -> Result<Context, NativeError> {
+    let Value::Object(ctx) = this else {
+        return Err(err_type("Expected 2D canvas context"));
+    };
+    let owner = heap
+        .get_property(ctx, Wtf8::from_str("canvas"))
+        .ok_or_else(|| err_type("Expected 2D canvas context"))?
+        .value;
+    let (doc, node, width, height) = canvas(heap, owner)?;
+    if apis_rc(heap, owner)?
+        .borrow()
+        .gc_roots
+        .borrow()
+        .canvas
+        .contexts
+        .get(&node)
+        != Some(&ctx)
+    {
+        return Err(err_type("Expected 2D canvas context"));
+    }
+    Ok(Context {
+        owner,
+        doc,
+        node,
+        width,
+        height,
+    })
+}
+
+fn rect_args(heap: &mut Heap, args: &[Value]) -> Result<Option<Rect>, NativeError> {
+    if args.len() < 4 {
+        return Err(err_type("Canvas rectangle needs four numeric arguments"));
+    }
+    let mut values = [0; 4];
+    for (out, &arg) in values.iter_mut().zip(args) {
+        let n = dom_rect_to_number(heap, arg)?;
+        if !n.is_finite() {
+            return Ok(None);
+        }
+        *out = n as i32;
+    }
+    let [x, y, w, h] = values;
+    Ok(Some(Rect::new(x, y, w, h)))
+}
+
+fn fill_color(heap: &Heap, ctx: &Context) -> Result<[u8; 4], NativeError> {
+    let api = apis_rc(heap, ctx.owner)?;
+    let roots = api.borrow().gc_roots.clone();
+    let color = roots
+        .borrow()
+        .canvas
+        .fills
+        .get(&ctx.node)
+        .copied()
+        .unwrap_or(BLACK);
+    Ok(color)
+}
+
+fn fill_style(heap: &mut Heap, this: Value, _: &[Value]) -> Result<Value, NativeError> {
+    let ctx = checked_context(heap, this)?;
+    let [r, g, b, a] = fill_color(heap, &ctx)?;
+    let text = if a == 255 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("rgba({r}, {g}, {b}, {})", f64::from(a) / 255.)
+    };
+    str_of(&text, heap)
+}
+
+fn set_fill_style(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let ctx = checked_context(heap, this)?;
+    let text = arg_to_string(heap, args.first().copied().unwrap_or(Value::Undefined))?;
+    if let Some(c) = bowser_css::parse_css_color(&text) {
+        let api = apis_rc(heap, ctx.owner)?;
+        api.borrow()
+            .gc_roots
+            .borrow_mut()
+            .canvas
+            .fills
+            .insert(ctx.node, [c.r, c.g, c.b, c.a]);
+    }
+    Ok(Value::Undefined)
+}
+
+fn paint_rect(
+    heap: &mut Heap,
+    this: Value,
+    args: &[Value],
+    clear: bool,
+) -> Result<Value, NativeError> {
+    let Some(r) = rect_args(heap, args)? else {
+        return Ok(Value::Undefined);
+    };
+    let ctx = checked_context(heap, this)?;
+    let w = i64::from(ctx.width);
+    let h = i64::from(ctx.height);
+    let left = r.x.max(0);
+    let right = (r.x + i64::from(r.w)).min(w);
+    let top = r.y.max(0);
+    let bottom = (r.y + i64::from(r.h)).min(h);
+    if left >= right || top >= bottom {
+        return Ok(Value::Undefined);
+    }
+    let color = fill_color(heap, &ctx)?;
+    if let Some(buf) = ctx.doc.borrow_mut().canvas_pixels_mut(ctx.node) {
+        for y in top..bottom {
+            let row = &mut buf[((y * w + left) * 4) as usize..((y * w + right) * 4) as usize];
+            if clear {
+                row.fill(0);
+            } else {
+                for pixel in row.chunks_exact_mut(4) {
+                    over(pixel, &color);
+                }
+            }
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+fn fill_rect(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    paint_rect(heap, this, args, false)
+}
+
+fn clear_rect(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    paint_rect(heap, this, args, true)
+}
+
+fn get_image_data(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
+    let bounds = rect_args(heap, args)?;
+    let ctx = checked_context(heap, this)?;
+    let Some(r) = bounds else {
+        return Err(err_type("Non-finite canvas readback rectangle"));
+    };
+    let Some(n) = len(r.w, r.h) else {
+        return Err(NativeError::JsThrown(named_error(heap, "IndexSizeError")?));
+    };
+    let mut out = vec![0; n];
+    let w = i64::from(ctx.width);
+    let h = i64::from(ctx.height);
+    let left = r.x.max(0);
+    let right = (r.x + i64::from(r.w)).min(w);
+    if left < right
+        && let Some(src) = ctx.doc.borrow().canvas_pixels(ctx.node)
+    {
+        let count = ((right - left) * 4) as usize;
+        for y in r.y.max(0)..(r.y + i64::from(r.h)).min(h) {
+            let off = ((y * w + left) * 4) as usize;
+            let into = (((y - r.y) * i64::from(r.w) + left - r.x) * 4) as usize;
+            out[into..into + count].copy_from_slice(&src[off..off + count]);
+        }
+    }
+    let api = apis_rc(heap, ctx.owner)?;
+    let global = api
+        .borrow()
+        .gc_roots
+        .borrow()
+        .global
+        .ok_or_else(|| err_type("No canvas realm"))?;
+    let data = crate::builtin_typedarray::uint8clamped_from_bytes(heap, &out, global)?;
+    with_temp_root(heap, data, |heap| {
+        let result = heap.alloc_object(Object::new(ObjectKind::Ordinary))?;
+        with_temp_root(heap, Value::Object(result), |heap| {
+            def_readonly(heap, result, "width", Value::Int(r.w as i32))?;
+            def_readonly(heap, result, "height", Value::Int(r.h as i32))?;
+            def_readonly(heap, result, "data", data)?;
+            Ok(Value::Object(result))
+        })
+    })
+}
 /// Composite straight RGBA, preserving the destination under transparent
 /// crop padding. Integer source-over arithmetic with final rounding.
 fn over(dst: &mut [u8], src: &[u8]) {
@@ -250,6 +438,11 @@ fn draw_image(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, Nat
         != Some(&ctx)
     {
         return Err(err_type("Expected 2D canvas context"));
+    }
+    if let Ok(source_api) = apis_rc(heap, args[0])
+        && !Rc::ptr_eq(&source_api, &apis_rc(heap, owner)?)
+    {
+        return Err(err_type("Invalid image source realm"));
     }
     let image = match snapshot(heap, args[0]) {
         Ok(image) => image,
@@ -393,7 +586,7 @@ pub(super) fn create_bitmap(
             Rect { x: 0, y: 0, w, h },
             flip,
         );
-        Rc::new(DecodedImage::from_rgba(w, h, rgba))
+        Arc::new(DecodedImage::from_rgba(w, h, rgba))
     } else {
         image
     };
@@ -415,6 +608,82 @@ pub(super) fn create_bitmap(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn canvas_rect_pixels_and_typed_readback() {
+        let mut vm = crate::Vm::new();
+        let doc = Rc::new(RefCell::new(
+            Document::parse_html(b"<canvas id=c width=3 height=2></canvas>").0,
+        ));
+        let ctx = vm
+            .install_page_web_apis(
+                doc.clone(),
+                bowser_url::parse("http://127.0.0.1:8000/", None).unwrap(),
+                "BowserFixture/1",
+            )
+            .expect("install");
+        let correct = vm
+            .eval(
+                r#"
+            var ctx = document.getElementById('c').getContext('2d');
+            ctx.fillStyle = '#112233'; ctx.fillRect(-1,0,4,2);
+            ctx.fillStyle = '#e63828'; ctx.fillRect(1,1,2,1);
+            ctx.clearRect(2,1,1,1);
+            var r = ctx.getImageData(-1,1,4,1);
+            r.width === 4 && r.height === 1 &&
+              r.data instanceof Uint8ClampedArray &&
+              r.data[3] === 0 && r.data[4] === 17 && r.data[7] === 255 &&
+              r.data[8] === 230 && r.data[11] === 255 && r.data[15] === 0;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(correct, Value::Bool(true));
+        vm.remove_page_web_apis(ctx);
+    }
+
+    #[test]
+    fn current_document_raster_snapshot_tracks_source() {
+        let mut vm = crate::Vm::new();
+        let doc = Rc::new(RefCell::new(
+            Document::parse_html(
+                b"<img id=i src=/sprite.png><canvas id=c width=2 height=1></canvas>",
+            )
+            .0,
+        ));
+        let node = doc
+            .borrow()
+            .descendants(doc.borrow().root())
+            .into_iter()
+            .find(|&n| doc.borrow().get_attribute(n, "id") == Some("i"))
+            .unwrap();
+        let base = bowser_url::parse("http://127.0.0.1:8000/", None).unwrap();
+        let url = bowser_url::parse("/sprite.png", Some(&base))
+            .unwrap()
+            .serialize();
+        let ctx = vm
+            .install_page_web_apis(doc.clone(), base, "BowserFixture/1")
+            .expect("install");
+        let img = Arc::new(DecodedImage::from_rgba(
+            2,
+            1,
+            vec![123, 40, 12, 255, 21, 44, 85, 255],
+        ));
+        install_canvas_images(ctx, HashMap::from([(node, (url, Some(img)))]));
+        let current = vm.eval(r#"
+            var img = document.getElementById('i'), ctx = document.getElementById('c').getContext('2d');
+            ctx.drawImage(img,0,0);
+            var rgba = ctx.getImageData(0,0,2,1).data;
+            img.complete && img.naturalWidth === 2 && img.naturalHeight === 1 &&
+                rgba[0] === 123 && rgba[4] === 21;
+        "#).unwrap();
+        assert_eq!(current, Value::Bool(true));
+        // An ordinary source update has no loaded snapshot until its own fetch.
+        assert_eq!(
+            vm.eval("img.src='/other.png'; img.naturalWidth === 0;")
+                .unwrap(),
+            Value::Bool(true)
+        );
+        vm.remove_page_web_apis(ctx);
+    }
     #[test]
     fn clipped_flip_and_source_over() {
         let img = DecodedImage::from_rgba(1, 2, vec![255, 0, 0, 128, 0, 255, 0, 255]);

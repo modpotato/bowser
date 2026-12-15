@@ -883,6 +883,9 @@ impl BlendMode {
 #[derive(Clone, Debug, Default)]
 pub struct DisplayList {
     pub items: Vec<DisplayItem>,
+    /// The solid document-canvas background, before individual boxes.
+    /// It covers the viewport regardless of root box height or scroll.
+    pub(crate) canvas_color: Option<Color>,
     pub(crate) images: HashMap<ImageId, DecodedImage>,
     /// [`DecodedImage::content_hash`] per registered image, computed once
     /// in [`DisplayList::add_image`] — the only mutation point
@@ -1174,6 +1177,7 @@ pub enum BackgroundRepeat {
 #[derive(Debug)]
 pub struct DisplayListBuilder {
     list: DisplayList,
+    canvas_color_source: Option<NodeId>,
     next_image_id: u32,
     /// `column-rule` specs drained from layout by [`build_display_list`]
     /// (see [`take_column_rules`]); the box walk claims each spec when it
@@ -1265,6 +1269,7 @@ impl DisplayListBuilder {
     pub fn new() -> Self {
         Self {
             list: DisplayList::new(),
+            canvas_color_source: None,
             next_image_id: 1,
             column_rules: ColumnRuleClaims::default(),
             gradient_cache: FnvHashMap::default(),
@@ -4259,6 +4264,36 @@ fn collect_top_layer<'a>(
     }
 }
 
+/// Propagate solid root backgrounds to the canvas. For HTML only, a
+/// transparent root with no background image instead propagates its first
+/// body child. Other background layers use the ordinary box path for now.
+fn document_canvas_color(doc: &Document, root: &LayoutBox) -> Option<(NodeId, Color)> {
+    let root_node = root.node?;
+    if doc.document_element() != Some(root_node) {
+        return None;
+    }
+    let color = |style: &ComputedStyle| {
+        css_color(style, props::BACKGROUND_COLOR).filter(|color| color.a8() > 0)
+    };
+    let root_style = root.style.as_deref()?;
+    if let Some(color) = color(root_style) {
+        return Some((root_node, color));
+    }
+    if doc.get_elements_by_tag_name("html").item(0) != Some(root_node)
+        || root_style.get_str_by_index(props::BACKGROUND_IMAGE) != Some("none")
+    {
+        return None;
+    }
+    let body = doc.get_elements_by_tag_name("body").item(0)?;
+    let body_style = root
+        .children
+        .iter()
+        .find(|child| child.node == Some(body))?
+        .style
+        .as_deref()?;
+    color(body_style).map(|color| (body, color))
+}
+
 /// The box walk shared by [`build_display_list_with_scratch`] and
 /// [`build_display_list_reused`]: drains layout's `column-rule` specs
 /// for this pass, discovers out-of-flow boxes up front, and paints the
@@ -4281,6 +4316,9 @@ fn build_display_list_inner<'a>(
     // thread-local and per-layout-pass, so draining here pairs this
     // build with the layout that preceded it.
     b.set_column_rules(take_column_rules());
+    let canvas = document_canvas_color(doc, root);
+    b.canvas_color_source = canvas.map(|(node, _)| node);
+    b.list.canvas_color = canvas.map(|(_, color)| color);
     // Viewport basis for `vw`/`vh`: the layout viewport passed in, not
     // the root box's rect — the root's height is its content height
     // (document height), not the viewport height.
@@ -4755,6 +4793,9 @@ fn build_box<'a>(
             emit_box_shadows(b, box_.rect, own, text_color, font_size, uctx, false);
         }
         if !hide_empty_cell
+            && !b
+                .canvas_color_source
+                .is_some_and(|node| box_.node == Some(node))
             && let Some(color) = css_color(style, props::BACKGROUND_COLOR)
             && color.a() > 0.0
         {
@@ -5051,7 +5092,10 @@ fn build_box<'a>(
     // (CSS 2.1 §11.1.1), while in-flow children — and boxes drained at
     // their containing block — paint inside it. The fast path has no
     // drains, so it keeps the single eager push/pop pair.
-    let clips_children = box_.style.as_deref().is_some_and(overflow_clips);
+    // CSS Overflow 3: document-root overflow belongs to the viewport,
+    // whose render target already clips to its extent. The root box can
+    // have zero flow height while containing positioned children.
+    let clips_children = !is_root && box_.style.as_deref().is_some_and(overflow_clips);
     let clip_radii = if clips_children {
         box_.style
             .as_ref()
@@ -6646,10 +6690,10 @@ mod tests {
             bowser_layout::layout(&doc, &[&author], viewport, &bowser_layout::FixedFontMetrics);
         let list = build_display_list_with_images(&root, &doc, &mut |_| None, viewport);
         let colors = fill_colors(&list);
-        let reds = colors.iter().filter(|&&c| c == (255, 0, 0)).count();
-        assert_eq!(
-            reds, 1,
-            "promoted root must paint once, got {reds} red fills in {colors:?}"
+        assert_eq!(list.canvas_color, Some(Color::rgba8(255, 0, 0, 255)));
+        assert!(
+            !colors.contains(&(255, 0, 0)),
+            "the promoted root background is painted once as a canvas color: {colors:?}"
         );
     }
 
@@ -7193,11 +7237,7 @@ mod tests {
             text_range: 0..1,
         }];
         let mut root_box = mk(BoxType::Block, plain.clone());
-        root_box.children = vec![
-            mk(BoxType::Block, plain),
-            text_box,
-            mk(BoxType::Block, red),
-        ];
+        root_box.children = vec![mk(BoxType::Block, plain), text_box, mk(BoxType::Block, red)];
         let list = build_display_list(
             &root_box,
             &doc,

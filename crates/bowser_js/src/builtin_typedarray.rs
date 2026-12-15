@@ -246,12 +246,13 @@ fn alloc_buffer(heap: &mut Heap, bytes: &[u8]) -> Result<Gc<Object>, NativeError
 /// `builtin_reflect_proxy`; like that path — and like browsers — the view
 /// carries no own `buffer` data property (it resolves through the
 /// prototype's `buffer` accessor).
-fn alloc_uint8_view(
+fn alloc_byte_view(
     heap: &mut Heap,
     buf: Gc<Object>,
     byte_offset: u64,
     len_elems: u64,
     proto: Value,
+    kind: TypedArrayKind,
 ) -> Result<Gc<Object>, NativeError> {
     // `alloc_buffer` caps the store at `u32::MAX` bytes; fail closed
     // rather than truncate.
@@ -266,7 +267,7 @@ fn alloc_uint8_view(
     // len_elems * elem_size` can never wrap small and pass the check.
     let buf_len = heap.object_bytes(buf).map(|b| b.len() as u64).unwrap_or(0);
     let view_bytes = (len_elems as u64)
-        .checked_mul(TypedArrayKind::Uint8.size() as u64)
+        .checked_mul(kind.size() as u64)
         .ok_or_else(|| NativeError::RangeError("typed array view length overflow".into()))?;
     let end = (byte_offset as u64)
         .checked_add(view_bytes)
@@ -280,7 +281,7 @@ fn alloc_uint8_view(
         buffer: buf,
         byte_offset,
         len_elems,
-        etype: TypedArrayKind::Uint8,
+        etype: kind,
     }))?;
     heap.set_prototype(view, proto);
     // `length` / `byteLength` / `byteOffset` are *not* own properties:
@@ -310,12 +311,47 @@ pub(crate) fn uint8array_from_bytes(
     let buf = alloc_buffer(heap, bytes)?;
     with_temp_root(heap, Value::Object(buf), |heap| {
         with_temp_root(heap, proto, |heap| {
-            let view = alloc_uint8_view(heap, buf, 0, bytes.len() as u64, proto)?;
+            let view = alloc_byte_view(
+                heap,
+                buf,
+                0,
+                bytes.len() as u64,
+                proto,
+                TypedArrayKind::Uint8,
+            )?;
             Ok(Value::Object(view))
         })
     })
 }
 
+/// Allocate the native byte view used by Canvas ImageData.
+pub(crate) fn uint8clamped_from_bytes(
+    heap: &mut Heap,
+    bytes: &[u8],
+    global: Gc<Object>,
+) -> Result<Value, NativeError> {
+    let proto = heap
+        .get_property(global, Wtf8::from_str("Uint8ClampedArray"))
+        .and_then(|p| match p.value {
+            Value::Object(ctor) => heap.get_property(ctor, Wtf8::from_str("prototype")),
+            _ => None,
+        })
+        .map_or(Value::Null, |p| p.value);
+    with_temp_root(heap, proto, |heap| {
+        let buf = alloc_buffer(heap, bytes)?;
+        with_temp_root(heap, Value::Object(buf), |heap| {
+            alloc_byte_view(
+                heap,
+                buf,
+                0,
+                bytes.len() as u64,
+                proto,
+                TypedArrayKind::Uint8Clamped,
+            )
+            .map(Value::Object)
+        })
+    })
+}
 // ---------------------------------------------------------------------------
 // Per-type `%<T>Array.prototype%` installation
 // ---------------------------------------------------------------------------

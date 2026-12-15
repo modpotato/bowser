@@ -2913,6 +2913,7 @@ impl WgpuBackend {
             target_w,
             target_h,
             &frame_bg,
+            list.canvas_color,
         );
         self.queue.submit([encoder.finish()]);
         // The frame is submitted: no pending draw can reference an image
@@ -3020,7 +3021,7 @@ impl WgpuBackend {
     /// lowering's base instance offsets into the shared buffers, so draws
     /// recorded before and after a group read disjoint slices — no
     /// per-group instance-buffer re-uploads, no buffer aliasing.
-    // 13 params, all used; bundling would only add indirection.
+    // The lowered group and target state travel together through this pass.
     #[allow(clippy::too_many_arguments)]
     fn execute_ops_into(
         &mut self,
@@ -3043,13 +3044,35 @@ impl WgpuBackend {
         // vertex shader maps group page px onto the group's snapped
         // device-px texture at the true device scale.
         frame_bg: &wgpu::BindGroup,
+        canvas_color: Option<Color>,
     ) {
         // Persistent per-pipe buffers, uploaded once up front by the
         // caller: `bufs` are the current handles, `prepared` the
         // per-lowering base instance offsets into them.
         let pipes = self.pipelines_for(format);
 
-        let mut pass = Self::begin_pass(encoder, view);
+        let mut pass = if let Some(color) = canvas_color {
+            let a = f64::from(color.a());
+            let channel = |v: f32| {
+                let v = f64::from(v) * a;
+                if !format.is_srgb() {
+                    v
+                } else if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            let clear = wgpu::Color {
+                r: channel(color.r()),
+                g: channel(color.g()),
+                b: channel(color.b()),
+                a,
+            };
+            Self::begin_pass_with_load(encoder, view, wgpu::LoadOp::Clear(clear))
+        } else {
+            Self::begin_pass(encoder, view)
+        };
         // Last scissor as (x, y, w, h) device-px extents, re-applied when
         // the pass is re-begun around a group (`None` = whole target, the
         // pass default).
@@ -3862,6 +3885,7 @@ impl WgpuBackend {
             tw,
             th,
             &frame_bg,
+            None,
         );
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bowser-group-bg"),
@@ -6461,13 +6485,9 @@ impl WgpuBackend {
     /// [`WgpuBackend::new_headless`]) come through here instead of
     /// hand-rolling adapter/device requests with divergent options.
     ///
-    /// The request policy follows `compatible_surface`:
-    /// - `Some(surface)` (live window): `PowerPreference::HighPerformance`
-    ///   with no software fallback; only adapters able to present to the
-    ///   surface are considered.
-    /// - `None` (headless): `PowerPreference::LowPower` with
-    ///   `force_fallback_adapter`, so software adapters (lavapipe) work in
-    ///   CI.
+    /// Prefer hardware in both modes. Vulkan software ICDs remain eligible
+    /// on CPU-only hosts. Headless CI can explicitly require a fallback
+    /// adapter with `BOWSER_FORCE_FALLBACK_ADAPTER=1`.
     ///
     /// The adapter is returned alongside the device/queue because the
     /// windowed caller needs it for `Surface::get_default_config`.
@@ -6478,20 +6498,29 @@ impl WgpuBackend {
     pub fn request_device(
         compatible_surface: Option<&wgpu::Surface<'static>>,
     ) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
-        let (power_preference, force_fallback_adapter, label) = if compatible_surface.is_some() {
-            (
-                wgpu::PowerPreference::HighPerformance,
-                false,
-                "bowser-window",
-            )
-        } else {
-            (wgpu::PowerPreference::LowPower, true, "bowser-headless")
-        };
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::VULKAN;
-        let instance = wgpu::Instance::new(desc);
+        Self::request_device_on(&wgpu::Instance::new(desc), compatible_surface)
+    }
+
+    /// Windowed callers must use the Vulkan instance that created the surface.
+    pub fn request_device_on(
+        instance: &wgpu::Instance,
+        compatible_surface: Option<&wgpu::Surface<'static>>,
+    ) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+        let headless = compatible_surface.is_none();
+        let label = if headless {
+            "bowser-headless"
+        } else {
+            "bowser-window"
+        };
+        // force_fallback_adapter is a filter, not permission to fall back:
+        // true excludes normal GPUs, leaving Windows without any candidate.
+        let force_fallback_adapter = headless
+            && std::env::var_os("BOWSER_FORCE_FALLBACK_ADAPTER").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference,
+            power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter,
             compatible_surface,
             ..wgpu::RequestAdapterOptions::default()
@@ -6504,6 +6533,13 @@ impl WgpuBackend {
             ..wgpu::DeviceDescriptor::default()
         }))
         .ok()?;
+        if std::env::var_os("BOWSER_GPU_TRACE").is_some() {
+            let info = adapter.get_info();
+            eprintln!(
+                "{label}: adapter={} backend={:?} type={:?} force_fallback={force_fallback_adapter}",
+                info.name, info.backend, info.device_type,
+            );
+        }
         Some((adapter, device, queue))
     }
 }
@@ -6747,8 +6783,10 @@ mod tests {
         // The adapter is returned because the windowed caller needs it
         // for `Surface::get_default_config`; it must be a real,
         // queryable device.
+        let info = adapter.get_info();
+        assert_eq!(info.backend, wgpu::Backend::Vulkan);
         assert!(
-            !adapter.get_info().name.is_empty(),
+            !info.name.is_empty(),
             "request_device must return a queryable adapter"
         );
     }

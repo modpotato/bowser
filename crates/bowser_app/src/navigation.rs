@@ -475,6 +475,19 @@ pub(crate) fn install_loaded_document(
         bowser_js::share_scroll_state(ctx, Rc::clone(tab.scroll()));
         bowser_js::share_element_scroll_states(ctx, Rc::clone(tab.element_scroll()));
         bowser_js::share_completed_image_loads(ctx, Rc::clone(tab.completed_image_loads()));
+        let document = shared.borrow();
+        let base = loader::effective_base_url(&document, &url);
+        let snapshots = loader::collect_images(&document, &base)
+            .into_iter()
+            .filter_map(|(node, image_url)| {
+                let key = image_url.serialize();
+                loaded
+                    .canvas_images
+                    .get(&key)
+                    .map(|image| (node, (key, image.clone())))
+            })
+            .collect();
+        bowser_js::install_canvas_images(ctx, snapshots);
         // Share the window's LIVE cache (not a copy): a `FontFace.load()`
         // in this realm installs into the same cache layout measures
         // with. This replaces any parse-shim cache the install above
@@ -2526,6 +2539,7 @@ mod shared_dom_tests {
             document,
             stylesheets: Vec::new(),
             image_sizes: std::collections::HashMap::new(),
+            canvas_images: Default::default(),
             script_sources,
             body: html.to_vec(),
             webfonts: Vec::new(),

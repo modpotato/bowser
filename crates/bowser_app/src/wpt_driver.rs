@@ -205,6 +205,39 @@ use bowser_wpt::reftest::{self, RefRel, ReftestTolerance};
 use bowser_wpt::results::{HarnessResult, HarnessStatus, SubtestResult};
 use std::rc::Rc;
 
+#[cfg(windows)]
+struct PrivateFrame {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+#[cfg(windows)]
+impl PrivateFrame {
+    fn new() -> std::io::Result<Self> {
+        let dir = std::env::temp_dir().join(format!("bowser-wpt-frame-{}", new_uuid()));
+        // Atomically claim a new directory; never use a pre-existing entry.
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("pixels.rgba");
+        Ok(Self { dir, path })
+    }
+
+    fn read_bounded(&self, expected: usize) -> std::io::Result<Vec<u8>> {
+        let mut rgba = Vec::new();
+        std::fs::File::open(&self.path)?
+            .take((expected as u64).saturating_add(1))
+            .read_to_end(&mut rgba)?;
+        Ok(rgba)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PrivateFrame {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
 /// Default wall-clock budget for `--viewport` renders (shader compile and
 /// first paint can be slow on a cold GPU).
 pub const DEFAULT_RENDER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1271,10 +1304,19 @@ impl BrowserDriver for BowserDriver {
 
     fn render(&self, url: &str, viewport: Viewport) -> Result<Screenshot, DriverError> {
         let dims = format!("{}x{}", viewport.width, viewport.height);
-        let out = match self.run_child(
-            &["--headless", "--viewport", &dims, url],
-            self.render_timeout,
-        ) {
+        #[cfg(windows)]
+        let frame = PrivateFrame::new().map_err(|e| {
+            DriverError::BrowserGone(format!("render of {url}: allocate private RGBA path: {e}"))
+        })?;
+        #[cfg(windows)]
+        let frame_path = frame.path.to_str().ok_or_else(|| {
+            DriverError::BrowserGone(format!("render of {url}: non-Unicode RGBA path"))
+        })?;
+        #[cfg(windows)]
+        let args = ["--headless", "--viewport", &dims, "--rgba-out", frame_path, url];
+        #[cfg(not(windows))]
+        let args = ["--headless", "--viewport", &dims, url];
+        let out = match self.run_child(&args, self.render_timeout) {
             Ok(out) => out,
             Err(ChildError::Timeout) => {
                 return Err(DriverError::Timeout {
@@ -1293,15 +1335,26 @@ impl BrowserDriver for BowserDriver {
                 stderr_tail(&out.stderr.bytes)
             )));
         }
-        let expected = viewport.width as u64 * viewport.height as u64 * 4;
-        let got = out.stdout.bytes.len() as u64;
-        if got != expected {
+        let expected = (viewport.width as usize)
+            .checked_mul(viewport.height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| DriverError::BrowserGone(format!("render of {url}: RGBA size overflow")))?;
+        // On Windows vendor layers can write ordinary text to child stdout.
+        // We deliberately requested a fresh, separate pixel file from the CLI;
+        // never strip bytes or accept stdout as a fallback on this path.
+        #[cfg(windows)]
+        let rgba = frame.read_bounded(expected).map_err(|e| {
+            DriverError::BrowserGone(format!("render of {url}: private RGBA output: {e}"))
+        })?;
+        #[cfg(not(windows))]
+        let rgba = out.stdout.bytes;
+        if rgba.len() != expected {
             return Err(DriverError::BadScreenshot {
-                expected: expected as usize,
-                got: got as usize,
+                expected,
+                got: rgba.len(),
             });
         }
-        Screenshot::new(viewport.width, viewport.height, out.stdout.bytes)
+        Screenshot::new(viewport.width, viewport.height, rgba)
     }
 
     fn run_testharness(

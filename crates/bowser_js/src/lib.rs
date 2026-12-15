@@ -88,13 +88,14 @@ mod transition;
 /// publishes the latest layout tree so the CSSOM View geometry getters
 /// (`offsetWidth`, `offsetParent`, ...) measure against real layout.
 pub use bindings::{
-    ActionItem, ActionItemKind, ActionOrigin, ActionSource, ActionSourceKind, ContextId,
-    ElementScrollStates, LayoutEnsurer, ParseShimGuard, PendingSmoothScroll, PointerMouseKind,
-    ScrollBehavior, ScrollIntoViewAlign, ScrollIntoViewRequest, ScrollState, TestDriverAction,
-    TestDriverActionSequence, TestDriverRequest, clear_layout_tree, drain_page_microtasks,
-    font_load_generation, inject_font_load_completion, install_parse_document_shim, layout_ensurer,
-    pump_animation_frame, pump_page_event_loop, pump_page_event_loop_with_budget,
-    set_layout_ensurer, set_parse_shim_document_url, share_completed_image_loads, share_cookie_jar,
+    ActionItem, ActionItemKind, ActionOrigin, ActionSource, ActionSourceKind, CanvasImageSnapshots,
+    ContextId, ElementScrollStates, LayoutEnsurer, ParseShimGuard, PendingSmoothScroll,
+    PointerMouseKind, ScrollBehavior, ScrollIntoViewAlign, ScrollIntoViewRequest, ScrollState,
+    TestDriverAction, TestDriverActionSequence, TestDriverRequest, clear_layout_tree,
+    drain_page_microtasks, font_load_generation, inject_font_load_completion,
+    install_canvas_images, install_parse_document_shim, layout_ensurer, pump_animation_frame,
+    pump_page_event_loop, pump_page_event_loop_with_budget, set_layout_ensurer,
+    set_parse_shim_document_url, share_completed_image_loads, share_cookie_jar,
     share_element_scroll_states, share_font_cache, share_layout_tree, share_scroll_state,
     take_pending_element_smooth_scroll, take_pending_font_load_generation,
     take_pending_font_load_invalidation, take_pending_smooth_scroll, take_scroll_into_view_request,

@@ -421,6 +421,47 @@ pub fn render_layout_to_rgba_with_scroll_and_backdrop_styles(
     scroll: (f32, f32),
     backdrop_styles: HashMap<NodeId, Rc<ComputedStyle>>,
 ) -> Vec<u8> {
+    render_with_backdrop(
+        root,
+        doc,
+        viewport,
+        image_resolver,
+        scroll,
+        backdrop_styles,
+        true,
+    )
+}
+
+/// Headless CPU-only renderer with the same fonts, image resolution, scroll
+/// and modal backdrops as the ordinary entry point. Never initializes wgpu.
+pub fn render_layout_to_rgba_cpu_with_scroll_and_backdrop_styles(
+    root: &LayoutBox,
+    doc: &Document,
+    viewport: Size,
+    image_resolver: &mut dyn FnMut(&str) -> Option<(ImageId, DecodedImage)>,
+    scroll: (f32, f32),
+    backdrop_styles: HashMap<NodeId, Rc<ComputedStyle>>,
+) -> Vec<u8> {
+    render_with_backdrop(
+        root,
+        doc,
+        viewport,
+        image_resolver,
+        scroll,
+        backdrop_styles,
+        false,
+    )
+}
+
+fn render_with_backdrop(
+    root: &LayoutBox,
+    doc: &Document,
+    viewport: Size,
+    image_resolver: &mut dyn FnMut(&str) -> Option<(ImageId, DecodedImage)>,
+    scroll: (f32, f32),
+    backdrop_styles: HashMap<NodeId, Rc<ComputedStyle>>,
+    allow_gpu: bool,
+) -> Vec<u8> {
     let Some((w, h)) = viewport_whole(viewport) else {
         return Vec::new();
     };
@@ -433,13 +474,14 @@ pub fn render_layout_to_rgba_with_scroll_and_backdrop_styles(
         viewport,
         backdrop_styles,
     );
-    let mut pixels = if let Some(p) = crate::wgpu_be::WgpuBackend::render_offscreen_with_scroll(
-        &display_list,
-        w,
-        h,
-        &fonts,
-        scroll,
-    ) {
+    let mut pixels = if allow_gpu
+        && let Some(p) = crate::wgpu_be::WgpuBackend::render_offscreen_with_scroll(
+            &display_list,
+            w,
+            h,
+            &fonts,
+            scroll,
+        ) {
         p
     } else {
         let mut cpu = crate::cpu::CpuBackend::new(font_data_hook(&fonts));
@@ -541,6 +583,35 @@ pub fn render_html_to_rgba_cpu(html: &str, viewport_px: (u32, u32)) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn document_canvas_color_and_positioned_content_survive_root_overflow() {
+        let rgba = super::render_html_to_rgba_cpu(
+            "<!doctype html><style>html,body{margin:0;overflow:hidden;background:#151f2d}
+             div{position:absolute;left:2px;top:2px;width:3px;height:3px;background:#1ee975}</style><div></div>",
+            (12, 12),
+        );
+        let pixel = |x: usize, y: usize| &rgba[(y * 12 + x) * 4..(y * 12 + x) * 4 + 4];
+        assert_eq!(pixel(0, 0), &[21, 31, 45, 255]);
+        assert_eq!(pixel(2, 2), &[30, 233, 117, 255]);
+        assert_eq!(pixel(11, 11), &[21, 31, 45, 255]);
+    }
+
+    #[test]
+    fn default_html_body_inset_is_eight_pixels_and_author_can_reset_it() {
+        let fixture = |css: &str| {
+            format!(
+                "<!doctype html><style>{css} div{{width:8px;height:8px;background:blue}}</style><div></div>"
+            )
+        };
+        let inset = super::render_html_to_rgba_cpu(&fixture(""), (24, 24));
+        assert_eq!(&inset[0..4], &[255, 255, 255, 255]);
+        assert_eq!(
+            &inset[4 * (8 + 8 * 24)..4 * (9 + 8 * 24)],
+            &[0, 0, 255, 255]
+        );
+        let reset = super::render_html_to_rgba_cpu(&fixture("body{margin:0}"), (24, 24));
+        assert_eq!(&reset[0..4], &[0, 0, 255, 255]);
+    }
     use super::*;
     use crate::display_list::DisplayItem;
 

@@ -3698,6 +3698,7 @@ pub(crate) fn install_welcome_page(
             document,
             stylesheets: Vec::new(),
             image_sizes: HashMap::new(),
+            canvas_images: Default::default(),
             script_sources: HashMap::new(),
             body: WELCOME_HTML.as_bytes().to_vec(),
             webfonts: Vec::new(),
@@ -4656,7 +4657,7 @@ fn init_gpu(window: &Arc<Window>, fonts: &Arc<Mutex<FontCache>>) -> Result<Gpu, 
     // software fallback. `block_on` is used for the requests (init only,
     // never per-frame).
     let (adapter, device, queue) =
-        WgpuBackend::request_device(Some(&surface)).ok_or(WindowError::NoAdapter)?;
+        WgpuBackend::request_device_on(&instance, Some(&surface)).ok_or(WindowError::NoAdapter)?;
     let size = window.inner_size();
     let mut config = surface
         .get_default_config(&adapter, size.width.max(1), size.height.max(1))
@@ -11845,6 +11846,7 @@ mod tests {
             document,
             stylesheets: Vec::new(),
             image_sizes: HashMap::new(),
+            canvas_images: Default::default(),
             script_sources: HashMap::new(),
             body: html.to_vec(),
             webfonts: Vec::new(),
@@ -11905,6 +11907,7 @@ mod tests {
                 document,
                 stylesheets: Vec::new(),
                 image_sizes: HashMap::new(),
+                canvas_images: Default::default(),
                 script_sources,
                 body: html.to_vec(),
                 webfonts: vec![Webfont {
@@ -11960,6 +11963,7 @@ mod tests {
                 document,
                 stylesheets: Vec::new(),
                 image_sizes: HashMap::new(),
+                canvas_images: Default::default(),
                 script_sources,
                 body: html.to_vec(),
                 webfonts: Vec::new(),
@@ -12044,6 +12048,7 @@ mod tests {
                 document,
                 stylesheets: Vec::new(),
                 image_sizes: HashMap::new(),
+                canvas_images: Default::default(),
                 script_sources,
                 body: html.to_vec(),
                 webfonts: Vec::new(),
@@ -12142,6 +12147,7 @@ mod tests {
                 document,
                 stylesheets: Vec::new(),
                 image_sizes: HashMap::new(),
+                canvas_images: Default::default(),
                 script_sources,
                 body: html.to_vec(),
                 webfonts: Vec::new(),
@@ -12313,6 +12319,7 @@ mod tests {
                 document,
                 stylesheets: Vec::new(),
                 image_sizes: HashMap::new(),
+                canvas_images: Default::default(),
                 script_sources,
                 body: html.to_vec(),
                 webfonts: Vec::new(),
@@ -12390,6 +12397,7 @@ mod tests {
                 document,
                 stylesheets: Vec::new(),
                 image_sizes: HashMap::new(),
+                canvas_images: Default::default(),
                 script_sources,
                 body: html.to_vec(),
                 webfonts: Vec::new(),
@@ -12972,6 +12980,7 @@ mod tests {
                 document,
                 stylesheets: Vec::new(),
                 image_sizes: HashMap::new(),
+                canvas_images: Default::default(),
                 script_sources: HashMap::new(),
                 body: html.to_vec(),
                 webfonts: Vec::new(),
@@ -13006,6 +13015,7 @@ mod tests {
                 document,
                 stylesheets: Vec::new(),
                 image_sizes: HashMap::new(),
+                canvas_images: Default::default(),
                 script_sources: HashMap::new(),
                 body: html.to_vec(),
                 webfonts: Vec::new(),
@@ -15344,6 +15354,7 @@ mod tests {
             document,
             stylesheets: Vec::new(),
             image_sizes: HashMap::new(),
+            canvas_images: Default::default(),
             script_sources,
             body: html.to_vec(),
             webfonts: Vec::new(),

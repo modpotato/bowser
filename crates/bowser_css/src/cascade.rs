@@ -428,6 +428,7 @@ pub fn compute_pseudo_style(
 const UA_CSS: &str = r#"
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol,
 blockquote, pre, hr, form { display: block; }
+body { margin: 8px; }
 li { display: list-item; }
 ul { list-style-type: disc; }
 ol { list-style-type: decimal; }

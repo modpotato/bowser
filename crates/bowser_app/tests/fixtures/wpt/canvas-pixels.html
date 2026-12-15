@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Canvas fill and transparent clear</title>
+<link rel="match" href="canvas-pixels-ref.html">
+<link rel="mismatch" href="canvas-pixels-different.html">
+<style>body { margin: 0 } canvas { display: block }</style>
+<canvas id="fixture" width="48" height="36"></canvas>
+<script>
+window.addEventListener("load", function () {
+  var ctx = document.getElementById("fixture").getContext("2d");
+  ctx.fillStyle = "#112233";
+  ctx.fillRect(0, 0, 48, 36);
+  ctx.fillStyle = "#e63828";
+  ctx.fillRect(7, 9, 12, 11);
+  ctx.clearRect(10, 13, 5, 3);
+});
+</script>
