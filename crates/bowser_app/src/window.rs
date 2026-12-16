@@ -11406,7 +11406,7 @@ mod tests {
         // exactly as the failed attempt found it.
         use bowser_js::Value;
         let (doc, _) =
-            Document::parse_html(b"<html><body><p id=\"leaf\">hello world</p></body></html>");
+            Document::parse_html(b"<html><body style='margin:0'><p id=\"leaf\">hello world</p></body></html>");
         let doc = Rc::new(RefCell::new(doc));
         let leaf = doc.borrow().get_element_by_id("leaf").expect("leaf");
         let text = doc.borrow().first_child(leaf).expect("leaf text");
@@ -16695,7 +16695,7 @@ mod tests {
     #[test]
     fn repro_production_dynamic_fixed() {
         let (doc, _) = Document::parse_html(
-            b"<html><head></head><body><div id=\"c\" style=\"position:relative;width:300px;height:300px\"> \
+            b"<html><head></head><body style='margin:0'><div id=\"c\" style=\"position:relative;width:300px;height:300px\"> \
               <div id=\"e\" style=\"width:50px;height:60px;left:80px;top:70px\">x</div></div></body></html>",
         );
         let doc = Rc::new(RefCell::new(doc));
@@ -16933,7 +16933,7 @@ mod tests {
     #[test]
     fn repro_shim_gbcr_subtracts_nested_scroll() {
         let html = concat!(
-            "<html><head></head><body>",
+            "<html><head></head><body style='margin:0'>",
             "<div id=\"sc\" style=\"overflow:scroll;width:200px;height:200px\">",
             "<div id=\"inner\" style=\"width:100px;height:100px\">x</div>",
             "<div style=\"height:2000px\"></div></div>",

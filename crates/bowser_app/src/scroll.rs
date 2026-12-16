@@ -9923,12 +9923,27 @@ mod tests {
     }
 
     #[test]
+    fn document_negative_origin_includes_default_body_margin() {
+        // The UA's 8px inset is part of the document geometry. The same
+        // relative shift in the zero-margin case below reaches farther.
+        let (doc, root) = layout_html(
+            b"<html><body><div id=\"neg\">x</div></body></html>",
+            "#neg { position: relative; left: -30px; top: -50px; \
+             width: 100px; height: 100px; }",
+        );
+        let (_, _, tree) = build_tree(&doc, &root);
+        let (origin, max) = tree.document_max_scroll(&root, Size { w: 800.0, h: 600.0 });
+        assert_eq!(origin, (-22.0, -42.0));
+        assert_eq!(max, (0.0, 0.0));
+    }
+
+    #[test]
     fn document_max_scroll_reports_negative_origin() {
         // Content above/left of the viewport origin: the document's
         // minimum offset goes negative while the max stays floored at
         // zero.
         let (doc, root) = layout_html(
-            b"<html><body><div id=\"neg\">x</div></body></html>",
+            b"<html><body style='margin:0'><div id=\"neg\">x</div></body></html>",
             "#neg { position: relative; left: -30px; top: -50px; \
              width: 100px; height: 100px; }",
         );
@@ -10097,7 +10112,7 @@ mod tests {
     #[test]
     fn reveal_node_scrolls_container_chain() {
         let (doc, root) = layout_html(
-            b"<html><body><div style=\"height:700px\"></div>\
+            b"<html><body style='margin:0'><div style=\"height:700px\"></div>\
               <div id=\"sc\"><div id=\"tall\">x</div><div id=\"target\">t</div></div>\
               <div style=\"height:700px\"></div></body></html>",
             "#sc { overflow-y: auto; height: 100px; } #tall { height: 300px; } \
@@ -10805,7 +10820,7 @@ mod tests {
     #[test]
     fn reveal_node_with_options_end_and_center() {
         let (doc, root) = layout_html(
-            b"<html><body><div style=\"height:700px\"></div>\
+            b"<html><body style='margin:0'><div style=\"height:700px\"></div>\
               <div id=\"sc\"><div id=\"tall\">x</div><div id=\"target\">t</div></div>\
               <div style=\"height:700px\"></div></body></html>",
             "#sc { overflow-y: auto; height: 100px; } #tall { height: 300px; } \
@@ -11054,7 +11069,7 @@ mod tests {
     #[test]
     fn reveal_with_smooth_behavior_animates_instead_of_jumping() {
         let (doc, root) = layout_html(
-            b"<html><body><div style=\"height:700px\"></div>\
+            b"<html><body style='margin:0'><div style=\"height:700px\"></div>\
               <div id=\"sc\"><div id=\"tall\">x</div><div id=\"target\">t</div></div>\
               <div style=\"height:700px\"></div></body></html>",
             "#sc { overflow-y: auto; height: 100px; } #tall { height: 300px; } \
@@ -11094,7 +11109,7 @@ mod tests {
     #[test]
     fn reveal_auto_behavior_defers_to_css_smooth_per_container() {
         let (doc, root) = layout_html(
-            b"<html><body><div style=\"height:700px\"></div>\
+            b"<html><body style='margin:0'><div style=\"height:700px\"></div>\
               <div id=\"sc\"><div id=\"tall\">x</div><div id=\"target\">t</div></div>\
               <div style=\"height:700px\"></div></body></html>",
             "#sc { overflow-y: auto; height: 100px; scroll-behavior: smooth; } \
@@ -12096,7 +12111,7 @@ mod tests {
         // `discovered`, but its snap areas must still be collected:
         // without them `window.scrollTo()` never snaps.
         let (doc, root) = layout_html(
-            b"<html><body><div id=\"t1\">x</div><div id=\"t2\">y</div></body></html>",
+            b"<html><body style='margin:0'><div id=\"t1\">x</div><div id=\"t2\">y</div></body></html>",
             "html { scroll-snap-type: y mandatory; } \
              #t1 { height: 500px; scroll-snap-align: start; } \
              #t2 { height: 500px; scroll-snap-align: start; }",
@@ -12491,7 +12506,7 @@ mod tests {
             #a { height: 600px; scroll-snap-align: start; } \
             #tail { height: 400px; }";
         let (doc, _) = Document::parse_html(
-            b"<html><body><div id=\"sp\"></div><div id=\"a\">x</div>\
+            b"<html><body style='margin:0'><div id=\"sp\"></div><div id=\"a\">x</div>\
               <div id=\"tail\"></div></body></html>",
         );
         let mut tab = Tab::new(Size { w: 800.0, h: 600.0 });
@@ -15623,7 +15638,7 @@ mod tests {
     #[test]
     fn scrollbar_viewport_bar_rides_viewport_offset() {
         let (doc, root) = layout_html(
-            b"<html><body><div id=\"tallpage\">x</div></body></html>",
+            b"<html><body style='margin:0'><div id=\"tallpage\">x</div></body></html>",
             "#tallpage { height: 2000px; }",
         );
         let (doc_state, _elements, tree) = build_tree(&doc, &root);

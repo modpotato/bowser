@@ -5592,7 +5592,7 @@ mod tests {
         // to (0,0)-(50,50), whose centre is (25,25).
         let (doc, root) = {
             let (doc, _) = bowser_dom::Document::parse_html(
-                b"<html><body><div id=\"w\"><div id=\"inner\">x</div></div></body></html>",
+                b"<html><body style='margin:0'><div id=\"w\"><div id=\"inner\">x</div></div></body></html>",
             );
             let sheet = bowser_css::parse_stylesheet(
                 "#w { transform: scale(2); width: 100px; height: 100px; } \
