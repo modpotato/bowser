@@ -4,9 +4,9 @@
 //! [`FixtureServer`](bowser_app::wpt_driver::FixtureServer) (no external
 //! network), renders each through the real headless pipeline (navigate ->
 //! layout -> `render_to_rgba` in the `bowser` binary), and asserts render
-//! success plus pixel sanity: the frame is not a blank canvas and its
-//! average color matches the fixture's expected color within a small
-//! documented tolerance.
+//! success. For flat-color CSS shapes, every RGBA pixel is checked against
+//! independent browser geometry. Text and fallback controls use channel
+//! checks where their precise rasterization is implementation-dependent.
 //!
 //! Fixture groups: solid fills (`solid_*`, `split`), the box model
 //! (`box_padding`, `box_margin`, `box_border`), text (`text_basic`,
@@ -20,9 +20,8 @@ use std::time::Duration;
 use bowser_app::wpt_driver::{BowserDriver, average_color, is_blank_canvas};
 use bowser_wpt::driver::{BrowserDriver, Screenshot, Viewport};
 
-/// Viewport the fixtures are sized for (each fixture covers it exactly:
-/// the UA sheet sets no body margin, so a 160x120 div starts at the
-/// origin and fills the frame).
+/// The fixtures have no CSS reset. An oversized child of the UA's 8px
+/// body margin is clipped at the **viewport**, not at the body content edge.
 const VIEWPORT: Viewport = Viewport {
     width: 160,
     height: 120,
@@ -54,25 +53,7 @@ fn driver() -> BowserDriver {
 /// Render `page` and assert the frame is sane: exact byte count, not a
 /// blank canvas, average RGB within `COLOR_SLACK` of `expected`, opaque.
 fn assert_renders_with_color(name: &str, page: &str, expected: [u8; 3]) {
-    let d = driver();
-    let url = format!("{}{page}", d.server_base);
-    let shot = d
-        .render(&url, VIEWPORT)
-        .unwrap_or_else(|e| panic!("{name}: render of {url} failed: {e}"));
-    assert_eq!(
-        (shot.width, shot.height),
-        (VIEWPORT.width, VIEWPORT.height),
-        "{name}: dimensions"
-    );
-    assert_eq!(
-        shot.rgba.len(),
-        VIEWPORT.width as usize * VIEWPORT.height as usize * 4,
-        "{name}: byte count"
-    );
-    assert!(
-        !is_blank_canvas(&shot),
-        "{name}: rendered a blank (all-white) canvas"
-    );
+    let shot = render_page(name, page);
     let avg = average_color(&shot);
     for (i, (got, want)) in avg[..3].iter().zip(expected.iter()).enumerate() {
         assert!(
@@ -83,48 +64,70 @@ fn assert_renders_with_color(name: &str, page: &str, expected: [u8; 3]) {
     assert_eq!(avg[3], 255, "{name}: expected a fully opaque frame");
 }
 
+// Opaque, integer CSS border boxes measured on the unmodified fixtures in
+// Chromium 148 and Firefox 150, 160x120 CSS px, DPR 1. Both engines agree
+// byte-for-byte. Keep the un-clipped geometry here (back to front), not
+// averages: translating a colored child can leave every channel sum intact.
+type Rgb = [u8; 3];
+const RED: Rgb = [255, 0, 0];
+const BLUE: Rgb = [0, 0, 255];
+const WHITE: Rgb = [255; 3];
+
+fn assert_boxes(name: &str, boxes: &[(usize, usize, usize, usize, Rgb)]) {
+    let shot = render_page(name, &format!("/{name}.html"));
+    let width = shot.width as usize;
+    for (i, pixel) in shot.rgba.chunks_exact(4).enumerate() {
+        let (x, y) = (i % width, i / width);
+        let [r, g, b] = boxes
+            .iter()
+            .rev()
+            .find_map(|&(left, top, w, h, color)| {
+                ((left..left + w).contains(&x) && (top..top + h).contains(&y)).then_some(color)
+            })
+            .unwrap_or(WHITE);
+        assert_eq!(pixel, [r, g, b, 255], "{name}: pixel ({x}, {y})");
+    }
+}
+
 #[test]
 fn renders_solid_red_fixture() {
-    assert_renders_with_color("solid_red", "/solid_red.html", [255, 0, 0]);
+    assert_boxes("solid_red", &[(8, 8, 160, 120, RED)]);
 }
 
 #[test]
 fn renders_solid_blue_fixture() {
-    assert_renders_with_color("solid_blue", "/solid_blue.html", [0, 0, 255]);
+    assert_boxes("solid_blue", &[(8, 8, 160, 120, BLUE)]);
 }
 
 #[test]
 fn renders_split_fixture() {
-    // Top half red, bottom half blue: the frame average is purple.
-    assert_renders_with_color("split", "/split.html", [128, 0, 128]);
+    assert_boxes("split", &[(8, 8, 160, 60, RED), (8, 68, 160, 60, BLUE)]);
 }
 
 // --- Box model -----------------------------------------------------------
-// Each fixture's expected color is hand-computed from the painted areas
-// (frame is 160x120 = 19200 px); `average_color` rounds down, and the
-// COLOR_SLACK of 8 covers rasterizer rounding.
 
 #[test]
 fn renders_box_padding() {
-    // 160x120 red div, 20px padding, 120x80 blue child at the padding
-    // origin: 9600 blue px, 9600 red px.
-    assert_renders_with_color("box_padding", "/box_padding.html", [127, 0, 127]);
+    // Padding adds 20px on every side of the 160x120 content box.
+    assert_boxes(
+        "box_padding",
+        &[(8, 8, 200, 160, RED), (28, 28, 120, 80, BLUE)],
+    );
 }
 
 #[test]
 fn renders_box_margin() {
-    // 100x60 red div with `margin: 30px 20px` on a white body: the red
-    // box sits at (20, 30), 6000 px; the other 13200 px are white.
+    // A 100x60 red box contributes 6,000 pixels on a white canvas.
     assert_renders_with_color("box_margin", "/box_margin.html", [255, 175, 175]);
 }
 
 #[test]
 fn renders_box_border() {
-    // 160x120 red div with a 20px solid blue border (content-box, so the
-    // border box is 200x160 and the frame clips it): visible blue is the
-    // top 160x20 strip plus the left 20x100 strip (5200 px), visible red
-    // is 140x100 (14000 px).
-    assert_renders_with_color("box_border", "/box_border.html", [185, 0, 69]);
+    // 20px border expands the content box, just like the padding case.
+    assert_boxes(
+        "box_border",
+        &[(8, 8, 200, 160, BLUE), (28, 28, 160, 120, RED)],
+    );
 }
 
 // --- Text ----------------------------------------------------------------
@@ -140,6 +143,11 @@ fn render_page(name: &str, page: &str) -> Screenshot {
         (shot.width, shot.height),
         (VIEWPORT.width, VIEWPORT.height),
         "{name}: dimensions"
+    );
+    assert_eq!(
+        shot.rgba.len(),
+        VIEWPORT.width as usize * VIEWPORT.height as usize * 4,
+        "{name}: byte count"
     );
     assert!(
         !is_blank_canvas(&shot),
@@ -213,9 +221,7 @@ fn renders_img_placeholder_small() {
 
 #[test]
 fn renders_form_button() {
-    // An empty 160x120 green button fills the frame (CSS `green` is
-    // (0,128,0)).
-    assert_renders_with_color("form_button", "/form_button.html", [0, 128, 0]);
+    assert_boxes("form_button", &[(8, 8, 160, 120, [0, 128, 0])]);
 }
 
 #[test]
@@ -226,23 +232,27 @@ fn renders_form_input() {
 }
 
 // --- Tables --------------------------------------------------------------
-// The UA sheet maps table parts to block layout (no table layout yet),
-// so rows/cells stack as plain blocks; these fixtures pin that the
-// table markup renders its cell backgrounds in order.
+// These are quirks-mode tables: width includes the border. The browser
+// leaves 2px of transparent spacing at the edges and between the rows.
+// Both tables are 160x126 including spacing, not two flush block boxes.
 
 #[test]
 fn renders_table_cells() {
-    // Two 160x60 cells, red over blue: 9600 px each.
-    assert_renders_with_color("table_cells", "/table_cells.html", [127, 0, 127]);
+    assert_boxes(
+        "table_cells",
+        &[(10, 10, 156, 60, RED), (10, 72, 156, 60, BLUE)],
+    );
 }
 
 #[test]
 fn renders_table_bordered() {
-    // 160-wide table, 10px solid black border, two 160x50 cells (red,
-    // blue). Content-box: the border box is 180x120, so the content box
-    // (x in [10,170)) is clipped by the 160-wide viewport to 150 px.
-    // Visible: black = frame minus the 150x100 visible content box
-    // (19200 - 15000 = 4200 px), red 150x50 (7500 px) at (10,10), blue
-    // 150x50 (7500 px) at (10,60): 7500*255/19200 = 99.6 -> 99.
-    assert_renders_with_color("table_bordered", "/table_bordered.html", [99, 0, 99]);
+    assert_boxes(
+        "table_bordered",
+        &[
+            (8, 8, 160, 126, [0; 3]),
+            (18, 18, 140, 106, WHITE),
+            (20, 20, 136, 50, RED),
+            (20, 72, 136, 50, BLUE),
+        ],
+    );
 }
