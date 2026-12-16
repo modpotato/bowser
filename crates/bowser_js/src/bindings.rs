@@ -5863,6 +5863,13 @@ fn install_web_apis_inner(
         |heap| -> Result<(), AllocError> {
             def(heap, doc_obj, CTX_KEY, Value::Int(id as i32))?;
             def_native(heap, doc_obj, "getElementById", n_get_element_by_id)?;
+            def_accessor(
+                heap,
+                doc_obj,
+                "activeElement",
+                n_active_element_get,
+                n_readonly_set,
+            )?;
             def_native(heap, doc_obj, "elementsFromPoint", n_elements_from_point)?;
             def_native(heap, doc_obj, "elementFromPoint", n_element_from_point)?;
             def_native(heap, doc_obj, "querySelector", n_query_selector)?;
@@ -10005,6 +10012,11 @@ fn wrap_event_with_proto(
         if let Some(key) = event.key.as_deref() {
             let key_val = Value::Str(heap.alloc_str(key)?);
             def(heap, obj, "key", key_val)?;
+            let modifiers = event.keyboard_modifiers;
+            def(heap, obj, "altKey", Value::Bool(modifiers.alt))?;
+            def(heap, obj, "ctrlKey", Value::Bool(modifiers.ctrl))?;
+            def(heap, obj, "metaKey", Value::Bool(modifiers.meta))?;
+            def(heap, obj, "shiftKey", Value::Bool(modifiers.shift))?;
         }
         def_native(heap, obj, "preventDefault", n_prevent_default)?;
         def_native(heap, obj, "stopPropagation", n_stop_propagation)?;
@@ -12658,7 +12670,15 @@ fn event_of(heap: &mut Heap, apis: &WebApis, v: Value) -> Result<dom::Event, Nat
     // `undefined`/`null` mean "no key", like WebIDL optional members.
     match heap.get_property(o, Wtf8::from_str("key")) {
         Some(p) if !p.value.is_undefined() && !p.value.is_null() => {
-            event = event.with_key(arg_to_string(&mut *heap, p.value)?);
+            let modifiers = dom::KeyboardModifiers {
+                alt: flag("altKey"),
+                ctrl: flag("ctrlKey"),
+                meta: flag("metaKey"),
+                shift: flag("shiftKey"),
+            };
+            event = event
+                .with_key(arg_to_string(&mut *heap, p.value)?)
+                .with_keyboard_modifiers(modifiers);
         }
         _ => {}
     }
@@ -12839,6 +12859,29 @@ fn wrap_style(
 // ---------------------------------------------------------------------------
 // Document natives
 // ---------------------------------------------------------------------------
+
+/// Expose real host focus without moving it; a discarded node cannot remain active.
+fn n_active_element_get(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
+    let rc = apis_rc(heap, this)?;
+    let node = {
+        let doc_rc = rc.borrow().live_document()?;
+        let doc = doc_rc.borrow();
+        let de = doc.document_element();
+        doc.host_focus()
+            .or_else(|| {
+                de.and_then(|d| {
+                    children_cursor(&doc, d).find(|&c| {
+                        matches!(doc.kind(c), NodeKind::Element(e) if e.tag_name == "body" || e.tag_name == "frameset")
+                    })
+                })
+            })
+            .or(de)
+    };
+    match node {
+        Some(n) => wrap_node(heap, &mut rc.borrow_mut(), n).map_err(|_| NativeError::OutOfMemory),
+        None => Ok(Value::Null),
+    }
+}
 
 fn n_get_element_by_id(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
     let rc = apis_rc(heap, this)?;

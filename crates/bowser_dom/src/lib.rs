@@ -58,7 +58,9 @@ pub use bowser_html::{
 // Interned name atoms (see `bowser_html::atom`): re-exported so
 // downstream crates (e.g. `bowser_css`'s matcher) share the one table.
 pub use bowser_html::atom::{AttrName, Name, NameAtom, TagName};
-pub use event::{Event, PointerData, PointerType, Touch, TouchEvent, TouchList, TouchPhase};
+pub use event::{
+    Event, KeyboardModifiers, PointerData, PointerType, Touch, TouchEvent, TouchList, TouchPhase,
+};
 
 use bowser_html::Element as HtmlElement;
 // `TreeSink` is an implementation detail here (only `DomSink` implements
@@ -2954,6 +2956,17 @@ impl Document {
     /// this directly.
     pub fn set_host_focus(&mut self, focused: Option<NodeId>) {
         self.host_focused = focused;
+    }
+
+    /// The host-focused element, if it still belongs to this document's live tree.
+    pub fn host_focus(&self) -> Option<NodeId> {
+        let focused = self.host_focused?;
+        self.element_data(focused)?;
+        let mut cursor = focused;
+        while let Some(parent) = self.parent(cursor) {
+            cursor = parent;
+        }
+        (cursor == self.root()).then_some(focused)
     }
 
     /// Record the show-time focus snapshot for `node`: the

@@ -27,10 +27,26 @@ const EXPECTED: &str = "TESTDRIVER_E2E click=PASS(clicked) send_keys=PASS(down:a
 const UNARMED_MARKER: &str = "TESTDRIVER_UNARMED ";
 const UNARMED_EXPECTED: &str = "TESTDRIVER_UNARMED click=PASS(none) keys=PASS(none)";
 
-/// Marker the action_sequence fixture prints once drag + click +
-/// key-chord + wheel have all reported.
+/// The transport must preserve hit testing, normal focus defaults, both
+/// trusted key phases of a shifted printable key, and the released state.
 const ACTIONS2_MARKER: &str = "TESTDRIVER_ACTIONS2 ";
-const ACTIONS2_EXPECTED: &str = "TESTDRIVER_ACTIONS2 drag=PASS(pointerdown@a,mousedown@a:shift=false,pointerup@b,mouseup@b) click=PASS(pointerdown@a,mousedown@a:shift=false,pointerup@a,mouseup@a,click@a) chord=PASS(keydown@a:Shift,keydown@a:a,pointerdown@a,mousedown@a:shift=true,pointerup@a,mouseup@a,click@a) wheel=PASS(120)";
+const ACTIONS2_EXPECTED: &str = concat!(
+    "TESTDRIVER_ACTIONS2 ",
+    "drag=PASS(body>body|pointerdown@a:shift=false,mousedown@a:shift=false,pointerup@b,mouseup@b,click@body) ",
+    "click=PASS(body>body|pointerdown@a:shift=false,mousedown@a:shift=false,pointerup@a,mouseup@a,click@a) ",
+    "unfocused=PASS(body>body|keydown@body:Shift:shift=true,keydown@body:A:shift=true,",
+    "pointerdown@a:shift=true,mousedown@a:shift=true,keyup@body:A:shift=true,",
+    "pointerup@a,mouseup@a,click@a,keyup@body:Shift:shift=false) ",
+    "focus=PASS(body>key-target|pointerdown@key-target:shift=false,mousedown@key-target:shift=false,",
+    "pointerup@key-target,mouseup@key-target,click@key-target) ",
+    "chord=PASS(key-target>key-target|keydown@key-target:Shift:shift=true,keydown@key-target:A:shift=true,",
+    "pointerdown@key-target:shift=true,mousedown@key-target:shift=true,keyup@key-target:A:shift=true,",
+    "pointerup@key-target,mouseup@key-target,click@key-target,keyup@key-target:Shift:shift=false) ",
+    "after=PASS(key-target>key-target|keydown@key-target:a:shift=false,keyup@key-target:a:shift=false,",
+    "pointerdown@key-target:shift=false,mousedown@key-target:shift=false,",
+    "pointerup@key-target,mouseup@key-target,click@key-target) ",
+    "wheel=PASS(120)"
+);
 
 /// Load `url` headless and capture the child's stdout
 /// until the marker appears or the deadline passes.

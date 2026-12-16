@@ -28,6 +28,15 @@
 
 use crate::NodeId;
 
+/// Modifier keys sampled at the dispatch of a keyboard event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyboardModifiers {
+    pub alt: bool,
+    pub ctrl: bool,
+    pub meta: bool,
+    pub shift: bool,
+}
+
 /// A DOM event object handed to JS listeners during dispatch.
 ///
 /// Mirrors the web `Event` interface's core fields. Constructed by the JS
@@ -51,6 +60,8 @@ pub struct Event {
     /// testdriver automation bridge's key dispatch; see
     /// `bowser_app::testdriver`).
     pub key: Option<String>,
+    /// Per-phase modifier state, surfaced when this event carries a keyboard key.
+    pub keyboard_modifiers: KeyboardModifiers,
     /// Mouse/pointer state (coordinates, buttons, modifiers, and the
     /// pointer-specific fields) for `MouseEvent`/`PointerEvent`
     /// instances. `None` for events that are neither: the JS wrapper
@@ -87,6 +98,7 @@ impl Event {
             cancelable,
             default_prevented: false,
             key: None,
+            keyboard_modifiers: KeyboardModifiers::default(),
             pointer: None,
             snap_targets: None,
             toggle_states: None,
@@ -96,6 +108,12 @@ impl Event {
     /// Attach a keyboard `key` value to this event.
     pub fn with_key(mut self, key: impl Into<String>) -> Self {
         self.key = Some(key.into());
+        self
+    }
+
+    /// Attach a keyboard event's modifier state separately from its key value.
+    pub fn with_keyboard_modifiers(mut self, modifiers: KeyboardModifiers) -> Self {
+        self.keyboard_modifiers = modifiers;
         self
     }
 

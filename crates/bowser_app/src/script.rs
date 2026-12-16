@@ -1076,14 +1076,8 @@ pub struct PageEventDispatch {
 }
 
 /// Modifier-key state carried by one key dispatch (the WebDriver
-/// Actions executor's modifier state machine, see
-/// `crate::testdriver`): the flags are spliced into the dispatched
-/// event's init object, so inline handlers read `event.shiftKey` et
-/// al. directly. (`addEventListener` listeners receive a wrapped
-/// `Event` whose stored shape carries only `key` today — the
-/// bindings have no `KeyboardEvent` wrapper yet, so the flags reach
-/// listeners only through pointer events' `PointerData`; documented
-/// gap, not silent.)
+/// Actions executor), shared by inline handlers and EventTarget listeners.
+/// Both phases see the state sampled at the time of that dispatch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KeyModifiers {
     /// `Shift` held.

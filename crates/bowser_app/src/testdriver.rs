@@ -400,11 +400,9 @@ pub fn split_testdriver_keys(keys: &str) -> Vec<String> {
 // * key: separate `keyDown`/`keyUp` dispatches (the phase-1 paired
 //   halves, split), targeting the executor-focused node (falling back
 //   to `<body>`/the document element). The modifier state machine
-//   holds `Shift`/`Control`/`Alt`/`Meta` across actions and sets the
-//   flags on every subsequent event (fully on pointer events through
-//   `PointerData`; on key events the flags ride the dispatched init
-//   object, so inline handlers see them). `Tab` moves focus through
-//   the sequential focus order.
+//   holds Shift, Control, Alt and Meta across actions and carries the flags
+//   to pointer and keyboard listeners. Tab moves focus through the
+//   sequential focus order.
 // * wheel: a `scroll` action dispatches a `wheel` event at the resolved
 //   point, then performs the default scroll (the scroll-tree chain,
 //   unless prevented).
@@ -413,12 +411,6 @@ pub fn split_testdriver_keys(keys: &str) -> Vec<String> {
 //
 // ## Deliberate gaps (documented, not silent)
 //
-// * Key events carry the modifier flags only as init-object fields:
-//   inline handlers see `event.shiftKey`, but `addEventListener`
-//   listeners get a wrapped `Event` whose stored shape carries `key`
-//   only (no `KeyboardEvent` wrapper exists in the bindings yet).
-//   Pointer events carry the full `PointerData` set, including
-//   modifiers, to all listeners.
 // * `wheel` events have no modifier channel in `Vm::dispatch_wheel`:
 //   the held flags are not visible on `WheelEvent` objects.
 // * Inline `on*` handlers do not run for the pointer/mouse events:
@@ -894,12 +886,7 @@ impl TestDriver {
     /// old node, then `focus`/`focusin` on the new one. Fires nothing
     /// when the focus does not change.
     ///
-    /// GAP (documented, not silent): `document.activeElement` is not
-    /// updated here — the bindings expose no `activeElement`
-    /// accessor or setter at all (no script-visible path exists to
-    /// update cheaply), so page script cannot observe executor
-    /// focus through `activeElement` yet; the `focus`/`blur` event
-    /// stream above is the observable channel.
+    /// The bindings expose the live mirror through document.activeElement.
     fn set_focus(&mut self, tab: &mut Tab, new: Option<NodeId>) {
         let old = self.actions.focused;
         if old == new {
@@ -1329,10 +1316,15 @@ impl TestDriver {
         if raw.is_empty() {
             return Ok(());
         }
-        let key = normalize_action_key(raw);
+        let mut key = normalize_action_key(raw);
         // Modifier state first: a modifier's own `keydown` reports it
         // held, its `keyup` reports it released (browser behavior).
         self.actions.modifiers.set_key(&key, down);
+        // Native Actions expose a held Shift on both phases of an ASCII letter.
+        // Keep action labels and non-ASCII input unchanged; this is not a layout map.
+        if self.actions.modifiers.shift && key.len() == 1 {
+            key.make_ascii_uppercase();
+        }
         // The stored focus is trusted only while the node is still
         // in the document: a node detached since it took focus (a
         // handler removed it, a navigation rebuilt the tree) resets
@@ -1345,6 +1337,9 @@ impl TestDriver {
                 .unwrap_or(false);
             if !attached {
                 self.actions.focused = None;
+                if let Some(installed) = tab.installed_mut() {
+                    installed.document().borrow_mut().set_host_focus(None);
+                }
             }
         }
         let target = Self::key_target(tab, self.actions.focused);

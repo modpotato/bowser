@@ -3,114 +3,121 @@
 <head><meta charset="utf-8"><title>testdriver action_sequence e2e</title></head>
 <body>
 <div id="a" style="position:absolute;left:10px;top:10px;width:80px;height:40px;">A</div>
+<button id="key-target" type="button" style="position:absolute;left:105px;top:10px;width:85px;height:40px;">Keys</button>
 <div id="b" style="position:absolute;left:200px;top:10px;width:80px;height:40px;">B</div>
 <div id="tall" style="height:2000px;">tall</div>
 <script src="/resources/testdriver.js"></script>
 <script>
 (function() {
   "use strict";
-  // Phase 2: exercises test_driver.action_sequence (WebDriver Actions)
-  // through the real upstream testdriver.js, the vendor shim, and the
-  // native bridge into the embedder executor. Same gating as the
-  // phase-1 fixture: wait for load (bridge installed) and for layout
-  // (non-empty getClientRects) before running. Reports one marker
-  // line on the child's stdout; the Rust test asserts on it.
+  // Run real WebDriver Actions through the fixture server's vendor transport.
   window.addEventListener("load", function() {
     var a = document.getElementById("a");
+    var b = document.getElementById("b");
+    var button = document.getElementById("key-target");
     var tries = 0;
     function waitForLayout() {
-      tries++;
-      if (a.getClientRects().length === 0 && tries < 50) {
+      if (a.getClientRects().length === 0 && tries++ < 50) {
         setTimeout(waitForLayout, 100);
         return;
       }
       runTests();
     }
-    function runTests() {
-      var results = [];
-      function report(name, ok, detail) {
-        results.push(name + "=" + (ok ? "PASS" : "FAIL") + (detail ? "(" + detail + ")" : ""));
-        if (results.length === 4) console.log("TESTDRIVER_ACTIONS2 " + results.join(" "));
-      }
-      function fail(name) {
-        return function(e) { report(name, false, "rejected:" + (e && e.message)); };
-      }
 
+    function runTests() {
       var log = [];
-      ["a", "b"].forEach(function(id) {
-        var el = document.getElementById(id);
-        ["pointerdown", "pointerup", "mouseup", "click"].forEach(function(t) {
-          el.addEventListener(t, function() { log.push(t + "@" + id); });
-        });
-        el.addEventListener("mousedown", function(e) {
-          log.push("mousedown@" + id + ":shift=" + e.shiftKey);
+      var results = [];
+      var listeners = ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "keydown", "keyup"];
+      function name(node) {
+        if (node === a) return "a";
+        if (node === b) return "b";
+        if (node === button) return "key-target";
+        return node ? node.tagName.toLowerCase() : "none";
+      }
+      listeners.forEach(function(type) {
+        document.addEventListener(type, function(e) {
+          var row = type + "@" + name(e.target);
+          if (type === "keydown" || type === "keyup") row += ":" + e.key;
+          if (type !== "pointerup" && type !== "mouseup" && type !== "click")
+            row += ":shift=" + e.shiftKey;
+          log.push(row);
         });
       });
-      var b = document.getElementById("b");
-      a.addEventListener("keydown", function(e) { log.push("keydown@a:" + e.key); });
-
-      function mouseSource(actions) {
-        return { type: "pointer", id: "mouse",
-                 parameters: { pointerType: "mouse" }, actions: actions };
+      function mouse(actions) {
+        return {type: "pointer", id: "mouse", parameters: {pointerType: "mouse"}, actions: actions};
       }
-      function delta(from) { return log.slice(from).join(","); }
+      function keys(actions) {
+        return {type: "key", id: "keyboard", actions: actions};
+      }
+      function move(target) {
+        return {type: "pointerMove", duration: 0, origin: target, x: 0, y: 0};
+      }
+      function down() { return {type: "pointerDown", button: 0}; }
+      function up() { return {type: "pointerUp", button: 0}; }
+      function pause() { return {type: "pause", duration: 0}; }
+      function key(type, value) { return {type: type, value: value}; }
+      function press(target, shift) {
+        return "pointerdown@" + target + ":shift=" + shift +
+               ",mousedown@" + target + ":shift=" + shift;
+      }
+      function clickTrace(target, shift) {
+        return press(target, shift) +
+               ",pointerup@" + target + ",mouseup@" + target + ",click@" + target;
+      }
+      function chordActions() {
+        return [
+          keys([key("keyDown", "\uE008"), key("keyDown", "a"), key("keyUp", "a"), key("keyUp", "\uE008")]),
+          mouse([pause(), down(), up(), pause()])
+        ];
+      }
+      function chordTrace(focus, pointer) {
+        return "keydown@" + focus + ":Shift:shift=true,keydown@" + focus + ":A:shift=true," +
+               press(pointer, true) + ",keyup@" + focus + ":A:shift=true,pointerup@" + pointer +
+               ",mouseup@" + pointer + ",click@" + pointer + ",keyup@" + focus + ":Shift:shift=false";
+      }
+      function step(label, stay, actions, expected) {
+        var from = name(document.activeElement);
+        var mark = log.length;
+        return test_driver.action_sequence(actions).then(function() {
+          var to = name(document.activeElement);
+          var got = log.slice(mark).join(",");
+          results.push(label + "=" + (from + ">" + to === stay && got === expected ? "PASS" : "FAIL")
+                       + "(" + from + ">" + to + "|" + got + ")");
+        });
+      }
+      function finish() { console.log("TESTDRIVER_ACTIONS2 " + results.join(" ")); }
 
-      // 1. Drag: press on #a, move to #b, release. Down events land
-      // on #a, up events on #b, and no click fires anywhere.
-      var mark = 0;
-      test_driver.action_sequence([mouseSource([
-        { type: "pointerMove", duration: 0, origin: a, x: 0, y: 0 },
-        { type: "pointerDown", button: 0 },
-        { type: "pointerMove", duration: 0, origin: b, x: 0, y: 0 },
-        { type: "pointerUp", button: 0 }
-      ])]).then(function() {
-        var d = delta(mark);
-        report("drag",
-               d === "pointerdown@a,mousedown@a:shift=false,pointerup@b,mouseup@b", d);
-        mark = log.length;
-        // 2. Plain click on #a: click fires after mouseup, same target.
-        return test_driver.action_sequence([mouseSource([
-          { type: "pointerMove", duration: 0, origin: a, x: 0, y: 0 },
-          { type: "pointerDown", button: 0 },
-          { type: "pointerUp", button: 0 }
-        ])]);
-      }, fail("drag")).then(function() {
-        var d = delta(mark);
-        report("click",
-               d === "pointerdown@a,mousedown@a:shift=false,pointerup@a,mouseup@a,click@a", d);
-        mark = log.length;
-        // 3. Key chord tick-aligned with a pointer press: Shift is
-        // held across ticks, so the mousedown synthesized on tick 1
-        // carries shiftKey, and 'a' keydown targets the focused #a.
-        return test_driver.action_sequence([
-          { type: "key", id: "keyboard", actions: [
-            { type: "keyDown", value: "\uE008" },
-            { type: "keyDown", value: "a" },
-            { type: "keyUp", value: "a" },
-            { type: "keyUp", value: "\uE008" }
-          ]},
-          mouseSource([
-            { type: "pause", duration: 0 },
-            { type: "pointerDown", button: 0 },
-            { type: "pointerUp", button: 0 },
-            { type: "pause", duration: 0 }
-          ])
-        ]);
-      }, fail("click")).then(function() {
-        var d = delta(mark);
-        report("chord",
-               d === "keydown@a:Shift,keydown@a:a,pointerdown@a,mousedown@a:shift=true," +
-                     "pointerup@a,mouseup@a,click@a", d);
-        // 4. Wheel: scroll the viewport by deltaY=120 at (10, 10);
-        // the default scroll moves window.scrollY.
-        return test_driver.action_sequence([
-          { type: "wheel", id: "wheel", actions: [
-            { type: "scroll", x: 10, y: 10, deltaX: 0, deltaY: 120 }
-          ]}
-        ]);
-      }, fail("chord")).then(function() {
-        report("wheel", window.scrollY === 120, String(window.scrollY));
-      }, fail("wheel"));
+      // Clicking either ordinary div must not set keyboard focus. Preserve all
+      // previous pointer/drag/wheel checks rather than replacing them with a key probe.
+      step("drag", "body>body", [mouse([move(a), down(), move(b), up()])],
+           press("a", false) + ",pointerup@b,mouseup@b,click@body").then(function() {
+        return step("click", "body>body", [mouse([move(a), down(), up()])], clickTrace("a", false));
+      }).then(function() {
+        return step("unfocused", "body>body", chordActions(), chordTrace("body", "a"));
+      }).then(function() {
+        // Take actual click focus on a native button rather than faking it on #a.
+        return step("focus", "body>key-target", [mouse([move(button), down(), up()])],
+                    clickTrace("key-target", false));
+      }).then(function() {
+        return step("chord", "key-target>key-target", chordActions(), chordTrace("key-target", "key-target"));
+      }).then(function() {
+        // New actions after both modifier releases must be ordinary again.
+        return step("after", "key-target>key-target", [
+          keys([key("keyDown", "a"), key("keyUp", "a")]),
+          mouse([pause(), pause(), down(), up()])
+        ], "keydown@key-target:a:shift=false,keyup@key-target:a:shift=false," +
+           clickTrace("key-target", false));
+      }).then(function() {
+        return test_driver.action_sequence([{type: "wheel", id: "wheel", actions: [
+          {type: "scroll", x: 10, y: 10, deltaX: 0, deltaY: 120}
+        ]}]);
+      }).then(function() {
+        results.push("wheel=" + (window.scrollY === 120 ? "PASS" : "FAIL") + "(" + window.scrollY + ")");
+        finish();
+      }, function(e) {
+        results.push("action=FAIL(rejected:" + (e && e.message) + ")");
+        finish();
+      });
     }
     waitForLayout();
   });
