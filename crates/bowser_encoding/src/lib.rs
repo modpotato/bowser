@@ -9,8 +9,8 @@
 //! encoding from `<meta>` bytes.
 //!
 //! Encoding (bytes from text) covers UTF-8, the legacy single-byte
-//! encodings, and Big5 — the encodings the URL Standard's encoding
-//! override (query percent-encoding) and form submission can produce.
+//! encodings, Big5, and x-user-defined. These encoders support
+//! URL query percent-encoding and form submission.
 //! Multi-byte CJK encodings (GB18030, Shift_JIS, EUC-JP, EUC-KR) decode
 //! only for now; [`encode`] returns `None` for them.
 

@@ -1,10 +1,8 @@
 //! Encoder implementations per the WHATWG Encoding Standard.
 //!
-//! Only encodings with a spec-defined encoder are supported here: UTF-8,
-//! the legacy single-byte encodings, and Big5. The remaining encodings
-//! (GB18030, Shift_JIS, EUC-JP, EUC-KR, UTF-16BE/LE, ISO-2022-JP,
-//! replacement, x-user-defined) have no encoder in this crate yet;
-//! [`encode`] returns `None` for them and the caller falls back to UTF-8
+//! This crate supports UTF-8, the legacy single-byte encodings, Big5,
+//! and x-user-defined. For other encodings, [`encode`] returns `None`
+//! and the caller falls back to UTF-8
 //! (the URL Standard's behavior when no encoding override applies).
 
 use std::sync::OnceLock;
@@ -42,6 +40,16 @@ pub fn encode_into(input: &str, encoding: Encoding, out: &mut Vec<u8>) -> bool {
     match encoding {
         Encoding::Utf8 => {
             out.extend_from_slice(input.as_bytes());
+            true
+        }
+        Encoding::XUserDefined => {
+            for ch in input.chars() {
+                match ch as u32 {
+                    0..=0x7F => out.push(ch as u8),
+                    cp @ 0xF780..=0xF7FF => out.push((cp - 0xF700) as u8),
+                    cp => push_ncr(out, cp),
+                }
+            }
             true
         }
         _ => {
@@ -200,6 +208,38 @@ mod tests {
     #[test]
     fn utf8_is_identity() {
         assert_eq!(encode("aéb", Encoding::Utf8).unwrap(), "aéb".as_bytes());
+    }
+
+    #[test]
+    fn x_user_defined_roundtrips_every_byte() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        let (input, had_errors) = crate::decode_with(&bytes, Encoding::XUserDefined).unwrap();
+        assert!(!had_errors);
+        assert_eq!(encode(&input, Encoding::XUserDefined).unwrap(), bytes);
+    }
+
+    #[test]
+    fn x_user_defined_boundaries() {
+        let input = "\0\x7F\u{80}\u{F77F}\u{F780}\u{F7FF}\u{F800}";
+        assert_eq!(
+            encode(input, Encoding::XUserDefined).unwrap(),
+            b"\0\x7F%26%23128%3B%26%2363359%3B\x80\xFF%26%2363488%3B"
+        );
+    }
+
+    #[test]
+    fn x_user_defined_mixed_unrepresentable() {
+        assert_eq!(
+            encode("aé\u{F781}\u{1F600}z", Encoding::XUserDefined).unwrap(),
+            b"a%26%23233%3B\x81%26%23128512%3Bz"
+        );
+    }
+
+    #[test]
+    fn x_user_defined_appends() {
+        let mut out = b"prefix".to_vec();
+        assert!(encode_into("a\u{F780}", Encoding::XUserDefined, &mut out));
+        assert_eq!(out, b"prefixa\x80");
     }
 
     #[test]
