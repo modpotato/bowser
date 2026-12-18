@@ -16,14 +16,11 @@
 //!   `setHost`, `setHostname`, `setPort`, `setPathname`, `setSearch`,
 //!   `setHash`. Plain assignment (`url.pathname = "/x"`) does **not**
 //!   re-parse: it is silently ignored in sloppy mode and throws a
-//!   `TypeError` in strict mode (the property is non-writable). When the
-//!   VM learns accessors these become real getters/setters.
+//!   `TypeError` in strict mode (the property is non-writable).
 //! * **`new.target` is invisible without a VM.** `URL()` and `new URL()`
-//!   behave identically (the spec throws for the call form). Instance
-//!   prototypes chain to `URL.prototype` / `URLSearchParams.prototype`
-//!   only when constructed through the VM, via
-//!   [`active_new_target`](crate::vm::active_new_target) (the RegExp
-//!   worker's precedent).
+//!   behave identically (the spec throws for the call form). Constructors
+//!   use [`active_new_target`](crate::vm::active_new_target) for custom
+//!   prototypes. Linked params always use the realm's `URLSearchParams.prototype`.
 //! * **Document-base fallback.** `new URL(relative)` with no explicit base
 //!   resolves against the document base URL baked into the `URL`
 //!   constructor at install time (the spec's "API base URL"). Without a
@@ -55,12 +52,12 @@
 
 use std::collections::HashMap;
 
-use bowser_url::{Url, base64_decode, base64_encode, parse};
+use bowser_url::{Url, UrlSearchParams, base64_decode, base64_encode, parse};
 
 use crate::bindings::with_temp_root;
 use crate::builtin_object_array::call_function;
 use crate::gc::{AllocError, Gc, Heap};
-use crate::value::{NativeError, NativeFn, Object, ObjectKind, Property, Value};
+use crate::value::{NativeError, NativeFn, Object, ObjectKind, Property, Str, Value};
 use crate::wtf8::Wtf8;
 
 // ---------------------------------------------------------------------------
@@ -72,7 +69,7 @@ const URL_KEY: &str = "\u{0}bowser:url";
 /// Document base URL (serialized), baked onto the `URL` constructor by
 /// [`install_url`] for the one-argument relative-URL form.
 const URL_BASE_KEY: &str = "\u{0}bowser:url_base";
-/// Query string without the leading `?`, on every `URLSearchParams`.
+/// Form-encoded pairs, independent of the URL's original query spelling.
 const PARAMS_KEY: &str = "\u{0}bowser:params";
 /// Back-link to the owning `URL` object, or `undefined` for standalone
 /// `URLSearchParams`. Enables the live `searchParams` link both ways.
@@ -166,6 +163,7 @@ pub fn install_url(
         })?;
         def(heap, usp_ctor, "prototype", Value::Object(usp_proto))?;
         def(heap, global, "URLSearchParams", Value::Object(usp_ctor))?;
+        heap.url_search_params_prototype = Some(usp_proto);
         Ok::<(), crate::bindings::ApiError>(())
     })?;
 
@@ -289,24 +287,40 @@ fn make_url(heap: &mut Heap, url: &Url) -> Result<Value, NativeError> {
     {
         heap.set_prototype(obj, p.value);
     }
-    let params = make_params(heap, url.query().unwrap_or_default(), Value::Object(obj))?;
-    heap.define_property_str(
-        obj,
-        "searchParams",
-        Property {
-            value: Value::Object(params),
-            writable: false,
-            enumerable: false,
-            configurable: true,
-        },
-    )?;
-    sync_url(heap, obj, url)?;
-    Ok(Value::Object(obj))
+    with_temp_root(heap, Value::Object(obj), |heap| {
+        let params = make_params(heap, Value::Object(obj))?;
+        heap.define_property_str(
+            obj,
+            "searchParams",
+            Property {
+                value: Value::Object(params),
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        )?;
+        sync_url(heap, obj, url)?;
+        Ok(Value::Object(obj))
+    })
 }
 
 /// Rewrite the hidden href and every synced component property from
 /// `url`, and refresh the linked `searchParams`.
 fn sync_url(heap: &mut Heap, obj: Gc<Object>, url: &Url) -> Result<(), NativeError> {
+    sync_url_components(heap, obj, url)?;
+    if let Some(p) = heap.get_property(obj, Wtf8::from_str("searchParams"))
+        && let Value::Object(po) = p.value
+    {
+        // The URL parser already consumed the delimiter. Any further
+        // question mark belongs to the first name.
+        let params = url.search_params();
+        set_params_query(heap, po, &params.serialize(), params.len())?;
+    }
+    Ok(())
+}
+
+/// Updating a URL from its params does not need to rebuild the same list.
+fn sync_url_components(heap: &mut Heap, obj: Gc<Object>, url: &Url) -> Result<(), NativeError> {
     let href = url.serialize();
     let href_val = str_val(heap, &href)?;
     def(heap, obj, URL_KEY, href_val)?;
@@ -340,11 +354,6 @@ fn sync_url(heap: &mut Heap, obj: Gc<Object>, url: &Url) -> Result<(), NativeErr
         &url.fragment().map(|f| format!("#{f}")).unwrap_or_default(),
     )?;
     set_synced(heap, obj, "origin", &origin_string(url))?;
-    if let Some(p) = heap.get_property(obj, Wtf8::from_str("searchParams"))
-        && let Value::Object(po) = p.value
-    {
-        set_params_query(heap, po, url.query().unwrap_or_default())?;
-    }
     Ok(())
 }
 
@@ -472,84 +481,34 @@ fn url_set_hash(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, N
 // URLSearchParams
 // ---------------------------------------------------------------------------
 
-/// application/x-www-form-urlencoded parsing: split on `&` (empty
-/// sequences skipped), split each on the first `=`, `+` decodes to space,
-/// then percent-decode and UTF-8 decode lossy.
-fn parse_pairs(query: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for seq in query.split('&') {
-        if seq.is_empty() {
-            continue;
-        }
-        let (n, v) = match seq.find('=') {
-            Some(i) => (&seq[..i], &seq[i + 1..]),
-            None => (seq, ""),
-        };
-        out.push((urldecode(n), urldecode(v)));
-    }
-    out
-}
-
-fn urldecode(s: &str) -> String {
-    let plus = s.replace('+', " ");
-    let bytes = bowser_url::percent_decode(&plus);
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
-/// application/x-www-form-urlencoded serialization: alphanumerics and
-/// `* - . _` survive, space becomes `+`, everything else is uppercase
-/// `%XX` over the UTF-8 bytes.
-fn urlencode(s: &str) -> String {
-    let mut out = String::new();
-    for &b in s.as_bytes() {
-        match b {
-            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'*' | b'-' | b'.' | b'_' => {
-                out.push(b as char);
-            }
-            b' ' => out.push('+'),
-            _ => {
-                out.push('%');
-                out.push_str(&format!("{b:02X}"));
-            }
-        }
-    }
-    out
-}
-
-fn serialize_pairs(pairs: &[(String, String)]) -> String {
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", urlencode(k), urlencode(v)))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-/// Build a `URLSearchParams` holding `query`, optionally back-linked to
-/// its owning `URL` object.
-fn make_params(heap: &mut Heap, query: &str, url_link: Value) -> Result<Gc<Object>, NativeError> {
+/// Allocate the wrapper and link it to its owner. The caller initializes
+/// its query from either the URL or the standalone constructor input.
+fn make_params(heap: &mut Heap, url_link: Value) -> Result<Gc<Object>, NativeError> {
     let obj = heap.alloc_object(Object::new(ObjectKind::Ordinary))?;
-    if let Some(Value::Object(ctor)) = crate::vm::active_new_target()
+    // During new URL(...) the active new.target belongs to the URL itself.
+    // Only a standalone construction can supply a custom params prototype.
+    if url_link.is_undefined()
+        && let Some(Value::Object(ctor)) = crate::vm::active_new_target()
         && let Some(p) = heap.get_property(ctor, Wtf8::from_str("prototype"))
         && matches!(p.value, Value::Object(_))
     {
         heap.set_prototype(obj, p.value);
+    } else if let Some(proto) = heap.url_search_params_prototype {
+        heap.set_prototype(obj, Value::Object(proto));
     }
-    let query_val = str_val(heap, query)?;
-    def(heap, obj, PARAMS_KEY, query_val)?;
     def(heap, obj, URL_LINK_KEY, url_link)?;
-    set_size(heap, obj, parse_pairs(query).len())?;
     Ok(obj)
 }
 
 /// Overwrite the query and synced `size` without touching the URL link.
-fn set_params_query(heap: &mut Heap, obj: Gc<Object>, query: &str) -> Result<(), NativeError> {
+fn set_params_query(
+    heap: &mut Heap,
+    obj: Gc<Object>,
+    query: &str,
+    n: usize,
+) -> Result<(), NativeError> {
     let query_val = str_val(heap, query)?;
     def(heap, obj, PARAMS_KEY, query_val)?;
-    set_size(heap, obj, parse_pairs(query).len())?;
-    Ok(())
-}
-
-fn set_size(heap: &mut Heap, obj: Gc<Object>, n: usize) -> Result<(), NativeError> {
     heap.define_property_str(
         obj,
         "size",
@@ -568,10 +527,10 @@ fn set_size(heap: &mut Heap, obj: Gc<Object>, n: usize) -> Result<(), NativeErro
 fn params_updated(
     heap: &mut Heap,
     obj: Gc<Object>,
-    pairs: &[(String, String)],
+    pairs: &UrlSearchParams,
 ) -> Result<(), NativeError> {
-    let query = serialize_pairs(pairs);
-    set_params_query(heap, obj, &query)?;
+    let query = pairs.serialize();
+    set_params_query(heap, obj, &query, pairs.len())?;
     if let Some(p) = heap.get_property(obj, Wtf8::from_str(URL_LINK_KEY))
         && let Value::Object(uo) = p.value
         && let Some(hp) = heap.get_property(uo, Wtf8::from_str(URL_KEY))
@@ -581,63 +540,70 @@ fn params_updated(
         let href = hs.as_wtf8().as_utf8().unwrap_or("").to_owned();
         if let Ok(mut url) = parse(&href, None) {
             url.set_search(&query);
-            // Re-syncs the URL's components and the params' own query
-            // (same value); never recurses back here.
-            sync_url(heap, uo, &url)?;
+            sync_url_components(heap, uo, &url)?;
         }
     }
     Ok(())
 }
 
 /// The query string behind a `URLSearchParams` receiver.
-fn this_params(heap: &Heap, this: Value, op: &str) -> Result<(Gc<Object>, String), NativeError> {
+fn params_string(heap: &Heap, this: Value) -> Option<(Gc<Object>, Str)> {
     let Value::Object(o) = this else {
-        return Err(type_err(format!("{op}: invalid receiver")));
+        return None;
     };
-    match heap.get_property(o, Wtf8::from_str(PARAMS_KEY)) {
-        Some(p) => match p.value {
-            // Query strings feed the url crate: lossy at the boundary.
-            Value::Str(s) => Ok((o, s.as_wtf8().to_string())),
-            _ => Err(type_err(format!("{op}: invalid receiver"))),
-        },
-        None => Err(type_err(format!("{op}: invalid receiver"))),
+    match heap.get_property(o, Wtf8::from_str(PARAMS_KEY))?.value {
+        Value::Str(s) => Some((o, s)),
+        _ => None,
     }
+}
+
+fn stored_pairs(query: Str) -> UrlSearchParams {
+    // Form serialization always escapes a leading question mark as %3F.
+    UrlSearchParams::parse(query.as_wtf8().as_utf8().unwrap_or_default())
+}
+
+fn this_params(
+    heap: &Heap,
+    this: Value,
+    op: &str,
+) -> Result<(Gc<Object>, UrlSearchParams), NativeError> {
+    let (obj, query) =
+        params_string(heap, this).ok_or_else(|| type_err(format!("{op}: invalid receiver")))?;
+    Ok((obj, stored_pairs(query)))
 }
 
 fn params_constructor(heap: &mut Heap, _this: Value, args: &[Value]) -> Result<Value, NativeError> {
     let init = args.first().copied().unwrap_or(Value::Undefined);
-    let query = params_init(heap, init)?;
-    Ok(Value::Object(make_params(heap, &query, Value::Undefined)?))
+    let params = params_init(heap, init)?;
+    let obj = make_params(heap, Value::Undefined)?;
+    with_temp_root(heap, Value::Object(obj), |heap| {
+        set_params_query(heap, obj, &params.serialize(), params.len())?;
+        Ok(Value::Object(obj))
+    })
 }
 
 /// Normalize constructor `init`: query string (leading `?` stripped), a
 /// copy of another `URLSearchParams`, a sequence of pairs (array-likes
 /// only), or a record of own enumerable string-keyed properties.
-fn params_init(heap: &Heap, init: Value) -> Result<String, NativeError> {
+fn params_init(heap: &Heap, init: Value) -> Result<UrlSearchParams, NativeError> {
     match init {
-        Value::Undefined | Value::Null => Ok(String::new()),
+        Value::Undefined | Value::Null => Ok(UrlSearchParams::new()),
         Value::Object(o) => {
-            // Copy from another URLSearchParams (avoids re-encoding).
-            if let Some(p) = heap.get_property(o, Wtf8::from_str(PARAMS_KEY))
-                && let Value::Str(s) = p.value
-            {
-                return Ok(s.as_wtf8().to_string());
+            // Copy from another URLSearchParams.
+            if let Some((_, query)) = params_string(heap, init) {
+                return Ok(stored_pairs(query));
             }
             if heap.get_property(o, Wtf8::from_str("length")).is_some() {
                 return init_sequence(heap, o);
             }
             init_record(heap, o)
         }
-        _ => {
-            let s = to_js_string(heap, init)?;
-            let s = s.strip_prefix('?').unwrap_or(&s);
-            Ok(serialize_pairs(&parse_pairs(s)))
-        }
+        _ => Ok(UrlSearchParams::parse(&to_js_string(heap, init)?)),
     }
 }
 
 /// Sequence form: an array-like of array-like `[name, value]` pairs.
-fn init_sequence(heap: &Heap, o: Gc<Object>) -> Result<String, NativeError> {
+fn init_sequence(heap: &Heap, o: Gc<Object>) -> Result<UrlSearchParams, NativeError> {
     let n = match heap.get_property(o, Wtf8::from_str("length")) {
         Some(p) => match p.value {
             Value::Int(i) => i.max(0) as usize,
@@ -646,7 +612,7 @@ fn init_sequence(heap: &Heap, o: Gc<Object>) -> Result<String, NativeError> {
         },
         None => return Err(type_err("URLSearchParams: sequence length is not a number")),
     };
-    let mut pairs = Vec::with_capacity(n);
+    let mut pairs = UrlSearchParams::new();
     for i in 0..n {
         let entry = match heap.get_property(o, Wtf8::from_str(&i.to_string())) {
             Some(p) => p.value,
@@ -677,24 +643,24 @@ fn init_sequence(heap: &Heap, o: Gc<Object>) -> Result<String, NativeError> {
                 )));
             }
         };
-        pairs.push((name, value));
+        pairs.append(&name, &value);
     }
-    Ok(serialize_pairs(&pairs))
+    Ok(pairs)
 }
 
 /// Record form: own enumerable string-keyed properties, skipping hidden
 /// `"\u{0}…"` keys.
-fn init_record(heap: &Heap, o: Gc<Object>) -> Result<String, NativeError> {
-    let mut pairs = Vec::new();
+fn init_record(heap: &Heap, o: Gc<Object>) -> Result<UrlSearchParams, NativeError> {
+    let mut pairs = UrlSearchParams::new();
     for (k, prop) in heap.get(o).properties.clone() {
         let name = k.as_wtf8();
         if name.starts_with(Wtf8::from_str("\0")) || !prop.enumerable {
             continue;
         }
         // Query strings feed the url crate (`&str`): lossy at the boundary.
-        pairs.push((name.to_string(), to_js_string(heap, prop.value)?));
+        pairs.append(&name.to_string(), &to_js_string(heap, prop.value)?);
     }
-    Ok(serialize_pairs(&pairs))
+    Ok(pairs)
 }
 
 fn required_string(
@@ -710,60 +676,60 @@ fn required_string(
 }
 
 fn params_append(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
-    let (obj, query) = this_params(heap, this, "append")?;
+    let (obj, mut pairs) = this_params(heap, this, "append")?;
     let name = required_string(heap, args, 0, "append")?;
     let value = required_string(heap, args, 1, "append")?;
-    let mut pairs = parse_pairs(&query);
-    pairs.push((name, value));
+    pairs.append(&name, &value);
     params_updated(heap, obj, &pairs)?;
     Ok(Value::Undefined)
 }
 
 fn params_delete(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
-    let (obj, query) = this_params(heap, this, "delete")?;
+    let (obj, mut pairs) = this_params(heap, this, "delete")?;
     let name = required_string(heap, args, 0, "delete")?;
     let value = match args.get(1) {
         Some(v) if !v.is_undefined() => Some(to_js_string(heap, *v)?),
         _ => None,
     };
-    let mut pairs = parse_pairs(&query);
-    pairs.retain(|(k, v)| !(k == &name && value.as_ref().is_none_or(|x| x == v)));
+    if let Some(value) = value {
+        pairs.delete_value(&name, &value);
+    } else {
+        pairs.delete(&name);
+    }
     params_updated(heap, obj, &pairs)?;
     Ok(Value::Undefined)
 }
 
 fn params_get(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
-    let (_, query) = this_params(heap, this, "get")?;
+    let (_, pairs) = this_params(heap, this, "get")?;
     let name = required_string(heap, args, 0, "get")?;
-    for (k, v) in parse_pairs(&query) {
-        if k == name {
-            return Ok(str_val(heap, &v)?);
-        }
+    match pairs.get(&name) {
+        Some(v) => Ok(str_val(heap, v)?),
+        None => Ok(Value::Null),
     }
-    Ok(Value::Null)
 }
 
 fn params_get_all(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
-    let (_, query) = this_params(heap, this, "getAll")?;
+    let (_, pairs) = this_params(heap, this, "getAll")?;
     let name = required_string(heap, args, 0, "getAll")?;
     let mut items = Vec::new();
-    for (k, v) in parse_pairs(&query) {
+    for (k, v) in pairs.iter() {
         if k == name {
-            items.push(str_val(heap, &v)?);
+            items.push(str_val(heap, v)?);
         }
     }
     str_array(heap, &items)
 }
 
 fn params_has(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
-    let (_, query) = this_params(heap, this, "has")?;
+    let (_, pairs) = this_params(heap, this, "has")?;
     let name = required_string(heap, args, 0, "has")?;
     let value = match args.get(1) {
         Some(v) if !v.is_undefined() => Some(to_js_string(heap, *v)?),
         _ => None,
     };
-    for (k, v) in parse_pairs(&query) {
-        if k == name && value.as_ref().is_none_or(|x| x == &v) {
+    for (k, v) in pairs.iter() {
+        if k == name && value.as_ref().is_none_or(|x| x == v) {
             return Ok(Value::Bool(true));
         }
     }
@@ -771,39 +737,37 @@ fn params_has(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, Nat
 }
 
 fn params_set(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
-    let (obj, query) = this_params(heap, this, "set")?;
+    let (obj, mut pairs) = this_params(heap, this, "set")?;
     let name = required_string(heap, args, 0, "set")?;
     let value = required_string(heap, args, 1, "set")?;
-    let mut pairs = parse_pairs(&query);
-    pairs.retain(|(k, _)| k != &name);
-    pairs.push((name, value));
+    pairs.set(&name, &value);
     params_updated(heap, obj, &pairs)?;
     Ok(Value::Undefined)
 }
 
 fn params_sort(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
-    let (obj, query) = this_params(heap, this, "sort")?;
-    let mut pairs = parse_pairs(&query);
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let (obj, mut pairs) = this_params(heap, this, "sort")?;
+    pairs.sort();
     params_updated(heap, obj, &pairs)?;
     Ok(Value::Undefined)
 }
 
 fn params_to_string(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
-    let (_, query) = this_params(heap, this, "toString")?;
-    Ok(str_val(heap, &query)?)
+    let (_, query) =
+        params_string(heap, this).ok_or_else(|| type_err("toString: invalid receiver"))?;
+    Ok(Value::Str(query))
 }
 
 fn params_for_each(heap: &mut Heap, this: Value, args: &[Value]) -> Result<Value, NativeError> {
-    let (obj, query) = this_params(heap, this, "forEach")?;
+    let (obj, pairs) = this_params(heap, this, "forEach")?;
     let cb = match args.first() {
         Some(v) => *v,
         None => return Err(type_err("forEach: 1 argument required")),
     };
     let this_arg = args.get(1).copied().unwrap_or(Value::Undefined);
-    for (k, v) in parse_pairs(&query) {
-        let kv = str_val(heap, &k)?;
-        let vv = str_val(heap, &v)?;
+    for (k, v) in pairs.iter() {
+        let kv = str_val(heap, k)?;
+        let vv = str_val(heap, v)?;
         call_function(heap, cb, this_arg, &[vv, kv, Value::Object(obj)])?;
     }
     Ok(Value::Undefined)
@@ -821,28 +785,28 @@ fn str_array(heap: &mut Heap, items: &[Value]) -> Result<Value, NativeError> {
 }
 
 fn params_keys(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
-    let (_, query) = this_params(heap, this, "keys")?;
+    let (_, pairs) = this_params(heap, this, "keys")?;
     let mut items = Vec::new();
-    for (k, _) in parse_pairs(&query) {
-        items.push(str_val(heap, &k)?);
+    for (k, _) in pairs.iter() {
+        items.push(str_val(heap, k)?);
     }
     str_array(heap, &items)
 }
 
 fn params_values(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
-    let (_, query) = this_params(heap, this, "values")?;
+    let (_, pairs) = this_params(heap, this, "values")?;
     let mut items = Vec::new();
-    for (_, v) in parse_pairs(&query) {
-        items.push(str_val(heap, &v)?);
+    for (_, v) in pairs.iter() {
+        items.push(str_val(heap, v)?);
     }
     str_array(heap, &items)
 }
 
 fn params_entries(heap: &mut Heap, this: Value, _args: &[Value]) -> Result<Value, NativeError> {
-    let (_, query) = this_params(heap, this, "entries")?;
+    let (_, pairs) = this_params(heap, this, "entries")?;
     let mut items = Vec::new();
-    for (k, v) in parse_pairs(&query) {
-        let pair = [str_val(heap, &k)?, str_val(heap, &v)?];
+    for (k, v) in pairs.iter() {
+        let pair = [str_val(heap, k)?, str_val(heap, v)?];
         items.push(str_array(heap, &pair)?);
     }
     str_array(heap, &items)
@@ -1636,6 +1600,24 @@ mod tests {
                 ("b".to_string(), "2".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn linked_params_keep_their_prototype_after_global_replacement() {
+        let (mut heap, global) = setup();
+        let base = heap.protect(Value::Object(global));
+        let original = proto(&heap, global, "URLSearchParams");
+        def(&mut heap, global, "URLSearchParams", Value::Undefined).unwrap();
+        heap.collect();
+
+        let input = arg(&mut heap, "https://example.test/?tag=rust");
+        let url = new_url(&mut heap, global, &[input]);
+        let Value::Object(params) = prop(&heap, url, "searchParams") else {
+            panic!("missing searchParams");
+        };
+        assert_eq!(heap.get(params).prototype, Value::Object(original));
+        assert!(matches!(prop(&heap, original, "get"), Value::Object(_)));
+        heap.release_temp(base);
     }
 
     #[test]

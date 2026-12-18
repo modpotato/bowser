@@ -1483,6 +1483,9 @@ pub struct Heap {
     pub symbol_prototype: Option<Gc<Object>>,
     /// Intrinsics installed by the builtins workers; traced as roots.
     pub boolean_prototype: Option<Gc<Object>>,
+    /// Page realm's URLSearchParams prototype, used by URL.searchParams
+    /// even when script replaces the global constructor.
+    pub(crate) url_search_params_prototype: Option<Gc<Object>>,
     /// Intrinsics installed by the builtins workers; traced as roots.
     /// `%ArrayBuffer.prototype%`; backing stores link to it.
     pub arraybuffer_prototype: Option<Gc<Object>>,
@@ -1629,6 +1632,7 @@ impl Default for Heap {
             weakset_prototype: None,
             symbol_prototype: None,
             boolean_prototype: None,
+            url_search_params_prototype: None,
             arraybuffer_prototype: None,
             arraybuffer_ctor: None,
             native_ctors: HashSet::new(),
@@ -2257,6 +2261,9 @@ impl Heap {
             tracer.mark_object(g);
         }
         if let Some(g) = self.boolean_prototype {
+            tracer.mark_object(g);
+        }
+        if let Some(g) = self.url_search_params_prototype {
             tracer.mark_object(g);
         }
         if let Some(g) = self.arraybuffer_prototype {

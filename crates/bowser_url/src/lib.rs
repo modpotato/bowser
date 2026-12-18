@@ -892,6 +892,11 @@ impl UrlSearchParams {
         self.params.retain(|(n, _)| n.as_str() != name);
     }
 
+    /// Remove all pairs matching both arguments of `URLSearchParams.delete(name, value)`.
+    pub fn delete_value(&mut self, name: &str, value: &str) {
+        self.params.retain(|(n, v)| n != name || v != value);
+    }
+
     /// The value of the first pair named `name`, if any.
     pub fn get(&self, name: &str) -> Option<&str> {
         self.params
@@ -3201,6 +3206,10 @@ mod search_params_tests {
         // append() keeps duplicates in order.
         p.append("b", "5");
         assert_eq!(p.get_all("b"), vec!["3", "5"]);
+        p.append("b", "3");
+        p.append("d", "3");
+        p.delete_value("b", "3");
+        assert_eq!(p.serialize(), "c=4&b=5&d=3");
 
         let empty = UrlSearchParams::new();
         assert!(empty.is_empty());
