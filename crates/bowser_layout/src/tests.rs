@@ -445,6 +445,39 @@ fn display_none_skips_subtree() {
 }
 
 #[test]
+fn hidden_panel_reflows_when_revealed() {
+    let (mut doc, _) = bowser_dom::Document::parse_html(
+        b"<!doctype html><div id=panel hidden><div id=content></div></div><div id=next></div>",
+    );
+    let panel = doc.get_element_by_id("panel").unwrap();
+    let content = doc.get_element_by_id("content").unwrap();
+    let next = doc.get_element_by_id("next").unwrap();
+    let css = bowser_css::parse_stylesheet("#content { height: 32px; }");
+
+    let before = layout(&doc, &[&css], VP, &FixedFontMetrics);
+    assert!(find_box(&before, panel).is_none());
+    assert!(find_box(&before, content).is_none());
+    let start = find_box(&before, next).unwrap().rect.y;
+
+    doc.remove_attribute(panel, "hidden");
+    let after = layout(&doc, &[&css], VP, &FixedFontMetrics);
+    assert!(find_box(&after, content).is_some());
+    assert!(approx(find_box(&after, next).unwrap().rect.y - start, 32.0));
+}
+
+#[test]
+fn hidden_attribute_respects_author_display_and_until_found() {
+    let l = layout_html(
+        r#"<div hidden="false"></div><div hidden class="shown"></div><div hidden="Until-Found"></div>"#,
+        "div { height: 10px; } .shown { display: block; height: 20px; }",
+    );
+    let children = &body(&l).children;
+    assert_eq!(children.len(), 2);
+    assert!(approx(children[0].rect.h, 20.0));
+    assert!(approx(children[1].rect.h, 10.0));
+}
+
+#[test]
 fn anonymous_blocks_wrap_mixed_content() {
     let l = layout_html(
         r#"<div class="a">hello <span>world</span><p>para</p></div>"#,

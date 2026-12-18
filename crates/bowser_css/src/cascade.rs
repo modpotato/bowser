@@ -469,6 +469,8 @@ p { margin: 1em 0; }
 ul, ol { padding-left: 40px; }
 span, a, b, i, em, strong, code { display: inline; }
 head, script, style, title, meta, link { display: none; }
+/* The hidden-until-found state keeps its own layout box. */
+[hidden]:not([hidden="until-found" i]) { display: none; }
 img { display: inline-block; }
 button, input, select, textarea { display: inline-block; }
 pre { white-space: pre; }
