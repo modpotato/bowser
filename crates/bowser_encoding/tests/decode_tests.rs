@@ -4,7 +4,9 @@
 //! and `iconv`; UTF-8 edge cases follow the spec's "Best Practices for Using
 //! U+FFFD" (maximal subparts).
 
-use bowser_encoding::{Encoding, decode, decode_with, output_encoding};
+use bowser_encoding::{
+    Encoding, decode, decode_utf16_chunk, decode_utf16_chunk_fatal, decode_with, output_encoding,
+};
 
 fn dec(bytes: &[u8], enc: Encoding) -> (String, bool) {
     decode_with(bytes, enc).expect("supported encoding")
@@ -186,6 +188,76 @@ fn utf16_decode() {
     assert_eq!(txt(b"\x3d\xd8", Encoding::Utf16Le), "\u{FFFD}");
     assert!(!dec(b"\x41\x00", Encoding::Utf16Le).1);
     assert!(dec(b"\x00\xde", Encoding::Utf16Le).1);
+}
+
+#[test]
+fn utf16_byte_at_a_time_retains_only_incomplete_input() {
+    for big_endian in [false, true] {
+        let mut pending = Vec::new();
+        let mut text = String::new();
+        for unit in "A😀B".encode_utf16() {
+            let bytes = if big_endian {
+                unit.to_be_bytes()
+            } else {
+                unit.to_le_bytes()
+            };
+            for byte in bytes {
+                pending.push(byte);
+                let (errors, tail) = decode_utf16_chunk(&pending, big_endian, &mut text);
+                assert!(!errors);
+                assert!(tail.len() <= 3);
+                pending = tail.to_vec();
+            }
+        }
+        assert!(pending.is_empty());
+        assert_eq!(text, "A😀B");
+    }
+}
+
+#[test]
+fn utf16_fatal_stops_after_each_malformed_surrogate() {
+    for big_endian in [false, true] {
+        let mut bytes: Vec<_> = [0x41u16, 0xD800, 0x42, 0xDC00, 0x43]
+            .into_iter()
+            .flat_map(|u| {
+                if big_endian {
+                    u.to_be_bytes()
+                } else {
+                    u.to_le_bytes()
+                }
+            })
+            .collect();
+        bytes.push(0x12);
+        let mut text = String::new();
+        let unread = decode_utf16_chunk_fatal(&bytes, big_endian, &mut text).unwrap_err();
+        assert_eq!(text, "A");
+        assert_eq!(unread, &bytes[4..]);
+        let unread = decode_utf16_chunk_fatal(unread, big_endian, &mut text).unwrap_err();
+        assert_eq!(text, "AB");
+        assert_eq!(unread, &bytes[8..]);
+        let tail = decode_utf16_chunk_fatal(unread, big_endian, &mut text).unwrap();
+        assert_eq!(text, "ABC");
+        assert_eq!(tail, &[0x12]);
+    }
+}
+
+#[test]
+fn utf16_incomplete_scalar_is_one_eof_error() {
+    for (enc, pair) in [
+        (Encoding::Utf16Le, [0x3d, 0xd8, 0x00, 0xde]),
+        (Encoding::Utf16Be, [0xd8, 0x3d, 0xde, 0x00]),
+    ] {
+        for n in 1..4 {
+            assert_eq!(
+                dec(&pair[..n], enc),
+                ("\u{FFFD}".into(), true),
+                "{enc:?} {n}"
+            );
+        }
+        // A complete unpaired low surrogate and a partial unit are two errors.
+        let bad = [pair[2], pair[3], pair[0]];
+        assert_eq!(dec(&bad, enc), ("\u{FFFD}\u{FFFD}".into(), true));
+    }
 }
 
 #[test]

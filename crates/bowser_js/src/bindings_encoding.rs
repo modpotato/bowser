@@ -36,7 +36,9 @@
 //! * **The `replacement` label** throws `RangeError` from the `TextDecoder`
 //!   constructor, per spec (it is not a usable decode encoding).
 
-use bowser_encoding::{Encoding, decode_with, encoding_from_label};
+use bowser_encoding::{
+    Encoding, decode_utf16_chunk, decode_utf16_chunk_fatal, decode_with, encoding_from_label,
+};
 
 use crate::bindings::with_temp_root;
 use crate::builtin_reflect_proxy::{is_data_view_obj, is_typed_array_view};
@@ -60,15 +62,11 @@ const DECODER_FATAL_KEY: &str = "\u{0}bowser:decoder:fatal";
 /// `ignoreBOM` flag (`bool`) on every `TextDecoder` instance.
 const DECODER_IGNORE_BOM_KEY: &str = "\u{0}bowser:decoder:ignore_bom";
 /// Streaming input queue: a `Uint8Array` view over the buffered bytes.
-/// Absent (or empty) when nothing is buffered.
+/// Absent or undefined when nothing is buffered.
 const DECODER_PENDING_KEY: &str = "\u{0}bowser:decoder:pending";
 /// `TextDecoder` "BOM seen" flag (`bool`): set once the first scalar value
 /// is serialized. A leading U+FEFF is stripped only while it is unset.
 const DECODER_BOM_SEEN_KEY: &str = "\u{0}bowser:decoder:bom_seen";
-/// `TextDecoder` "do not flush" flag (`bool`): true when the previous
-/// `decode()` call used `stream: true`. A new call resets the decoder
-/// (including "BOM seen") only when this is false.
-const DECODER_DO_NOT_FLUSH_KEY: &str = "\u{0}bowser:decoder:do_not_flush";
 /// The realm's `%Uint8Array.prototype%`, stashed on `TextEncoder.prototype`
 /// at install: native methods receive no global handle, so `encode()`
 /// resolves the prototype for its result view through the chain from
@@ -479,103 +477,81 @@ fn decode_inner(heap: &mut Heap, dec: Gc<Object>, args: &[Value]) -> Result<Valu
         Some(_) => return Err(type_err("TextDecoder.decode: options must be an object")),
     };
 
-    // The I/O queue: bytes buffered by earlier streaming calls plus the new
-    // input. (WHATWG calls this the decoder's I/O queue.)
-    let mut queue: Vec<u8> = pending_bytes(heap, dec);
+    // A previous chunk may have left an incomplete scalar or unread input.
+    let mut queue = pending_bytes(heap, dec);
     let had_pending = !queue.is_empty();
-    queue.extend_from_slice(&new_bytes);
+    let input = if had_pending {
+        queue.extend_from_slice(&new_bytes);
+        queue.as_slice()
+    } else {
+        new_bytes.as_slice()
+    };
+    let (text, had_errors, tail) = if stream && matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be)
+    {
+        let mut text = String::new();
+        let big_endian = enc == Encoding::Utf16Be;
+        let (errors, tail) = if fatal {
+            match decode_utf16_chunk_fatal(input, big_endian, &mut text) {
+                Ok(tail) => (false, tail),
+                Err(unread) => (true, unread),
+            }
+        } else {
+            decode_utf16_chunk(input, big_endian, &mut text)
+        };
+        (text, errors, tail)
+    } else {
+        let hold = if stream {
+            trailing_partial(input, enc)
+        } else {
+            0
+        };
+        let (complete, tail) = input.split_at(input.len() - hold);
+        let (text, errors) = decode_with(complete, enc).map_err(|e| type_err(e.to_string()))?;
+        // A UTF-8 lead byte can invalidate the preceding sequence and still
+        // start a new one. Keep that incomplete sequence for the next call.
+        let tail = if fatal && errors && enc != Encoding::Utf8 {
+            &[]
+        } else {
+            tail
+        };
+        (text, errors, tail)
+    };
 
-    // The Encoding Standard's "do not flush" flag records whether the
-    // previous `decode()` call streamed. A new call resets the decoder
-    // (state, I/O queue, and "BOM seen") only when the previous call did
-    // not stream — so a non-streaming call that follows a streaming one
-    // keeps "BOM seen" and must not strip a BOM again.
-    let prev_streamed = heap
-        .get_property(dec, Wtf8::from_str(DECODER_DO_NOT_FLUSH_KEY))
+    // Only an open stream needs to remember a BOM. Consume the old state
+    // even if this flush throws, after input and options validation.
+    let bom_seen = heap
+        .get_property(dec, Wtf8::from_str(DECODER_BOM_SEEN_KEY))
         .is_some_and(|p| matches!(p.value, Value::Bool(true)));
-    let bom_seen = prev_streamed
-        && heap
-            .get_property(dec, Wtf8::from_str(DECODER_BOM_SEEN_KEY))
-            .is_some_and(|p| matches!(p.value, Value::Bool(true)));
-    // Spec `decode()` step 2 runs before any input is processed, so even a
-    // call that later throws (fatal) records its `stream` choice. (The
-    // input/options validation above threw before the algorithm started,
-    // leaving the decoder state untouched.)
-    def(heap, dec, DECODER_DO_NOT_FLUSH_KEY, Value::Bool(stream))?;
-
-    // Per the Encoding Standard "decode" steps, a leading byte order mark is
-    // stripped only for the UTF-8/UTF-16 decodings (and never with
-    // `ignoreBOM`): every other encoding decodes the BOM bytes as ordinary
-    // input. The BOM byte sequences decode to exactly U+FEFF in these
-    // encodings, so stripping the decoded U+FEFF is equivalent to removing
-    // the bytes up front, and it also covers a BOM split across streaming
-    // chunks (the held-back bytes decode together on a later call).
-    let input = queue.as_slice();
-    let fatal_err = || {
-        type_err(format!(
+    if !stream && bom_seen {
+        def(heap, dec, DECODER_BOM_SEEN_KEY, Value::Bool(false))?;
+    }
+    // Commit the unread queue before reporting a streaming error.
+    if !tail.is_empty() {
+        let view = uint8array_from_bytes(heap, tail, Value::Null)?;
+        with_temp_root(heap, view, |heap| def(heap, dec, DECODER_PENDING_KEY, view))?;
+    } else if had_pending {
+        def(heap, dec, DECODER_PENDING_KEY, Value::Undefined)?;
+    }
+    if fatal && had_errors {
+        return Err(type_err(format!(
             "TextDecoder: input is not valid {} (fatal decoding)",
             enc.name()
-        ))
-    };
-
-    // `Some(tail)` re-stores the queue; `None` leaves the stored queue
-    // alone (the common no-streaming, nothing-pending case allocates
-    // nothing extra).
-    let mut store_tail: Option<Vec<u8>> = None;
-    let text = if stream {
-        // Hold back a possibly-incomplete trailing character for the next
-        // chunk instead of decoding (or erroring on) it now.
-        let hold = trailing_partial(input, enc);
-        let split = input.len() - hold;
-        let (text, had_errors) =
-            decode_with(&input[..split], enc).map_err(|e| type_err(e.to_string()))?;
-        if fatal && had_errors {
-            return Err(fatal_err());
-        }
-        if hold > 0 || had_pending {
-            store_tail = Some(input[split..].to_vec());
-        }
-        text
-    } else {
-        let (text, had_errors) = decode_with(input, enc).map_err(|e| type_err(e.to_string()))?;
-        if fatal && had_errors {
-            return Err(fatal_err());
-        }
-        // A non-streaming decode resets the queue.
-        if had_pending {
-            store_tail = Some(Vec::new());
-        }
-        text
-    };
-
-    // Per the Encoding Standard's "serialize I/O queue", a leading U+FEFF is
-    // stripped only while the decoder's "BOM seen" flag is unset, and the
-    // flag is set once the first scalar value is serialized — i.e. when the
-    // pre-strip text is non-empty. (A streaming chunk held back entirely
-    // serializes nothing, so the flag correctly stays unset.)
-    let mut text = text;
+        )));
+    }
+    // Only the first serialized scalar can be a BOM. Empty chunks and
+    // incomplete characters leave the decision to the next call.
+    let mut text = text.as_str();
     if !ignore_bom
         && !bom_seen
+        && !text.is_empty()
         && matches!(enc, Encoding::Utf8 | Encoding::Utf16Be | Encoding::Utf16Le)
     {
-        if !text.is_empty() {
+        if stream {
             def(heap, dec, DECODER_BOM_SEEN_KEY, Value::Bool(true))?;
         }
-        if let Some(rest) = text.strip_prefix('\u{FEFF}') {
-            text = rest.to_owned();
-        }
+        text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     }
-
-    if let Some(tail) = store_tail {
-        // Internal bookkeeping view, never exposed to script: the null
-        // prototype is fine.
-        let view = uint8array_from_bytes(heap, &tail, Value::Null)?;
-        with_temp_root(heap, view, |heap| {
-            def(heap, dec, DECODER_PENDING_KEY, view)?;
-            Ok::<(), NativeError>(())
-        })?;
-    }
-    str_val(heap, &text)
+    str_val(heap, text)
 }
 
 /// Bytes buffered by earlier `stream: true` calls; empty when nothing is
@@ -643,7 +619,6 @@ fn is_genuine_view(heap: &Heap, o: Gc<Object>) -> bool {
 fn trailing_partial(bytes: &[u8], enc: Encoding) -> usize {
     match enc {
         Encoding::Utf8 => utf8_trailing_partial(bytes),
-        Encoding::Utf16Le | Encoding::Utf16Be => bytes.len() % 2,
         // Legacy multibyte encodings: a trailing lead byte may start a
         // sequence the next chunk completes.
         Encoding::ShiftJis => trailing_lead(bytes, |b| matches!(b, 0x81..=0x9F | 0xE0..=0xFC)),
@@ -1344,6 +1319,189 @@ mod tests {
         let dp = proto(&heap, global, "TextDecoder");
         let s = call_method(&mut heap, dp, "decode", Value::Object(dec), &[v]);
         assert_eq!(js_str(s), "\u{1F4A9}");
+    }
+
+    #[test]
+    fn utf16_stream_every_byte_split_in_vm() {
+        for (label, bytes) in [
+            ("utf-16le", [65, 0, 61, 216, 0, 222, 66, 0]),
+            ("utf-16be", [0, 65, 216, 61, 222, 0, 0, 66]),
+        ] {
+            let mut vm = encoding_vm();
+            vm.eval(&format!(
+                "var d = new TextDecoder('{label}', {{fatal:true}});
+                 var b = new Uint8Array({bytes:?});"
+            ))
+            .unwrap();
+            for split in 0..=bytes.len() {
+                let result = vm
+                    .eval(&format!(
+                        "d.decode(b.subarray(0, {split}), {{stream:true}}) + '|' +
+                         d.decode(b.subarray({split}));"
+                    ))
+                    .unwrap();
+                let expected = match split {
+                    0..=1 => "|A😀B",
+                    2..=5 => "A|😀B",
+                    6..=7 => "A😀|B",
+                    _ => "A😀B|",
+                };
+                assert_eq!(js_str(result), expected, "{label} split {split}");
+            }
+        }
+    }
+
+    fn encoding_vm() -> crate::Vm {
+        let mut vm = crate::Vm::new();
+        let Some(Value::Object(global)) = vm.get_global("globalThis") else {
+            panic!("missing globalThis");
+        };
+        install_encoding(vm.heap_mut(), global).unwrap();
+        vm
+    }
+
+    #[test]
+    fn utf8_fatal_stream_preserves_next_lead_byte_in_vm() {
+        let mut vm = encoding_vm();
+        let result = vm
+            .eval(
+                "const d = new TextDecoder('utf-8', {fatal: true});
+                 let error = d.decode(new Uint8Array([195]), {stream: true});
+                 try {
+                     d.decode(new Uint8Array([195]), {stream: true});
+                 } catch (e) { error += e.name; }
+                 error + '|' + d.decode(new Uint8Array([169]));",
+            )
+            .unwrap();
+        assert_eq!(js_str(result), "TypeError|é");
+    }
+
+    #[test]
+    fn utf16_split_bom_on_reused_decoder_in_vm() {
+        for (label, bytes) in [("utf-16le", [255, 254]), ("utf-16be", [254, 255])] {
+            let mut vm = encoding_vm();
+            let result = vm
+                .eval(&format!(
+                    "var d = new TextDecoder('{label}');
+                     var keep = new TextDecoder('{label}', {{ignoreBOM:true}});
+                     var bom = new Uint8Array({bytes:?});
+                     function split(dec) {{
+                         return dec.decode(bom.subarray(0, 1), {{stream:true}}) +
+                                dec.decode(bom.subarray(1), {{stream:true}}) +
+                                dec.decode(bom);
+                     }}
+                     split(d) + '|' + split(d) + '|' + split(keep);"
+                ))
+                .unwrap();
+            assert_eq!(
+                js_str(result),
+                "\u{FEFF}|\u{FEFF}|\u{FEFF}\u{FEFF}",
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn utf16_stream_recovery_and_flush_in_vm() {
+        for (label, bytes) in [
+            ("utf-16le", [61, 216, 0, 222, 65, 0]),
+            ("utf-16be", [216, 61, 222, 0, 0, 65]),
+        ] {
+            let mut vm = encoding_vm();
+            vm.eval(&format!(
+                "var d = new TextDecoder('{label}');
+                 var fatal = new TextDecoder('{label}', {{fatal:true}});
+                 var b = new Uint8Array({bytes:?});
+                 var high = b.subarray(0, 2), low = b.subarray(2, 4), a = b.subarray(4);
+                 var stream = {{stream:true}};"
+            ))
+            .unwrap();
+            let recovered = vm
+                .eval(
+                    "d.decode(high, stream) + '|' + d.decode(high, stream) + '|' +
+                     d.decode(low, stream) + d.decode(low, stream) +
+                     d.decode(high, stream) + d.decode(a);",
+                )
+                .unwrap();
+            assert_eq!(
+                js_str(recovered),
+                "|\u{FFFD}|😀\u{FFFD}\u{FFFD}A",
+                "{label}"
+            );
+            for n in 1..=3 {
+                let result = vm
+                    .eval(&format!(
+                        "var part = b.subarray(0, {n});
+                         var text = d.decode(part, stream) + '|' + d.decode();
+                         text += fatal.decode(part, stream) + fatal.decode(undefined, stream);
+                         try {{ fatal.decode(); }} catch (e) {{ text += '|' + e.name; }}
+                         text + '|' + fatal.decode(a);"
+                    ))
+                    .unwrap();
+                assert_eq!(js_str(result), "|\u{FFFD}|TypeError|A", "{label} {n}");
+            }
+            // A complete non-low unit makes the error certain before EOF.
+            let result = vm
+                .eval(
+                    "var error = fatal.decode(high, stream);
+                     try { fatal.decode(a, stream); } catch (e) { error += e.name; }
+                     error + '|' + fatal.decode();",
+                )
+                .unwrap();
+            assert_eq!(js_str(result), "TypeError|A", "{label}");
+        }
+    }
+
+    #[test]
+    fn utf16_fatal_stream_preserves_unread_input_in_vm() {
+        for (label, to_bytes) in [
+            ("utf-16le", u16::to_le_bytes as fn(u16) -> [u8; 2]),
+            ("utf-16be", u16::to_be_bytes),
+        ] {
+            let bytes: Vec<_> = [0xD83D, 0xD83D, 65, 66, 67, 0xDE00, 0xDE00, 65, 66]
+                .into_iter()
+                .flat_map(to_bytes)
+                .collect();
+            let mut vm = encoding_vm();
+            vm.eval(&format!(
+                "var d = new TextDecoder('{label}', {{fatal:true}});
+                 var b = new Uint8Array({bytes:?});
+                 var high = b.subarray(0, 2), low = b.subarray(10, 12);
+                 var ab = b.subarray(4, 8), c = b.subarray(8, 10);
+                 var highAB = b.subarray(2, 8), lowAB = b.subarray(12);
+                 var twoHigh = b.subarray(0, 4), twoLowAB = b.subarray(10);
+                 function feed(input) {{
+                     try {{ return d.decode(input, {{stream:true}}); }}
+                     catch (e) {{ return e.name + '|'; }}
+                 }}"
+            ))
+            .unwrap();
+            for (calls, expected) in [
+                ("feed(high) + feed(ab) + d.decode()", "TypeError|AB"),
+                ("feed(high) + feed(ab) + d.decode(c)", "TypeError|ABC"),
+                ("feed(lowAB) + feed(c)", "TypeError|ABC"),
+                ("feed(highAB) + feed(c)", "TypeError|ABC"),
+                ("feed(twoHigh) + feed(low)", "TypeError|😀"),
+                (
+                    "feed(twoLowAB) + feed() + d.decode()",
+                    "TypeError|TypeError|AB",
+                ),
+            ] {
+                let result = vm
+                    .eval(&format!("{calls} + '|' + d.decode() + '|' + d.decode();"))
+                    .unwrap();
+                assert_eq!(js_str(result), format!("{expected}||"), "{label} {calls}");
+            }
+            // A final call discards the queue even if it encounters another error.
+            let result = vm
+                .eval(
+                    "var errors = feed(twoLowAB);
+                 try { d.decode(); } catch (e) { errors += e.name; }
+                 errors + '|' + d.decode(c);",
+                )
+                .unwrap();
+            assert_eq!(js_str(result), "TypeError|TypeError|C", "{label}");
+        }
     }
 
     #[test]

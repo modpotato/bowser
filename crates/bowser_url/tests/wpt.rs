@@ -336,6 +336,13 @@ fn wpt_urltestdata() {
                 .unwrap_or_default(),
             field(entry, "search"),
         );
+        if let Some(expected) = entry.get("searchParams") {
+            check(
+                "searchParams",
+                &url.search_params().serialize(),
+                expected.as_str().expect("searchParams must be a string"),
+            );
+        }
         check(
             "hash",
             &url.fragment()

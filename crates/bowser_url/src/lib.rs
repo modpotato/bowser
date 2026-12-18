@@ -570,14 +570,16 @@ impl Url {
     /// The URL's query as [`UrlSearchParams`]: the `searchParams` getter
     /// of the WHATWG `URL` interface.
     ///
-    /// A missing query parses as the empty parameter list, per spec. The
-    /// returned params are a disconnected snapshot: mutating them does not
+    /// A missing query parses as the empty parameter list. In a URL such
+    /// as `https://example.org/??a=b`, the first parameter is named `?a`.
+    ///
+    /// The returned params are a disconnected snapshot: mutating them does not
     /// touch the URL. For the spec's live, bidirectionally linked
     /// `URLSearchParams` (mutations write back into the URL's query), use
     /// [`Url::search_params_mut`]; to write a snapshot back explicitly,
     /// use [`Url::set_search_params`].
     pub fn search_params(&self) -> UrlSearchParams {
-        UrlSearchParams::parse(self.query.as_deref().unwrap_or(""))
+        UrlSearchParams::from_query(self.query().unwrap_or_default())
     }
 
     /// The URL's query as a live [`UrlSearchParamsMut`]: the WHATWG
@@ -590,7 +592,7 @@ impl Url {
     /// `Some("")` (the `?` stays in the serialization), never `None`.
     pub fn search_params_mut(&mut self) -> UrlSearchParamsMut<'_> {
         UrlSearchParamsMut {
-            params: UrlSearchParams::parse(self.query.as_deref().unwrap_or("")),
+            params: self.search_params(),
             url: self,
         }
     }
@@ -861,7 +863,11 @@ impl UrlSearchParams {
     /// split on the first `=`, `+` decodes to space, and percent-escapes
     /// decode as UTF-8 with U+FFFD replacement.
     pub fn parse(input: &str) -> Self {
-        let input = input.strip_prefix('?').unwrap_or(input);
+        Self::from_query(input.strip_prefix('?').unwrap_or(input))
+    }
+
+    // The URL parser already consumed the delimiter. Any leading '?' is data.
+    fn from_query(input: &str) -> Self {
         let mut params = Vec::new();
         for token in input.split('&') {
             if token.is_empty() {
@@ -3112,6 +3118,7 @@ mod search_params_tests {
         let cases: &[(&str, &[(&str, &str)])] = &[
             ("a=b&c=d", &[("a", "b"), ("c", "d")]),
             ("?a=b", &[("a", "b")]), // one leading '?' stripped
+            ("??a=b", &[("?a", "b")]),
             ("a=", &[("a", "")]),
             ("=b", &[("", "b")]),
             ("&", &[]),
@@ -3265,6 +3272,25 @@ mod search_params_tests {
         p.append("ünïcode", "✓");
         let reparsed = UrlSearchParams::parse(&p.serialize());
         assert_eq!(reparsed, p);
+    }
+
+    #[test]
+    fn search_params_preserve_question_mark_in_first_name() {
+        let mut url = must_parse("https://example.org/??a=first&a=second#results");
+        let params = url.search_params();
+        assert_eq!(params.get("?a"), Some("first"));
+        assert_eq!(params.get("a"), Some("second"));
+
+        url.search_params_mut().set("a", "updated");
+        assert_eq!(
+            url.href(),
+            "https://example.org/?%3Fa=first&a=updated#results"
+        );
+        let reparsed = must_parse(&url.href());
+        assert_eq!(
+            pairs(&reparsed.search_params()),
+            [("?a", "first"), ("a", "updated")]
+        );
     }
 
     #[test]

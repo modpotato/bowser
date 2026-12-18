@@ -20,6 +20,7 @@ mod encode;
 mod sniff;
 
 pub use data::INDEX_VERSIONS;
+pub use decode::{decode_utf16_chunk, decode_utf16_chunk_fatal};
 pub use encode::{encode, encode_into};
 pub use sniff::{prescan_encoding, sniff_bom, xml_encoding};
 

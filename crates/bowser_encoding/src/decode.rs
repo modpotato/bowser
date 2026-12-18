@@ -432,63 +432,76 @@ fn gb18030_ranges(pointer: u32) -> Option<u32> {
     Some(base + (pointer - start))
 }
 
-/// Shared UTF-16 decoder (BE or LE).
 fn decode_utf16(bytes: &[u8], big_endian: bool, out: &mut String) -> bool {
-    fn is_lead(u: u16) -> bool {
-        (0xD800..=0xDBFF).contains(&u)
-    }
-    fn is_trail(u: u16) -> bool {
-        (0xDC00..=0xDFFF).contains(&u)
-    }
-
-    let mut had_errors = false;
-    let mut lead: Option<u16> = None;
-    let (chunks, remainder) = bytes.as_chunks::<2>();
-    let mut chunks = chunks.iter();
-    // Process units; a `pending` unit is re-examined after an error restore.
-    let mut pending: Option<u16> = None;
-    loop {
-        let unit = match pending.take() {
-            Some(u) => Some(u),
-            None => chunks.next().map(|c| {
-                if big_endian {
-                    u16::from(c[0]) << 8 | u16::from(c[1])
-                } else {
-                    u16::from(c[1]) << 8 | u16::from(c[0])
-                }
-            }),
-        };
-        let Some(unit) = unit else { break };
-        match lead.take() {
-            Some(l) => {
-                if is_trail(unit) {
-                    let hi = u32::from(l - 0xD800);
-                    let lo = u32::from(unit - 0xDC00);
-                    push_cp(out, 0x10000 + (hi << 10) + lo);
-                } else {
-                    // Error on the lead; the spec restores this unit's bytes.
-                    push_error(out, &mut had_errors);
-                    pending = Some(unit);
-                }
-            }
-            None => {
-                if is_lead(unit) {
-                    lead = Some(unit);
-                } else if is_trail(unit) {
-                    push_error(out, &mut had_errors);
-                } else {
-                    push_cp(out, u32::from(unit));
-                }
-            }
-        }
-    }
-    if remainder.len() == 1 {
-        push_error(out, &mut had_errors);
-    }
-    if lead.is_some() {
+    let (mut had_errors, pending) = decode_utf16_chunk(bytes, big_endian, out);
+    // At EOF a pending high surrogate and a partial unit together are one error.
+    if !pending.is_empty() {
         push_error(out, &mut had_errors);
     }
     had_errors
+}
+
+/// Append complete UTF-16 scalars without stripping a BOM. Returns whether
+/// malformed input was replaced and the incomplete suffix (at most three
+/// bytes). Prepend that suffix to the next chunk, or pass it with the final
+/// input to [`crate::decode_with`] to flush it.
+pub fn decode_utf16_chunk<'a>(
+    bytes: &'a [u8],
+    big_endian: bool,
+    out: &mut String,
+) -> (bool, &'a [u8]) {
+    let mut had_errors = false;
+    let mut rest = bytes;
+    loop {
+        match decode_utf16_chunk_fatal(rest, big_endian, out) {
+            Ok(tail) => return (had_errors, tail),
+            Err(unread) => {
+                push_error(out, &mut had_errors);
+                rest = unread;
+            }
+        }
+    }
+}
+
+/// Append complete UTF-16 scalars without stripping a BOM, stopping at the
+/// first malformed surrogate. On success, return the incomplete suffix (up
+/// to three bytes). On error, return all bytes after the malformed surrogate,
+/// including any unit examined to determine that a high surrogate was unpaired.
+/// In either case, prepend the returned bytes to the next chunk.
+pub fn decode_utf16_chunk_fatal<'a>(
+    mut bytes: &'a [u8],
+    big_endian: bool,
+    out: &mut String,
+) -> Result<&'a [u8], &'a [u8]> {
+    let unit = |pair: &[u8; 2]| {
+        if big_endian {
+            u16::from_be_bytes(*pair)
+        } else {
+            u16::from_le_bytes(*pair)
+        }
+    };
+    while let Some((pair, rest)) = bytes.split_first_chunk::<2>() {
+        match unit(pair) {
+            lead @ 0xD800..=0xDBFF => {
+                let Some((next, after)) = rest.split_first_chunk::<2>() else {
+                    return Ok(bytes);
+                };
+                let trail @ 0xDC00..=0xDFFF = unit(next) else {
+                    return Err(rest);
+                };
+                let hi = u32::from(lead - 0xD800);
+                let lo = u32::from(trail - 0xDC00);
+                push_cp(out, 0x10000 + (hi << 10) + lo);
+                bytes = after;
+            }
+            0xDC00..=0xDFFF => return Err(rest),
+            scalar => {
+                push_cp(out, u32::from(scalar));
+                bytes = rest;
+            }
+        }
+    }
+    Ok(bytes)
 }
 
 /// replacement decoder: one error for any non-empty input, then finished.
